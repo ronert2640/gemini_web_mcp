@@ -31,7 +31,7 @@ cargo test --release --offline
 cargo run --release --offline --quiet --example microbench
 
 # 3. Run side-by-side differential parity (33 checks) + fair Python vs Rust benchmark
-env -u GWM_BENCH_OUT /project/alpha_lab/.venv/bin/python gwm/rust/scripts/bench_and_parity.py
+env -u GWM_BENCH_OUT python3 gwm/rust/scripts/bench_and_parity.py
 ```
 
 ---
