@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Side-by-side differential parity test and before/after benchmark:
-Python `scripts/gemini_web_mcp/{gateway.py,bridge.py}` vs Rust `agm/rust/target/release/agm`.
+Python `scripts/gemini_web_mcp/{gateway.py,bridge.py}` vs Rust `gwm/rust/target/release/gwm`.
 
 Runs 100% offline against identical synthetic workers (never calls live Chromium/GCP).
 """
@@ -24,7 +24,7 @@ import aiohttp
 WORKTREE = Path(__file__).resolve().parents[3]
 GATEWAY_PY = WORKTREE / "scripts/gemini_web_mcp/gateway.py"
 BRIDGE_PY = WORKTREE / "scripts/gemini_web_mcp/bridge.py"
-AGM_BIN = WORKTREE / "agm/rust/target/release/agm"
+GWM_BIN = WORKTREE / "gwm/rust/target/release/gwm"
 TOKEN = "synthetic-parity-benchmark-bearer-32chars-01"
 
 FAST_MOCK_WORKER_C = r'''
@@ -182,7 +182,7 @@ def compile_fast_workers(tmpdir: Path, count: int = 5) -> list[str]:
 
 
 def start_gateway(cmd: list[str], extra_env: dict[str, str]) -> tuple[subprocess.Popen, int]:
-    env = {k: v for k, v in os.environ.items() if k not in ("GW_PACE_FILE", "AGM_PACE_FILE")}
+    env = {k: v for k, v in os.environ.items() if k not in ("GW_PACE_FILE", "GWM_PACE_FILE")}
     env["GEMINI_WEB_GATEWAY_TOKEN"] = TOKEN
     env.update(extra_env)
     proc = subprocess.Popen(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -253,7 +253,7 @@ def wait_for(path: Path, timeout: float = 5.0):
 
 
 def run_differential_parity(tmpdir: Path) -> dict:
-    """Send identical payloads to Python gateway.py and Rust agm gateway; assert equivalence."""
+    """Send identical payloads to Python gateway.py and Rust gwm gateway; assert equivalence."""
     state_py = tmpdir / "state_py"
     state_rs = tmpdir / "state_rs"
     ref_dir = tmpdir / "prompt_refs"
@@ -267,12 +267,15 @@ def run_differential_parity(tmpdir: Path) -> dict:
     os.chmod(worker, 0o755)
 
     py_proc, py_port = start_gateway(
-        [sys.executable, "-I", str(GATEWAY_PY), "--worker", str(worker), "--port", "0"],
+        [
+            sys.executable, "-I", str(GATEWAY_PY), "--worker", str(worker), "--port", "0",
+            "--allow-prompt-ref", str(ref_dir), "--task-dedup-sec", "0",
+        ],
         {"PARITY_STATE_DIR": str(state_py)},
     )
     rs_proc, rs_port = start_gateway(
         [
-            str(AGM_BIN), "gateway", "--worker", str(worker), "--port", "0",
+            str(GWM_BIN), "gateway", "--worker", str(worker), "--port", "0",
             "--allow-prompt-ref", str(ref_dir), "--dedup-window-sec", "0",
         ],
         {"PARITY_STATE_DIR": str(state_rs)},
@@ -377,11 +380,16 @@ def run_differential_parity(tmpdir: Path) -> dict:
             ("worker_fail", "POST", "/v1/chat/completions", {"model": "gemini-4-carbon", "messages": [{"role": "user", "content": "failure:x"}]}, {}, 502, "GW_WORKER_FAILED"),
         ]
         for cname, method, path, body, hdrs, exp_status, exp_code in error_cases:
-            sp, _, rp = http_req(py_port, path, body, headers=hdrs, method=method)
+            sp, hdr_p, rp = http_req(py_port, path, body, headers=hdrs, method=method)
             sr, hdr_r, rr = http_req(rs_port, path, body, headers=hdrs, method=method)
             assert sp == sr == exp_status, f"{cname}: py={sp} rs={sr} exp={exp_status}"
             assert json.loads(rp)["error"]["code"] == json.loads(rr)["error"]["code"] == exp_code
-            assert hdr_r.get("x-gw-error-tag") == exp_code
+            hdr_r_lc = {k.lower(): v for k, v in hdr_r.items()}
+            hdr_p_lc = {k.lower(): v for k, v in hdr_p.items()}
+            assert hdr_r_lc.get("x-gw-error-tag") == exp_code
+            if cname in ("busy_75", "known_tag", "worker_fail"):
+                for h in ("x-gw-model", "x-gw-mode", "x-gw-effort"):
+                    assert hdr_r_lc.get(h) == hdr_p_lc.get(h), f"{cname} header {h} mismatch"
             assert b"private-" not in rr
             checks.append(f"error_{cname}")
 
@@ -400,7 +408,69 @@ def run_differential_parity(tmpdir: Path) -> dict:
             assert st == 200
             checks.append(f"cancel_http_{label}")
 
-        # 4. Rust `/raw/` + prompt-ref sidecar 1.5 MiB verification
+        # 4. Harness=MCP /raw/ & /text/ parity (Pi blank system + max_tokens, Codex env block, AGY <USER_REQUEST>, /v1/models 21)
+        for mpath in ("/v1/models", "/text/v1/models", "/raw/v1/models"):
+            sp, _, rp = http_req(py_port, mpath, method="GET")
+            sr, _, rr = http_req(rs_port, mpath, method="GET")
+            assert sp == sr == 200
+            assert [m["id"] for m in json.loads(rp)["data"]] == [m["id"] for m in json.loads(rr)["data"]]
+            assert len(json.loads(rr)["data"]) == 21
+        checks.append("models_catalog_21")
+
+        pi_body = {
+            "model": "gemini-4-carbon-chat-high",
+            "max_tokens": 65536,
+            "tools": [{"type": "function"}],
+            "messages": [{"role": "system", "content": " "}, {"role": "user", "content": "pi-hello"}],
+        }
+        for ppath in ("/text/v1/chat/completions", "/raw/v1/chat/completions"):
+            sp, _, rp = http_req(py_port, ppath, pi_body)
+            sr, _, rr = http_req(rs_port, ppath, pi_body)
+            assert sp == sr == 200
+            assert json.loads(rp)["choices"][0]["message"]["content"] == json.loads(rr)["choices"][0]["message"]["content"] == "pi-hello"
+        checks.append("harness_pi_blank_system_and_max_tokens")
+
+        codex_body = {
+            "model": "gemini-4-carbon-chat-med",
+            "instructions": "HUGE CODEX INSTRUCTIONS",
+            "input": [
+                {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "<skills/>"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context><cwd>/tmp</cwd></environment_context>"}]},
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "codex-verbatim"}]},
+            ],
+        }
+        sp, _, rp = http_req(py_port, "/raw/v1/responses", codex_body)
+        sr, _, rr = http_req(rs_port, "/raw/v1/responses", codex_body)
+        assert sp == sr == 200
+        assert json.loads(rp)["output"][0]["content"][0]["text"] == json.loads(rr)["output"][0]["content"][0]["text"] == "codex-verbatim"
+        checks.append("harness_codex_raw_env_strip")
+
+        agy_wrapped = "<USER_REQUEST>\nagy-verbatim\n</USER_REQUEST>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>"
+        agy_body = {
+            "systemInstruction": {"role": "user", "parts": [{"text": "HUGE AGY"}]},
+            "contents": [{"role": "user", "parts": [{"text": agy_wrapped}]}],
+            "generationConfig": {"maxOutputTokens": 65536, "thinkingConfig": {"thinkingBudget": -1}},
+        }
+        def req_agy(port):
+            c = HTTPConnection("127.0.0.1", port, timeout=15)
+            try:
+                c.request("POST", "/raw/v1beta/models/gemini-4-carbon-chat-low:streamGenerateContent?alt=sse",
+                          json.dumps(agy_body, ensure_ascii=False).encode(),
+                          {"x-goog-api-key": TOKEN, "Content-Type": "application/json"})
+                r = c.getresponse()
+                return r.status, r.read()
+            finally:
+                c.close()
+        sp, rp = req_agy(py_port)
+        sr, rr = req_agy(rs_port)
+        assert sp == sr == 200
+        lp = [l for l in rp.decode().splitlines() if l.startswith("data: ")]
+        lr = [l for l in rr.decode().splitlines() if l.startswith("data: ")]
+        assert json.loads(lp[-1][6:]) == json.loads(lr[-1][6:])
+        assert json.loads(lr[-1][6:])["candidates"][0]["content"]["parts"][0]["text"] == "agy-verbatim\n</USER_REQUEST>"
+        checks.append("harness_agy_raw_unwrap")
+
+        # 5. Rust `/raw/` + prompt-ref sidecar 1.5 MiB verification
         big_raw = "Z" * (1500 * 1024)
         big_sha = hashlib.sha256(big_raw.encode()).hexdigest()
         ref_id = "99999999-8888-4777-8666-555555555555"
@@ -429,20 +499,20 @@ def run_differential_parity(tmpdir: Path) -> dict:
 
 
 def bench_cli_pair(worker_path: str) -> dict:
-    out = {"python_bridge": {}, "rust_agm_ask": {}}
+    out = {"python_bridge": {}, "rust_gwm_ask": {}}
     for label, size_bytes, py_iters, rs_iters in [
         ("10KB", 10 * 1024, 12, 60),
         ("256KB", 256 * 1024, 12, 50),
         ("1.5MiB", int(1.5 * 1024 * 1024), 8, 30),
     ]:
         payload = ("A" * (size_bytes - 16) + " END_MARKER_XYZ").encode("utf-8")
-        env = {k: v for k, v in os.environ.items() if k not in ("GW_PACE_FILE", "AGM_PACE_FILE")}
+        env = {k: v for k, v in os.environ.items() if k not in ("GW_PACE_FILE", "GWM_PACE_FILE")}
         env["MOCK_RESPONSE_BYTES"] = "256"
 
         for impl_key, cmd, iters in [
             ("python_bridge", [sys.executable, str(BRIDGE_PY), "--worker", worker_path,
                                "--model", "gemini-4-carbon", "--effort", "high", "--timeout-sec", "30"], py_iters),
-            ("rust_agm_ask", [str(AGM_BIN), "ask", "--worker", worker_path,
+            ("rust_gwm_ask", [str(GWM_BIN), "ask", "--worker", worker_path,
                               "--model", "gemini-4-carbon", "--effort", "high", "--timeout-sec", "30"], rs_iters),
         ]:
             # warmup
@@ -678,24 +748,24 @@ def bench_micro_python(tmpdir: Path) -> dict:
 
 
 def main():
-    assert AGM_BIN.exists(), f"missing release binary: {AGM_BIN}"
+    assert GWM_BIN.exists(), f"missing release binary: {GWM_BIN}"
     # 1. Run Rust microbench
     rust_micro_raw = subprocess.run(
         ["cargo", "run", "--release", "--offline", "--quiet", "--example", "microbench"],
-        cwd=str(WORKTREE / "agm/rust"),
+        cwd=str(WORKTREE / "gwm/rust"),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
     ).stdout.decode()
     rust_micro = json.loads(rust_micro_raw)
 
-    with tempfile.TemporaryDirectory(prefix="agm-parity-bench-") as td:
+    with tempfile.TemporaryDirectory(prefix="gwm-parity-bench-") as td:
         tmpdir = Path(td)
         py_micro = bench_micro_python(tmpdir)
         parity = run_differential_parity(tmpdir)
         fast_workers = compile_fast_workers(tmpdir, 5)
         cli_cmp = bench_cli_pair(fast_workers[0])
 
-        py_cmd = [sys.executable, "-I", str(GATEWAY_PY), "--port", "0"]
-        rs_cmd = [str(AGM_BIN), "gateway", "--port", "0", "--dedup-window-sec", "0"]
+        py_cmd = [sys.executable, "-I", str(GATEWAY_PY), "--port", "0", "--task-dedup-sec", "0"]
+        rs_cmd = [str(GWM_BIN), "gateway", "--port", "0", "--dedup-window-sec", "0"]
         for w in fast_workers:
             py_cmd.extend(["--worker", w])
             rs_cmd.extend(["--worker", w])
@@ -711,7 +781,7 @@ def main():
             "gateway_python": gw_py,
             "gateway_rust": gw_rs,
         }
-        raw_out = os.environ.get("AGM_BENCH_OUT", "").strip()
+        raw_out = os.environ.get("GWM_BENCH_OUT", "").strip()
         if raw_out:
             out_path = Path(raw_out)
             out_path.parent.mkdir(parents=True, exist_ok=True)

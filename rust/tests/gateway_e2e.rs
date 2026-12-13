@@ -1,8 +1,10 @@
-//! End-to-end HTTP gateway & CLI (`agm ask`) integration tests using synthetic workers.
+//! End-to-end HTTP gateway & CLI (`gwm ask`) integration tests using synthetic workers.
 
+use std::ffi::CString;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -11,12 +13,12 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use agm::protocol::sha256_hex;
+use gwm::protocol::sha256_hex;
 
 const TOKEN: &str = "synthetic-e2e-bearer-token-32chars-0001";
 
-fn agm_bin() -> PathBuf {
-    PathBuf::from(env!("CARGO_BIN_EXE_agm"))
+fn gwm_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_gwm"))
 }
 
 /// Synthetic POSIX Python/shell-free? Wait: use `/bin/sh` or python3?
@@ -46,7 +48,7 @@ if req.get("expect_json_object") is True:
         f.write("1\n")
 
 # Verify gateway bearer token is scrubbed from child env
-if "GEMINI_WEB_GATEWAY_TOKEN" in os.environ:
+if "GEMINI_WEB_GATEWAY_TOKEN" in os.environ or "GWM_GATEWAY_TOKEN" in os.environ:
     sys.stderr.write("token_leaked\n")
     sys.exit(1)
 
@@ -90,7 +92,7 @@ struct RunningGateway {
 
 impl RunningGateway {
     fn start(worker: &Path, extra_args: &[&str]) -> Self {
-        let mut cmd = Command::new(agm_bin());
+        let mut cmd = Command::new(gwm_bin());
         cmd.arg("gateway")
             .arg("--worker")
             .arg(worker)
@@ -98,12 +100,13 @@ impl RunningGateway {
             .arg("0")
             .args(extra_args)
             .env("GEMINI_WEB_GATEWAY_TOKEN", TOKEN)
+            .env_remove("GWM_GATEWAY_TOKEN")
             .env_remove("GW_PACE_FILE")
-            .env_remove("AGM_PACE_FILE")
+            .env_remove("GWM_PACE_FILE")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd.spawn().expect("spawn agm gateway");
+        let mut child = cmd.spawn().expect("spawn gwm gateway");
         let stdout = child.stdout.take().unwrap();
         let mut reader = BufReader::new(stdout);
         let mut line = String::new();
@@ -257,16 +260,21 @@ fn gateway_e2e_routes_headers_auth_raw_prompt_ref_dedup_and_errors() {
     assert_eq!(r.json()["status"], "ok");
     assert_eq!(r.json()["executable"], false);
 
-    let r = raw_http(gw.port, "GET", "/v1/models", &[("Authorization", &auth)], None);
-    assert_eq!(r.status, 200);
-    let ids: Vec<String> = r.json()["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["id"].as_str().unwrap().to_string())
-        .collect();
-    assert!(ids.contains(&"gemini-4-carbon-task".to_string()));
-    assert!(ids.contains(&"gemini-4-carbon-chat-med".to_string()));
+    for model_path in ["/v1/models", "/text/v1/models", "/raw/v1/models"] {
+        let r = raw_http(gw.port, "GET", model_path, &[("Authorization", &auth)], None);
+        assert_eq!(r.status, 200);
+        let ids: Vec<String> = r.json()["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(ids.len(), 21);
+        assert!(ids.contains(&"gemini-4-carbon-task".to_string()));
+        assert!(ids.contains(&"gemini-4-carbon-high".to_string()));
+        assert!(ids.contains(&"gemini-4-carbon-chat-med".to_string()));
+        assert_eq!(r.json()["data"][0]["owned_by"], "gemini-web-mcp");
+    }
 
     // 2. Security rejections
     let sample = br#"{"model":"gemini-4-carbon","messages":[{"role":"user","content":"hi"}]}"#;
@@ -421,14 +429,14 @@ fn gateway_e2e_routes_headers_auth_raw_prompt_ref_dedup_and_errors() {
         1
     );
 
-    // 6. Worker errors keep raw diagnostics private and emit X-GW-Error-Tag
+    // 6. Worker errors keep raw diagnostics private and emit X-GW-Error-Tag + X-GW-Model/Mode/Effort (P1-4)
     for (prompt, expected_status, expected_code) in [
         ("busy:secret", 429, "GW_BUSY"),
         ("known:secret", 502, "GW_SELECTION_MISMATCH"),
         ("failure:secret", 502, "GW_WORKER_FAILED"),
     ] {
         let req = serde_json::to_vec(&json!({
-            "model": "gemini-4-carbon-chat",
+            "model": "gemini-4-carbon-chat-med",
             "messages": [{"role": "user", "content": prompt}]
         }))
         .unwrap();
@@ -441,6 +449,9 @@ fn gateway_e2e_routes_headers_auth_raw_prompt_ref_dedup_and_errors() {
         );
         assert_eq!(r.status, expected_status);
         assert_eq!(r.header("X-GW-Error-Tag"), Some(expected_code));
+        assert_eq!(r.header("X-GW-Model"), Some("gemini-4-carbon"));
+        assert_eq!(r.header("X-GW-Mode"), Some("chat"));
+        assert_eq!(r.header("X-GW-Effort"), Some("medium"));
         assert_eq!(r.json()["error"]["code"], expected_code);
         assert!(!r.body.contains("secret"));
     }
@@ -588,11 +599,11 @@ fn gateway_sse_and_http_disconnect_cancels_worker_and_releases_slot() {
 }
 
 #[test]
-fn agm_ask_cli_end_to_end() {
+fn gwm_ask_cli_end_to_end_and_expect_json_alias() {
     let tmp = TempDir::new().unwrap();
     let worker = create_mock_worker(tmp.path(), "worker-1");
 
-    let mut child = Command::new(agm_bin())
+    let mut child = Command::new(gwm_bin())
         .args([
             "ask",
             "--worker",
@@ -603,9 +614,10 @@ fn agm_ask_cli_end_to_end() {
             "high",
             "--timeout-sec",
             "30",
+            "--expect-json-object",
         ])
         .env_remove("GW_PACE_FILE")
-        .env_remove("AGM_PACE_FILE")
+        .env_remove("GWM_PACE_FILE")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -616,7 +628,7 @@ fn agm_ask_cli_end_to_end() {
         .stdin
         .take()
         .unwrap()
-        .write_all(b"hello from agm ask CLI")
+        .write_all(b"hello from gwm ask CLI")
         .unwrap();
     let out = child.wait_with_output().unwrap();
     assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
@@ -624,6 +636,321 @@ fn agm_ask_cli_end_to_end() {
     assert_eq!(v["status"], "SUCCESS");
     assert_eq!(v["model"], "gemini-4-carbon");
     assert_eq!(v["effort"], "high");
-    assert_eq!(v["response"], "hello from agm ask CLI");
+    assert_eq!(v["response"], "hello from gwm ask CLI");
     assert_eq!(v["usage"], Value::Null);
+    assert!(tmp.path().join("expect_json.calls").exists());
+}
+
+#[test]
+fn p0_1_gwm_ask_timeout_kills_and_reaps_child_before_exit_and_flock_release() {
+    let tmp = TempDir::new().unwrap();
+    let pid_file = tmp.path().join("child.pid");
+    let worker = tmp.path().join("sleep-worker");
+    let script = format!(
+        "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 5\n",
+        pid_file.display()
+    );
+    fs::write(&worker, script).unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut child = Command::new(gwm_bin())
+        .args([
+            "ask",
+            "--worker",
+            worker.to_str().unwrap(),
+            "--model",
+            "gemini-4-carbon",
+            "--effort",
+            "high",
+            "--timeout-sec",
+            "1",
+        ])
+        .env_remove("GW_PACE_FILE")
+        .env_remove("GWM_PACE_FILE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    child.stdin.take().unwrap().write_all(b"trigger timeout").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(!out.status.success());
+    assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "GW_TIMEOUT");
+
+    // Child process MUST already be dead & reaped BEFORE `gwm ask` exited!
+    let pid: libc::pid_t = fs::read_to_string(&pid_file)
+        .expect("child.pid written")
+        .trim()
+        .parse()
+        .unwrap();
+    let alive = unsafe { libc::kill(pid, 0) } == 0;
+    assert!(!alive, "P0-1 regression: child pid {pid} still alive after gwm ask exited!");
+
+    // Slot flock MUST be unlocked now that the child is dead.
+    let c_worker = CString::new(worker.as_os_str().as_bytes()).unwrap();
+    let fd = unsafe { libc::open(c_worker.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    assert!(fd >= 0);
+    let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+    unsafe { libc::close(fd) };
+    assert_eq!(rc, 0, "flock must be free after gwm ask exited");
+}
+
+#[test]
+fn p0_1_gateway_sigterm_kills_and_reaps_active_worker_before_exit() {
+    let tmp = TempDir::new().unwrap();
+    let pid_file = tmp.path().join("gw_child.pid");
+    let worker = tmp.path().join("gw-sleep-worker");
+    let script = format!(
+        "#!/bin/sh\necho $$ > \"{}\"\nexec sleep 10\n",
+        pid_file.display()
+    );
+    fs::write(&worker, script).unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut gw = RunningGateway::start(&worker, &["--dedup-window-sec", "0"]);
+    let auth = format!("Bearer {TOKEN}");
+    let mut stream = TcpStream::connect(("127.0.0.1", gw.port)).unwrap();
+    let body = serde_json::to_vec(&json!({
+        "model": "gemini-4-carbon-chat",
+        "messages": [{"role": "user", "content": "block-until-sigterm"}]
+    }))
+    .unwrap();
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: {auth}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+        gw.port,
+        body.len()
+    );
+    stream.write_all(req.as_bytes()).unwrap();
+    stream.write_all(&body).unwrap();
+    stream.flush().unwrap();
+
+    wait_for_file(&pid_file, Duration::from_secs(5));
+    let worker_pid: libc::pid_t = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+
+    // Send SIGTERM to gateway and wait for clean exit.
+    unsafe {
+        libc::kill(gw.child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let status = gw.child.wait().unwrap();
+    assert!(status.success(), "gateway should exit cleanly on SIGTERM");
+    drop(stream);
+
+    // Worker process group MUST be dead immediately upon gateway exit!
+    let alive = unsafe { libc::kill(worker_pid, 0) } == 0;
+    assert!(!alive, "P0-1 regression: worker pid {worker_pid} leaked after gateway SIGTERM!");
+}
+
+#[test]
+fn p0_2_and_p1_1_and_p2_harness_parity_prompt_ref_dedup_mcp_and_security() {
+    let tmp = TempDir::new().unwrap();
+    let ref_dir = tmp.path().join("refs");
+    fs::create_dir(&ref_dir).unwrap();
+    fs::set_permissions(&ref_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let worker = create_mock_worker(tmp.path(), "worker-1");
+    let gw = RunningGateway::start(
+        &worker,
+        &[
+            "--allow-prompt-ref",
+            ref_dir.to_str().unwrap(),
+            "--dedup-window-sec",
+            "10",
+        ],
+    );
+    let auth = format!("Bearer {TOKEN}");
+
+    // 1. Pi blank system prompt (" ") + max_tokens on BOTH /text/ and /raw/
+    let verbatim = "Exact \"raw\" text\n\\n\t{\"a\": 1}\n</USER_REQUEST>\n  trailing  ";
+    for path in ["/text/v1/chat/completions", "/raw/v1/chat/completions"] {
+        let req = serde_json::to_vec(&json!({
+            "model": "gemini-4-carbon-chat-high",
+            "max_tokens": 65536,
+            "tools": [{"type": "function"}],
+            "messages": [
+                {"role": "system", "content": " "},
+                {"role": "user", "content": verbatim}
+            ]
+        }))
+        .unwrap();
+        let r = raw_http(
+            gw.port,
+            "POST",
+            path,
+            &[("Authorization", &auth), ("Content-Type", "application/json")],
+            Some(&req),
+        );
+        assert_eq!(r.status, 200, "Pi blank system + max_tokens failed on {path}: {}", r.body);
+        assert_eq!(r.json()["choices"][0]["message"]["content"], verbatim);
+    }
+
+    // 2. Codex /raw/v1/responses with instructions + developer + <environment_context> + <permissions instructions>
+    let codex_req = serde_json::to_vec(&json!({
+        "model": "gemini-4-carbon-chat-med",
+        "instructions": "HUGE 32KB CODEX INSTRUCTIONS",
+        "input": [
+            {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "<skills>...</skills>"}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>\n<cwd>/tmp</cwd>\n</environment_context>"}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<permissions instructions>\nallow\n</permissions instructions>"}]},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": verbatim}]}
+        ],
+        "tools": [{"type": "namespace"}],
+        "reasoning": {"summary": "auto"}
+    }))
+    .unwrap();
+    let r = raw_http(
+        gw.port,
+        "POST",
+        "/raw/v1/responses",
+        &[("Authorization", &auth), ("Content-Type", "application/json")],
+        Some(&codex_req),
+    );
+    assert_eq!(r.status, 200, "Codex /raw/v1/responses failed: {}", r.body);
+    assert_eq!(r.json()["output"][0]["content"][0]["text"], verbatim);
+    assert_eq!(r.header("X-GW-Effort"), Some("medium"));
+
+    // 3. AGY /raw/v1beta/models/...:streamGenerateContent with <USER_REQUEST> wrapper + GW_PROMPT_REF
+    //    AND mode="task" retry coalesces on consumed ref without 400!
+    let agy_id = "22222222-3333-4444-8555-666666666666";
+    let agy_payload = format!("AGY-SIDECAR-{}", "X".repeat(2048));
+    let agy_sha = sha256_hex(agy_payload.as_bytes());
+    let agy_file = ref_dir.join(agy_id);
+    fs::write(&agy_file, &agy_payload).unwrap();
+    let agy_wrapped = format!(
+        "<USER_REQUEST>\nGW_PROMPT_REF:{agy_id}:{agy_sha}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>\nchanged\n</USER_SETTINGS_CHANGE>"
+    );
+
+    // 3a. Bad model MUST NOT unlink the sidecar file (P1-1: route_model before resolve_prompt_ref)!
+    let bad_model_req = serde_json::to_vec(&json!({
+        "contents": [{"role": "user", "parts": [{"text": agy_wrapped}]}]
+    }))
+    .unwrap();
+    let r_bad = raw_http(
+        gw.port,
+        "POST",
+        "/raw/v1beta/models/unknown-model:streamGenerateContent?alt=sse",
+        &[("x-goog-api-key", TOKEN), ("Content-Type", "application/json")],
+        Some(&bad_model_req),
+    );
+    assert_eq!(r_bad.status, 400);
+    assert!(agy_file.exists(), "bad model must not unlink sidecar file");
+
+    // 3b. Valid mode=task request resolves & unlinks sidecar file.
+    let agy_req = serde_json::to_vec(&json!({
+        "systemInstruction": {"role": "user", "parts": [{"text": "HUGE AGY SYSTEM"}]},
+        "contents": [{"role": "user", "parts": [{"text": agy_wrapped}]}],
+        "generationConfig": {"maxOutputTokens": 65536, "thinkingConfig": {"thinkingBudget": -1, "includeThoughts": true}},
+        "tools": [{"functionDeclarations": []}]
+    }))
+    .unwrap();
+    let r1 = raw_http(
+        gw.port,
+        "POST",
+        "/raw/v1beta/models/gemini-4-carbon-task:streamGenerateContent?alt=sse",
+        &[("x-goog-api-key", TOKEN), ("Content-Type", "application/json")],
+        Some(&agy_req),
+    );
+    assert_eq!(r1.status, 200);
+    let last_line = r1.body.lines().filter(|l| l.starts_with("data: ")).last().unwrap();
+    let v1: Value = serde_json::from_str(&last_line[6..]).unwrap();
+    assert_eq!(v1["candidates"][0]["content"]["parts"][0]["text"], agy_payload);
+    assert!(!agy_file.exists(), "sidecar must be unlinked");
+
+    // 3c. Rogue mode=task retry with the SAME consumed ref coalesces via TaskDedupGuard (no 400)!
+    let r2 = raw_http(
+        gw.port,
+        "POST",
+        "/raw/v1beta/models/gemini-4-carbon-task:streamGenerateContent?alt=sse",
+        &[("x-goog-api-key", TOKEN), ("Content-Type", "application/json")],
+        Some(&agy_req),
+    );
+    assert_eq!(r2.status, 200, "task retry on consumed ref must coalesce: {}", r2.body);
+    let last_line2 = r2.body.lines().filter(|l| l.starts_with("data: ")).last().unwrap();
+    let v2: Value = serde_json::from_str(&last_line2[6..]).unwrap();
+    assert_eq!(v2["candidates"][0]["content"]["parts"][0]["text"], agy_payload);
+
+    // 4. P2-1: Duplicate Host rejected with 403; non-UTF-8 Authorization rejected with 401.
+    let sample = br#"{"model":"gemini-4-carbon","messages":[{"role":"user","content":"hi"}]}"#;
+    let r_duphost = raw_http(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        &[
+            ("Host", &format!("127.0.0.1:{}", gw.port)),
+            ("Host", "evil.example"),
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+        ],
+        Some(sample),
+    );
+    assert_eq!(r_duphost.status, 403);
+
+    {
+        let mut s = TcpStream::connect(("127.0.0.1", gw.port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut raw_req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nAuthorization: Bearer ",
+            gw.port
+        )
+        .into_bytes();
+        raw_req.extend_from_slice(&[0xff, 0xfe]);
+        raw_req.extend_from_slice(b"\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}");
+        s.write_all(&raw_req).unwrap();
+        let mut resp = Vec::new();
+        s.read_to_end(&mut resp).unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 401"), "non-UTF-8 auth must return 401, got: {resp_str}");
+    }
+
+    // 5. P2-3: /mcp tools/list includes expect_json_object; tools/call returns JSON-RPC -32602 on blank prompt, timeout_sec=0, bad _meta
+    let mcp_list = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 10, "method": "tools/list", "params": {}})).unwrap();
+    let r = raw_http(gw.port, "POST", "/mcp", &[("Authorization", &auth), ("Content-Type", "application/json")], Some(&mcp_list));
+    assert_eq!(r.status, 200);
+    assert!(r.json()["result"]["tools"][0]["inputSchema"]["properties"].get("expect_json_object").is_some());
+
+    for bad_params in [
+        json!({"name": "gemini_ask", "arguments": {"prompt": "   ", "model": "gemini-4-carbon", "timeout_sec": 30}}),
+        json!({"name": "gemini_ask", "arguments": {"prompt": "ok", "model": "gemini-4-carbon", "timeout_sec": 0}}),
+        json!({"name": "gemini_ask", "arguments": {"prompt": "ok", "model": "gemini-4-carbon", "timeout_sec": 30}, "_meta": "not-an-object"}),
+    ] {
+        let req = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": bad_params})).unwrap();
+        let r = raw_http(gw.port, "POST", "/mcp", &[("Authorization", &auth), ("Content-Type", "application/json")], Some(&req));
+        assert_eq!(r.status, 200);
+        assert_eq!(r.json()["error"]["code"], -32602);
+    }
+}
+
+#[test]
+fn p1_5_gateway_discovers_workers_from_gwm_state_dir_and_accepts_localhost() {
+    let tmp = TempDir::new().unwrap();
+    let workers_dir = tmp.path().join("workers");
+    fs::create_dir_all(&workers_dir).unwrap();
+    let _w1 = create_mock_worker(&workers_dir, "worker-1");
+    let _w2 = create_mock_worker(&workers_dir, "worker-2");
+
+    let mut cmd = Command::new(gwm_bin());
+    cmd.args(["gateway", "--host", "localhost", "--port", "0"])
+        .env("GWM_STATE_DIR", tmp.path())
+        .env("GWM_SLOTS", "2")
+        .env("GWM_GATEWAY_TOKEN", TOKEN)
+        .env_remove("GEMINI_WEB_GATEWAY_TOKEN")
+        .env_remove("GW_PACE_FILE")
+        .env_remove("GWM_PACE_FILE")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd.spawn().expect("spawn gwm gateway via env fallback");
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read listen url");
+    let url = line.trim();
+    assert!(url.starts_with("http://127.0.0.1:"), "unexpected url: {url:?}");
+    let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+
+    let r = raw_http(port, "GET", "/healthz", &[], None);
+    assert_eq!(r.status, 200);
+    assert_eq!(r.json()["workers"], 2);
+
+    let _ = child.kill();
+    let _ = child.wait();
 }

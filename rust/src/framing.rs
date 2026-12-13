@@ -1,7 +1,9 @@
-//! Prompt framing: single-user verbatim passthrough, `/raw/` boilerplate stripping,
-//! random-nonce multi-turn delimiter framing, and UTF-16 length / chunking helpers.
+//! Prompt framing: single-user verbatim passthrough, `/raw/` boilerplate stripping
+//! (Pi blank system, Codex `<environment_context>`/`<permissions instructions>`,
+//! AGY `<USER_REQUEST>` wrapper), random-nonce multi-turn delimiter framing, and UTF-16 helpers.
 
-use crate::protocol::{random_hex_16, valid_text, GwError, PROMPT_BYTES};
+use crate::protocol::{random_hex_8, valid_text, GwError, PROMPT_BYTES};
+use crate::sse::WireRoute;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
@@ -9,27 +11,108 @@ pub struct Message {
     pub text: String,
 }
 
-/// Zero-copy owned framing for normalized conversation messages.
-pub fn frame_messages_owned(mut messages: Vec<Message>, raw_profile: bool) -> Result<String, GwError> {
+/// Returns true if `text` is a leading Codex harness environment/permissions user block.
+pub fn is_codex_env_block(text: &str) -> bool {
+    let trimmed = text.trim();
+    (trimmed.starts_with("<environment_context>") && trimmed.ends_with("</environment_context>"))
+        || (trimmed.starts_with("<permissions instructions>")
+            && trimmed.ends_with("</permissions instructions>"))
+}
+
+fn is_valid_agy_tail(mut tail: &str) -> bool {
+    loop {
+        if let Some(rest) = tail.strip_prefix("\n<ADDITIONAL_METADATA>") {
+            let Some(end) = rest.find("</ADDITIONAL_METADATA>") else {
+                return false;
+            };
+            tail = &rest[end + "</ADDITIONAL_METADATA>".len()..];
+        } else if let Some(rest) = tail.strip_prefix("\n<USER_SETTINGS_CHANGE>") {
+            let Some(end) = rest.find("</USER_SETTINGS_CHANGE>") else {
+                return false;
+            };
+            tail = &rest[end + "</USER_SETTINGS_CHANGE>".len()..];
+        } else {
+            return tail.trim().is_empty();
+        }
+    }
+}
+
+/// Unwrap AGY `<USER_REQUEST>\n...\n</USER_REQUEST>` followed by optional
+/// `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>` blocks (greedy inner match).
+pub fn unwrap_agy_user_request(text: &str) -> Option<&str> {
+    let after_open = text.strip_prefix("<USER_REQUEST>\n")?;
+    for (pos, _) in after_open.rmatch_indices("\n</USER_REQUEST>") {
+        let tail = &after_open[pos + "\n</USER_REQUEST>".len()..];
+        if is_valid_agy_tail(tail) {
+            let inner = &after_open[..pos];
+            if !inner.trim().is_empty() {
+                return Some(inner);
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Zero-copy owned framing for normalized conversation messages with route/profile awareness.
+pub fn frame_messages_with_options(
+    mut messages: Vec<Message>,
+    raw_profile: bool,
+    route: Option<WireRoute>,
+    allow_blank_system: bool,
+) -> Result<String, GwError> {
     if messages.is_empty() {
         return Err(GwError::bad_request());
     }
 
     if raw_profile {
-        let user_count = messages.iter().filter(|m| m.role == "user").count();
-        let has_assistant = messages.iter().any(|m| m.role == "assistant");
-        if user_count == 1 && !has_assistant {
-            let text = messages
-                .into_iter()
-                .find(|m| m.role == "user")
-                .unwrap()
-                .text;
+        let mut non_sys_idx: Vec<usize> = messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role != "system" && m.role != "developer")
+            .map(|(i, _)| i)
+            .collect();
+
+        if route == Some(WireRoute::Responses)
+            && non_sys_idx.len() >= 2
+            && non_sys_idx.iter().all(|&i| messages[i].role == "user")
+        {
+            let mut drop_count = 0usize;
+            while non_sys_idx.len() - drop_count > 1
+                && is_codex_env_block(&messages[non_sys_idx[drop_count]].text)
+            {
+                drop_count += 1;
+            }
+            if drop_count > 0 {
+                non_sys_idx.drain(0..drop_count);
+            }
+        }
+
+        if non_sys_idx.len() == 1 && messages[non_sys_idx[0]].role == "user" {
+            let idx = non_sys_idx[0];
+            let mut text = messages.swap_remove(idx).text;
+            if route == Some(WireRoute::Gemini) {
+                if let Some(unwrapped) = unwrap_agy_user_request(&text) {
+                    text = unwrapped.to_string();
+                }
+            }
             if !valid_text(&text, PROMPT_BYTES) {
                 return Err(GwError::bad_request());
             }
             return Ok(text);
         }
-    } else if messages.len() == 1 && messages[0].role == "user" {
+    }
+
+    if allow_blank_system {
+        messages.retain(|m| {
+            (m.role != "system" && m.role != "developer") || !m.text.trim().is_empty()
+        });
+    }
+    if messages.is_empty() {
+        return Err(GwError::bad_request());
+    }
+
+    if messages.len() == 1 && messages[0].role == "user" {
         let text = messages.pop().unwrap().text;
         if !valid_text(&text, PROMPT_BYTES) {
             return Err(GwError::bad_request());
@@ -37,10 +120,10 @@ pub fn frame_messages_owned(mut messages: Vec<Message>, raw_profile: bool) -> Re
         return Ok(text);
     }
 
-    // Generate a collision-free cryptographic nonce that does not appear in any message.
-    let mut nonce = random_hex_16();
+    // Generate a collision-free 16-hex cryptographic nonce (matches Python `secrets.token_hex(8)`).
+    let mut nonce = random_hex_8();
     while messages.iter().any(|m| m.text.contains(&nonce)) {
-        nonce = random_hex_16();
+        nonce = random_hex_8();
     }
 
     let framed = frame_multi_turn_with_nonce(&messages, &nonce);
@@ -48,6 +131,11 @@ pub fn frame_messages_owned(mut messages: Vec<Message>, raw_profile: bool) -> Re
         return Err(GwError::bad_request());
     }
     Ok(framed)
+}
+
+/// Zero-copy owned framing for normalized conversation messages.
+pub fn frame_messages_owned(messages: Vec<Message>, raw_profile: bool) -> Result<String, GwError> {
+    frame_messages_with_options(messages, raw_profile, None, false)
 }
 
 /// Borrowed wrapper kept for tests & callers with slices.

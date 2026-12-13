@@ -133,9 +133,9 @@ pub fn route_model(
     })
 }
 
-/// Complete advertised model list for `GET /v1/models`.
+/// Complete advertised model list for `GET /v1/models` (21 models: 3 bases × 7 suffixes).
 pub fn advertised_models() -> Vec<String> {
-    let suffixes = ["", "-task", "-chat", "-chat-high", "-chat-med", "-chat-low"];
+    let suffixes = ["", "-task", "-chat", "-high", "-chat-high", "-chat-med", "-chat-low"];
     let mut out = Vec::with_capacity(MODELS.len() * suffixes.len());
     for base in MODELS {
         for suffix in suffixes {

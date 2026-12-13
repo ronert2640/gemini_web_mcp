@@ -6,13 +6,14 @@ use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::{FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::pipe;
+use tokio::sync::Notify;
 
 use crate::protocol::{
     cooldown_seconds, lookup_worker_tag, parse_strict_json, validate_envelope, GwError,
@@ -162,8 +163,8 @@ pub fn admit_pace_with_clock<F: Fn() -> u64>(
 }
 
 pub fn default_pace_file() -> Option<PathBuf> {
-    std::env::var_os("GW_PACE_FILE")
-        .or_else(|| std::env::var_os("AGM_PACE_FILE"))
+    std::env::var_os("GWM_PACE_FILE")
+        .or_else(|| std::env::var_os("GW_PACE_FILE"))
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
 }
@@ -174,6 +175,9 @@ pub struct SlotPool {
     workers: Arc<Vec<PathBuf>>,
     pace_file: Option<PathBuf>,
     busy: Arc<AtomicUsize>,
+    active_reapers: Arc<AtomicUsize>,
+    reaper_done: Arc<Notify>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl SlotPool {
@@ -183,6 +187,9 @@ impl SlotPool {
             workers: Arc::new(validated),
             pace_file,
             busy: Arc::new(AtomicUsize::new(0)),
+            active_reapers: Arc::new(AtomicUsize::new(0)),
+            reaper_done: Arc::new(Notify::new()),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -192,6 +199,26 @@ impl SlotPool {
 
     pub fn busy_count(&self) -> usize {
         self.busy.load(Ordering::Relaxed)
+    }
+
+    pub fn active_reaper_count(&self) -> usize {
+        self.active_reapers.load(Ordering::SeqCst)
+    }
+
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    /// Wait until every in-flight background child reaper has finished killing/reaping
+    /// its worker process group and releasing its `flock` slot lease.
+    pub async fn drain_reapers(&self) {
+        loop {
+            let notified = self.reaper_done.notified();
+            if self.active_reapers.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            notified.await;
+        }
     }
 
     /// Acquire an exclusive `flock` lease on the first available worker slot + pace admission.
@@ -303,9 +330,9 @@ fn spawn_worker_posix(
         CString::new(worker_path.as_os_str().as_bytes()).map_err(|_| GwError::bad_request())?;
     let argv: [*mut libc::c_char; 2] = [c_path.as_ptr() as *mut libc::c_char, std::ptr::null_mut()];
 
-    // Build scrubbed environment (never leak GEMINI_WEB_GATEWAY_TOKEN or AGM_GATEWAY_TOKEN).
+    // Build scrubbed environment (never leak GEMINI_WEB_GATEWAY_TOKEN or GWM_GATEWAY_TOKEN).
     let env_cstrings: Vec<CString> = std::env::vars_os()
-        .filter(|(k, _)| k != "GEMINI_WEB_GATEWAY_TOKEN" && k != "AGM_GATEWAY_TOKEN")
+        .filter(|(k, _)| k != "GEMINI_WEB_GATEWAY_TOKEN" && k != "GWM_GATEWAY_TOKEN")
         .filter_map(|(k, v)| {
             let mut bytes = Vec::with_capacity(k.len() + v.len() + 1);
             bytes.extend_from_slice(k.as_bytes());
@@ -380,35 +407,149 @@ fn try_open_pidfd(pid: libc::pid_t) -> Option<OwnedFd> {
     }
 }
 
+/// Non-blocking `waitpid(WNOHANG)` retrying `EINTR`.
+/// Returns `None` if child is still running, `Some(exit_code)` if reaped or already gone.
+fn waitpid_nohang(pid: libc::pid_t) -> Option<Option<i32>> {
+    loop {
+        let mut status: libc::c_int = 0;
+        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        if waited == pid {
+            return Some(if libc::WIFEXITED(status) {
+                Some(libc::WEXITSTATUS(status))
+            } else {
+                None
+            });
+        }
+        if waited == 0 {
+            return None;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return Some(None);
+    }
+}
+
+/// Blocking `waitpid(0)` retrying `EINTR`.
+fn waitpid_blocking_eintr(pid: libc::pid_t) -> Option<i32> {
+    loop {
+        let mut status: libc::c_int = 0;
+        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
+        if waited == pid {
+            return if libc::WIFEXITED(status) {
+                Some(libc::WEXITSTATUS(status))
+            } else {
+                None
+            };
+        }
+        if waited < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return None;
+    }
+}
+
+/// Synchronous blocking fallback: `killpg(SIGTERM)` -> brief poll -> `killpg(SIGKILL)` + `waitpid`.
+fn sync_reap_process_group(pid: libc::pid_t) {
+    if waitpid_nohang(pid).is_some() {
+        return;
+    }
+    unsafe {
+        libc::killpg(pid, libc::SIGTERM);
+    }
+    for _ in 0..20 {
+        std::thread::sleep(Duration::from_millis(10));
+        if waitpid_nohang(pid).is_some() {
+            return;
+        }
+    }
+    unsafe {
+        libc::killpg(pid, libc::SIGKILL);
+    }
+    let _ = waitpid_blocking_eintr(pid);
+}
+
 /// Wait for `pid` to exit using Linux `pidfd` + Tokio epoll (zero thread blocking, zero SIGCHLD lock).
+/// Loops with `WNOHANG` + `clear_ready()` to guard against spurious epoll readiness, and retries `EINTR`.
 async fn wait_pid_async(pid: libc::pid_t, pidfd: Option<OwnedFd>) -> Option<i32> {
     if let Some(pfd) = pidfd {
         if let Ok(async_fd) = unsafe { AsyncFd::register(pfd) } {
-            let _ = async_fd.readable().await;
-            let mut status: libc::c_int = 0;
-            let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
-            if waited == pid {
-                return if libc::WIFEXITED(status) {
-                    Some(libc::WEXITSTATUS(status))
-                } else {
-                    None
-                };
+            loop {
+                if let Some(code) = waitpid_nohang(pid) {
+                    return code;
+                }
+                match async_fd.readable().await {
+                    Ok(mut ready) => {
+                        if let Some(code) = waitpid_nohang(pid) {
+                            return code;
+                        }
+                        ready.clear_ready();
+                    }
+                    Err(_) => break,
+                }
             }
         }
     }
     // Fallback if pidfd unavailable.
-    tokio::task::spawn_blocking(move || {
-        let mut status: libc::c_int = 0;
-        let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
-        if waited == pid && libc::WIFEXITED(status) {
-            Some(libc::WEXITSTATUS(status))
-        } else {
-            None
+    tokio::task::spawn_blocking(move || waitpid_blocking_eintr(pid))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Wait for `pid` to become reapable via `async_fd` within `budget`, guarding against spurious readiness.
+async fn wait_pidfd_timeout(
+    pid: libc::pid_t,
+    async_fd: &AsyncFd<OwnedFd>,
+    budget: Duration,
+) -> bool {
+    let fut = async {
+        loop {
+            if waitpid_nohang(pid).is_some() {
+                return true;
+            }
+            match async_fd.readable().await {
+                Ok(mut ready) => {
+                    if waitpid_nohang(pid).is_some() {
+                        return true;
+                    }
+                    ready.clear_ready();
+                }
+                Err(_) => return waitpid_nohang(pid).is_some(),
+            }
         }
-    })
-    .await
-    .ok()
-    .flatten()
+    };
+    tokio::time::timeout(budget, fut).await.unwrap_or(false)
+}
+
+/// Inner guard held inside async reaper tasks: if the async reaper itself is aborted
+/// during Tokio runtime drop, this synchronously kills & reaps the process group
+/// BEFORE dropping `lease` (closing `lease.fd` and unlocking `flock`).
+struct SyncReapGuard {
+    pid: Option<libc::pid_t>,
+    lease: Option<SlotLease>,
+}
+
+impl Drop for SyncReapGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            sync_reap_process_group(pid);
+        }
+        drop(self.lease.take());
+    }
+}
+
+struct ReaperCounterGuard {
+    active_reapers: Arc<AtomicUsize>,
+    reaper_done: Arc<Notify>,
+}
+
+impl Drop for ReaperCounterGuard {
+    fn drop(&mut self) {
+        if self.active_reapers.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.reaper_done.notify_waiters();
+        }
+    }
 }
 
 /// Ensures that if the worker future is cancelled (client disconnect or timeout),
@@ -419,6 +560,9 @@ struct ChildCleanupGuard {
     pidfd: Option<OwnedFd>,
     stdin: Option<pipe::Sender>,
     lease: Option<SlotLease>,
+    active_reapers: Arc<AtomicUsize>,
+    reaper_done: Arc<Notify>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl ChildCleanupGuard {
@@ -440,67 +584,90 @@ impl Drop for ChildCleanupGuard {
         let lease = self.lease.take();
 
         if let Some(pid) = pid {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _lease_hold = lease;
-                    // Fast non-blocking check.
-                    let mut status: libc::c_int = 0;
-                    if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } == pid {
-                        return;
-                    }
-                    // Give child a brief window to react cleanly to stdin EOF.
-                    if let Some(pfd) = pidfd {
-                        if let Ok(async_fd) = unsafe { AsyncFd::register(pfd) } {
-                            if tokio::time::timeout(Duration::from_millis(200), async_fd.readable())
-                                .await
-                                .is_ok()
-                            {
-                                unsafe {
-                                    libc::waitpid(pid, &mut status, 0);
-                                }
-                                return;
-                            }
-                            unsafe {
-                                libc::killpg(pid, libc::SIGTERM);
-                            }
-                            if tokio::time::timeout(Duration::from_millis(350), async_fd.readable())
-                                .await
-                                .is_ok()
-                            {
-                                unsafe {
-                                    libc::waitpid(pid, &mut status, 0);
-                                }
-                                return;
-                            }
-                            unsafe {
-                                libc::killpg(pid, libc::SIGKILL);
-                            }
-                            let _ = async_fd.readable().await;
-                            unsafe {
-                                libc::waitpid(pid, &mut status, 0);
-                            }
+            // Fast path: already exited.
+            if waitpid_nohang(pid).is_some() {
+                drop(lease);
+                return;
+            }
+
+            if !self.shutting_down.load(Ordering::SeqCst) {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let active_reapers = self.active_reapers.clone();
+                    let reaper_done = self.reaper_done.clone();
+                    active_reapers.fetch_add(1, Ordering::SeqCst);
+                    handle.spawn(async move {
+                        let _counter = ReaperCounterGuard {
+                            active_reapers,
+                            reaper_done,
+                        };
+                        let mut sync_guard = SyncReapGuard {
+                            pid: Some(pid),
+                            lease,
+                        };
+                        if waitpid_nohang(pid).is_some() {
+                            sync_guard.pid = None;
                             return;
                         }
-                    }
-                    unsafe {
-                        libc::killpg(pid, libc::SIGTERM);
-                    }
-                    tokio::time::sleep(Duration::from_millis(200)).await;
-                    if unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } != pid {
+                        // Give child a brief window to react cleanly to stdin EOF.
+                        if let Some(pfd) = pidfd {
+                            if let Ok(async_fd) = unsafe { AsyncFd::register(pfd) } {
+                                if wait_pidfd_timeout(pid, &async_fd, Duration::from_millis(200))
+                                    .await
+                                {
+                                    sync_guard.pid = None;
+                                    return;
+                                }
+                                unsafe {
+                                    libc::killpg(pid, libc::SIGTERM);
+                                }
+                                if wait_pidfd_timeout(pid, &async_fd, Duration::from_millis(350))
+                                    .await
+                                {
+                                    sync_guard.pid = None;
+                                    return;
+                                }
+                                unsafe {
+                                    libc::killpg(pid, libc::SIGKILL);
+                                }
+                                let _ = wait_pidfd_timeout(pid, &async_fd, Duration::from_secs(5))
+                                    .await;
+                                if waitpid_nohang(pid).is_some() {
+                                    sync_guard.pid = None;
+                                    return;
+                                }
+                                // Fall through to sync_guard drop if still unreaped.
+                                return;
+                            }
+                        }
+                        // Non-pidfd async fallback: EOF grace -> SIGTERM -> SIGKILL.
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        if waitpid_nohang(pid).is_some() {
+                            sync_guard.pid = None;
+                            return;
+                        }
+                        unsafe {
+                            libc::killpg(pid, libc::SIGTERM);
+                        }
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        if waitpid_nohang(pid).is_some() {
+                            sync_guard.pid = None;
+                            return;
+                        }
                         unsafe {
                             libc::killpg(pid, libc::SIGKILL);
-                            libc::waitpid(pid, &mut status, 0);
                         }
-                    }
-                });
-            } else {
-                unsafe {
-                    libc::killpg(pid, libc::SIGKILL);
-                    let mut status: libc::c_int = 0;
-                    libc::waitpid(pid, &mut status, 0);
+                        let _ = tokio::task::spawn_blocking(move || waitpid_blocking_eintr(pid))
+                            .await;
+                        sync_guard.pid = None;
+                    });
+                    return;
                 }
-                drop(lease);
             }
+
+            // Synchronous blocking fallback when runtime is unavailable or shutting down:
+            // killpg(SIGTERM) -> poll -> killpg(SIGKILL) + waitpid BEFORE releasing flock lease.
+            sync_reap_process_group(pid);
+            drop(lease);
         }
     }
 }
@@ -558,10 +725,14 @@ pub async fn run_worker_call(
             pidfd,
             stdin: None,
             lease: Some(lease),
+            active_reapers: pool.active_reapers.clone(),
+            reaper_done: pool.reaper_done.clone(),
+            shutting_down: pool.shutting_down.clone(),
         };
 
         // Write request line and read stdout/stderr concurrently to avoid pipe deadlocks
         // on 1.5 MiB prompts! Keep stdin open after writing (worker.mjs treats EOF as cancel).
+        // Short-circuit immediately if stdout exceeds WORKER_BYTES (Err(502 GW_LIMIT)).
         let write_fut = async move {
             let res = async {
                 stdin.write_all(&payload).await?;
@@ -572,10 +743,33 @@ pub async fn run_worker_call(
         };
         let stdout_fut = read_bounded(stdout, WORKER_BYTES, false);
         let stderr_fut = read_bounded(stderr, STDERR_BYTES, true);
+        tokio::pin!(write_fut, stdout_fut, stderr_fut);
 
-        let ((stdin_kept, write_res), stdout_res, stderr_res) =
-            tokio::join!(write_fut, stdout_fut, stderr_fut);
-        guard.stdin = Some(stdin_kept);
+        let mut write_res: Option<std::io::Result<()>> = None;
+        let mut stdout_res: Option<Result<Vec<u8>, GwError>> = None;
+        let mut stderr_res: Option<Result<Vec<u8>, GwError>> = None;
+
+        while write_res.is_none() || stdout_res.is_none() || stderr_res.is_none() {
+            tokio::select! {
+                (stdin_kept, r) = &mut write_fut, if write_res.is_none() => {
+                    guard.stdin = Some(stdin_kept);
+                    write_res = Some(r);
+                }
+                r = &mut stdout_fut, if stdout_res.is_none() => {
+                    if let Err(e) = r {
+                        // Drop guard on return -> closes stdin + kills/reaps worker + releases slot.
+                        return Err(e);
+                    }
+                    stdout_res = Some(r);
+                }
+                r = &mut stderr_fut, if stderr_res.is_none() => {
+                    stderr_res = Some(r);
+                }
+            }
+        }
+        let write_res = write_res.unwrap();
+        let stdout_res = stdout_res.unwrap();
+        let stderr_res = stderr_res.unwrap();
 
         let exit_code = wait_pid_async(pid, guard.pidfd.take()).await;
         // Child has exited and been reaped; disarm guard to close stdin and release slot lease.

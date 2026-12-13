@@ -182,6 +182,19 @@ pub fn valid_text(value: &str, max_bytes: usize) -> bool {
     value.len() <= max_bytes && !value.trim().is_empty()
 }
 
+pub fn valid_maybe_text(value: &str, max_bytes: usize, allow_blank: bool) -> bool {
+    if allow_blank {
+        value.len() <= max_bytes
+    } else {
+        valid_text(value, max_bytes)
+    }
+}
+
+/// Validate that `text` (after trimming whitespace) parses as a strict JSON object (`{...}`).
+pub fn is_valid_json_object(text: &str) -> bool {
+    matches!(parse_strict_json(text.trim().as_bytes()), Ok(Value::Object(_)))
+}
+
 pub fn validate_token(token: &str) -> bool {
     token.len() >= 32
         && token.is_ascii()
@@ -259,6 +272,13 @@ pub fn validate_envelope(value: Value, req: &WorkerRequest) -> Result<WorkerEnve
         }
         _ => Err(GwError::bad_gateway(INVALID_RESPONSE)),
     }
+}
+
+/// Cryptographically random 8-byte lowercase hex identifier (16 chars, matches Python `secrets.token_hex(8)`).
+pub fn random_hex_8() -> String {
+    let mut buf = [0u8; 8];
+    getrandom::getrandom(&mut buf).expect("OS CSPRNG unavailable");
+    hex::encode(buf)
 }
 
 /// Cryptographically random 16-byte lowercase hex identifier (32 chars).

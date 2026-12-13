@@ -1,8 +1,9 @@
 //! High-performance async Rust loopback HTTP/SSE gateway built on Tokio + Hyper 1.
 
 use std::convert::Infallible;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,17 +16,20 @@ use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::{json, Map, Value};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, watch, Notify, Semaphore};
+use tokio::task::JoinSet;
 
 use crate::dedup::TaskDedupGuard;
-use crate::framing::{frame_messages_owned, Message};
-use crate::prompt_ref::{resolve_prompt_ref, validate_prompt_ref_dir};
+use crate::framing::{frame_messages_with_options, Message};
+use crate::prompt_ref::{
+    parse_prompt_ref, resolve_prompt_ref_parsed, validate_prompt_ref_dir, PROMPT_REF_PREFIX,
+};
 use crate::protocol::{
-    check_allowed_fields, parse_strict_json, valid_rpc_id, valid_text, validate_token,
+    check_allowed_fields, parse_strict_json, valid_maybe_text, valid_rpc_id, validate_token,
     validate_worker_request, GwError, WorkerEnvelope, WorkerRequest, EXECUTABLE, INVALID_REQUEST,
     LIMIT, MAX_TIMEOUT, MCP_VERSION, MCP_VERSIONS, PROMPT_BYTES, PROTOCOL_ERROR, REQUEST_BYTES,
     WORKER_FAILED,
@@ -75,6 +79,9 @@ pub struct GatewayState {
     pub capacity: Arc<Semaphore>,
     pub allow_prompt_ref: Option<PathBuf>,
     pub dedup: TaskDedupGuard,
+    pub shutdown_tx: watch::Sender<bool>,
+    pub active_streams: Arc<AtomicUsize>,
+    pub streams_done: Arc<Notify>,
 }
 
 impl GatewayState {
@@ -90,6 +97,7 @@ impl GatewayState {
         }
         let pool = SlotPool::new(cfg.workers, cfg.pace_file)?;
         let cap = pool.worker_count().max(8);
+        let (shutdown_tx, _) = watch::channel(false);
         Ok(Arc::new(Self {
             pool,
             token: cfg.token,
@@ -98,12 +106,33 @@ impl GatewayState {
             capacity: Arc::new(Semaphore::new(cap)),
             allow_prompt_ref: cfg.allow_prompt_ref,
             dedup: TaskDedupGuard::new(Duration::from_secs(cfg.dedup_window_sec)),
+            shutdown_tx,
+            active_streams: Arc::new(AtomicUsize::new(0)),
+            streams_done: Arc::new(Notify::new()),
         }))
+    }
+
+    pub async fn drain_streams(&self) {
+        loop {
+            let notified = self.streams_done.notified();
+            if self.active_streams.load(Ordering::SeqCst) == 0 {
+                break;
+            }
+            notified.await;
+        }
     }
 }
 
 pub fn validate_loopback_host(host: &str) -> Result<IpAddr, GwError> {
-    let ip: IpAddr = host.parse().map_err(|_| GwError::bad_request())?;
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.eq_ignore_ascii_case("localhost") {
+        return Ok(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    }
+    let ip: IpAddr = unbracketed.parse().map_err(|_| GwError::bad_request())?;
     if !ip.is_loopback() {
         return Err(GwError::bad_request());
     }
@@ -140,6 +169,7 @@ pub async fn serve(cfg: GatewayConfig) -> Result<(), GwError> {
 
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    let mut conn_tasks: JoinSet<()> = JoinSet::new();
 
     loop {
         tokio::select! {
@@ -148,9 +178,11 @@ pub async fn serve(cfg: GatewayConfig) -> Result<(), GwError> {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
+                // Reap completed connection tasks so JoinSet stays bounded.
+                while conn_tasks.try_join_next().is_some() {}
                 let _ = stream.set_nodelay(true);
                 let st = state.clone();
-                tokio::spawn(async move {
+                conn_tasks.spawn(async move {
                     let io = TokioIo::new(stream);
                     let svc = service_fn(move |req| {
                         let st = st.clone();
@@ -158,6 +190,8 @@ pub async fn serve(cfg: GatewayConfig) -> Result<(), GwError> {
                     });
                     let _ = http1::Builder::new()
                         .keep_alive(true)
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(Duration::from_secs(10))
                         .serve_connection(io, svc)
                         .await;
                 });
@@ -176,6 +210,17 @@ pub async fn serve(cfg: GatewayConfig) -> Result<(), GwError> {
             }
         }
     }
+
+    // Graceful shutdown: stop accepting, cancel active connections, SSE streams, and dedup tasks,
+    // then drain all background child reapers BEFORE dropping the Tokio runtime!
+    drop(listener);
+    let _ = state.shutdown_tx.send(true);
+    state.dedup.cancel_all();
+    conn_tasks.abort_all();
+    while conn_tasks.join_next().await.is_some() {}
+    state.drain_streams().await;
+    state.pool.drain_reapers().await;
+    state.pool.begin_shutdown();
     Ok(())
 }
 
@@ -292,7 +337,7 @@ fn json_response(status: StatusCode, body: &Value, extra_headers: &[(&str, &str)
         .unwrap()
 }
 
-fn error_response(err: &GwError) -> Response<RespBody> {
+fn error_response_with_headers(err: &GwError, extra_headers: &[(&str, &str)]) -> Response<RespBody> {
     let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let body = json!({
         "error": {
@@ -300,7 +345,14 @@ fn error_response(err: &GwError) -> Response<RespBody> {
             "code": err.code
         }
     });
-    json_response(status, &body, &[("X-GW-Error-Tag", err.code)])
+    let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(1 + extra_headers.len());
+    hdrs.push(("X-GW-Error-Tag", err.code));
+    hdrs.extend_from_slice(extra_headers);
+    json_response(status, &body, &hdrs)
+}
+
+fn error_response(err: &GwError) -> Response<RespBody> {
+    error_response_with_headers(err, &[])
 }
 
 fn empty_response(status: StatusCode, extra_headers: &[(&str, &str)]) -> Response<RespBody> {
@@ -318,11 +370,11 @@ fn check_host_and_origin(req: &Request<Incoming>, port: u16) -> Result<(), GwErr
     if req.headers().contains_key(ORIGIN) {
         return Err(GwError::forbidden());
     }
-    let host = req
-        .headers()
-        .get(HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let hosts: Vec<_> = req.headers().get_all(HOST).iter().collect();
+    if hosts.len() != 1 {
+        return Err(GwError::forbidden());
+    }
+    let host = hosts[0].to_str().map_err(|_| GwError::forbidden())?;
     let ok = host == format!("127.0.0.1:{port}")
         || host == format!("localhost:{port}")
         || host == format!("[::1]:{port}");
@@ -334,29 +386,25 @@ fn check_host_and_origin(req: &Request<Incoming>, port: u16) -> Result<(), GwErr
 
 fn check_bearer_auth(req: &Request<Incoming>, token: &str, allow_goog_key: bool) -> Result<(), GwError> {
     let expected = format!("Bearer {token}");
-    let auth_values: Vec<&str> = req
-        .headers()
-        .get_all("authorization")
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .collect();
+    let raw_auth: Vec<_> = req.headers().get_all("authorization").iter().collect();
 
-    let candidate = if !auth_values.is_empty() {
-        if auth_values.len() != 1 {
+    let candidate = if !raw_auth.is_empty() {
+        if raw_auth.len() != 1 {
             return Err(GwError::unauthorized());
         }
-        auth_values[0].to_string()
+        raw_auth[0]
+            .to_str()
+            .map_err(|_| GwError::unauthorized())?
+            .to_string()
     } else if allow_goog_key {
-        let key_values: Vec<&str> = req
-            .headers()
-            .get_all("x-goog-api-key")
-            .iter()
-            .filter_map(|v| v.to_str().ok())
-            .collect();
-        if key_values.len() != 1 {
+        let raw_keys: Vec<_> = req.headers().get_all("x-goog-api-key").iter().collect();
+        if raw_keys.len() != 1 {
             return Err(GwError::unauthorized());
         }
-        format!("Bearer {}", key_values[0])
+        let key_str = raw_keys[0]
+            .to_str()
+            .map_err(|_| GwError::unauthorized())?;
+        format!("Bearer {key_str}")
     } else {
         return Err(GwError::unauthorized());
     };
@@ -489,14 +537,14 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Res
         return error_response(&err);
     }
 
-    // GET /v1/models
+    // GET /v1/models, /text/v1/models, /raw/v1/models
     if matches!(endpoint, ParsedEndpoint::Models) {
         if !query.is_empty() {
             return error_response(&GwError::bad_request());
         }
         let data: Vec<Value> = advertised_models()
             .into_iter()
-            .map(|id| json!({"id": id, "object": "model", "owned_by": "agm"}))
+            .map(|id| json!({"id": id, "object": "model", "created": 0, "owned_by": "gemini-web-mcp"}))
             .collect();
         return json_response(StatusCode::OK, &json!({"object": "list", "data": data}), &[]);
     }
@@ -587,19 +635,26 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Res
     }
 }
 
-fn extract_text_parts_owned(val: Value, expected_type: Option<&str>) -> Result<String, GwError> {
+fn extract_text_parts_owned(
+    val: Value,
+    expected_type: Option<&str>,
+    allow_blank: bool,
+) -> Result<String, GwError> {
     if expected_type.is_some() {
         if let Value::String(s) = val {
-            if !valid_text(&s, PROMPT_BYTES) {
+            if !valid_maybe_text(&s, PROMPT_BYTES, allow_blank) {
                 return Err(GwError::bad_request());
             }
             return Ok(s);
         }
     }
     let arr = match val {
-        Value::Array(a) if !a.is_empty() => a,
+        Value::Array(a) if !a.is_empty() || allow_blank => a,
         _ => return Err(GwError::bad_request()),
     };
+    if arr.is_empty() {
+        return Ok(String::new());
+    }
     if arr.len() == 1 {
         let mut iter = arr.into_iter();
         let mut obj = match iter.next().unwrap() {
@@ -618,7 +673,7 @@ fn extract_text_parts_owned(val: Value, expected_type: Option<&str>) -> Result<S
             Some(Value::String(s)) => s,
             _ => return Err(GwError::bad_request()),
         };
-        if !valid_text(&s, PROMPT_BYTES) {
+        if !valid_maybe_text(&s, PROMPT_BYTES, allow_blank) {
             return Err(GwError::bad_request());
         }
         return Ok(s);
@@ -643,7 +698,7 @@ fn extract_text_parts_owned(val: Value, expected_type: Option<&str>) -> Result<S
         };
         joined.push_str(&t);
     }
-    if !valid_text(&joined, PROMPT_BYTES) {
+    if !valid_maybe_text(&joined, PROMPT_BYTES, allow_blank) {
         return Err(GwError::bad_request());
     }
     Ok(joined)
@@ -742,8 +797,9 @@ fn strip_profile_fields(
             check_allowed_fields(so_obj, &["include_usage"])?;
         }
         obj.remove("max_completion_tokens");
+        obj.remove("max_tokens");
         if profile == Profile::Raw {
-            for key in ["max_tokens", "temperature", "top_p", "metadata", "user", "n", "presence_penalty", "frequency_penalty"] {
+            for key in ["temperature", "top_p", "metadata", "user", "n", "presence_penalty", "frequency_penalty"] {
                 obj.remove(key);
             }
         }
@@ -754,8 +810,15 @@ fn strip_profile_fields(
 fn parse_openai_request(
     obj: &mut Map<String, Value>,
     responses: bool,
-    raw_profile: bool,
+    profile: Profile,
 ) -> Result<(String, Option<String>, String, bool), GwError> {
+    let raw_profile = profile == Profile::Raw;
+    let allow_blank_system = profile != Profile::Standard;
+    let route = if responses {
+        WireRoute::Responses
+    } else {
+        WireRoute::Chat
+    };
     let (allowed, effort, source, kind): (&[&str], Option<String>, Value, &str) = if responses {
         check_allowed_fields(
             obj,
@@ -808,7 +871,7 @@ fn parse_openai_request(
     if responses {
         if let Some(inst) = obj.remove("instructions") {
             let s = match inst {
-                Value::String(s) if valid_text(&s, PROMPT_BYTES) => s,
+                Value::String(s) if valid_maybe_text(&s, PROMPT_BYTES, allow_blank_system) => s,
                 _ => return Err(GwError::bad_request()),
             };
             messages.push(Message {
@@ -817,14 +880,15 @@ fn parse_openai_request(
             });
         }
         if let Value::String(s) = source {
-            if !valid_text(&s, PROMPT_BYTES) {
+            if !valid_maybe_text(&s, PROMPT_BYTES, false) {
                 return Err(GwError::bad_request());
             }
             messages.push(Message {
                 role: "user".into(),
                 text: s,
             });
-            let prompt = frame_messages_owned(messages, raw_profile)?;
+            let prompt =
+                frame_messages_with_options(messages, raw_profile, Some(route), allow_blank_system)?;
             return Ok((model, effort, prompt, stream));
         }
     }
@@ -848,20 +912,24 @@ fn parse_openai_request(
             Some(Value::String(r)) if matches!(r.as_str(), "user" | "assistant" | "system" | "developer") => r,
             _ => return Err(GwError::bad_request()),
         };
+        let blank_ok = allow_blank_system && matches!(role.as_str(), "system" | "developer");
         let content = m.remove("content").ok_or_else(GwError::bad_request)?;
-        let text = extract_text_parts_owned(content, Some(kind))?;
+        let text = extract_text_parts_owned(content, Some(kind), blank_ok)?;
         messages.push(Message { role, text });
     }
 
-    let prompt = frame_messages_owned(messages, raw_profile)?;
+    let prompt =
+        frame_messages_with_options(messages, raw_profile, Some(route), allow_blank_system)?;
     Ok((model, effort, prompt, stream))
 }
 
 fn parse_vertex_request(
     obj: &mut Map<String, Value>,
     model: String,
-    raw_profile: bool,
+    profile: Profile,
 ) -> Result<(String, String), GwError> {
+    let raw_profile = profile == Profile::Raw;
+    let allow_blank_system = profile != Profile::Standard;
     check_allowed_fields(obj, &["contents", "systemInstruction"])?;
     let contents = match obj.remove("contents") {
         Some(Value::Array(a)) if !a.is_empty() => a,
@@ -877,7 +945,7 @@ fn parse_vertex_request(
         let parts = i_obj.remove("parts").ok_or_else(GwError::bad_request)?;
         messages.push(Message {
             role: "system".into(),
-            text: extract_text_parts_owned(parts, None)?,
+            text: extract_text_parts_owned(parts, None, allow_blank_system)?,
         });
     }
     for item in contents {
@@ -895,10 +963,15 @@ fn parse_vertex_request(
         let parts = m.remove("parts").ok_or_else(GwError::bad_request)?;
         messages.push(Message {
             role,
-            text: extract_text_parts_owned(parts, None)?,
+            text: extract_text_parts_owned(parts, None, false)?,
         });
     }
-    let prompt = frame_messages_owned(messages, raw_profile)?;
+    let prompt = frame_messages_with_options(
+        messages,
+        raw_profile,
+        Some(WireRoute::Gemini),
+        allow_blank_system,
+    )?;
     Ok((model, prompt))
 }
 
@@ -936,31 +1009,22 @@ async fn handle_inference(
                 Some(m) => m,
                 None => return error_response(&GwError::bad_request()),
             };
-            let (model, content) = match parse_vertex_request(&mut obj, m, raw_profile) {
+            let (model, content) = match parse_vertex_request(&mut obj, m, profile) {
                 Ok(v) => v,
                 Err(e) => return error_response(&e),
             };
             (model, gemini_effort, content, route == WireRoute::Gemini)
         }
         WireRoute::Chat | WireRoute::Responses => {
-            match parse_openai_request(&mut obj, route == WireRoute::Responses, raw_profile) {
+            match parse_openai_request(&mut obj, route == WireRoute::Responses, profile) {
                 Ok(v) => v,
                 Err(e) => return error_response(&e),
             }
         }
     };
 
-    // Opt-in `--allow-prompt-ref <dir>` sidecar resolution (ONLY on /raw/ routes).
-    if raw_profile {
-        if let Some(ref allowed_dir) = state.allow_prompt_ref {
-            match resolve_prompt_ref(&prompt, allowed_dir) {
-                Ok(Some(resolved)) => prompt = resolved,
-                Ok(None) => {}
-                Err(e) => return error_response(&e),
-            }
-        }
-    }
-
+    // Route model BEFORE resolving/unlinking sidecar prompt-ref files so bad models/conflicts
+    // fail closed without permanently deleting the caller's sidecar file (P1-1).
     let decision: RouteDecision = match route_model(
         &raw_model,
         explicit_mode.as_deref(),
@@ -969,6 +1033,42 @@ async fn handle_inference(
         Ok(d) => d,
         Err(e) => return error_response(&e),
     };
+
+    // Opt-in `--allow-prompt-ref <dir>` sidecar resolution (ONLY on /raw/ routes).
+    // Fail closed with 400 if a `/raw/` prompt carries `GW_PROMPT_REF:` while `--allow-prompt-ref` is unset.
+    let mut existing_ref_sha: Option<String> = None;
+    if raw_profile {
+        if let Some(ref allowed_dir) = state.allow_prompt_ref {
+            let parsed_ref = match parse_prompt_ref(&prompt) {
+                Ok(p) => p.map(|r| (r.id.to_string(), r.sha256.to_string())),
+                Err(e) => return error_response(&e),
+            };
+            if let Some((ref_id, ref_sha)) = parsed_ref {
+                if decision.mode == "task"
+                    && state.dedup.is_enabled()
+                    && state
+                        .dedup
+                        .has_consumed_ref(&decision.model, &ref_id, &ref_sha)
+                {
+                    existing_ref_sha = Some(ref_sha);
+                } else {
+                    match resolve_prompt_ref_parsed(&ref_id, &ref_sha, allowed_dir) {
+                        Ok(resolved) => {
+                            if decision.mode == "task" && state.dedup.is_enabled() {
+                                state
+                                    .dedup
+                                    .remember_ref(&decision.model, &ref_id, &ref_sha);
+                            }
+                            prompt = resolved;
+                        }
+                        Err(e) => return error_response(&e),
+                    }
+                }
+            }
+        } else if prompt.trim().starts_with(PROMPT_REF_PREFIX) {
+            return error_response(&GwError::bad_request());
+        }
+    }
 
     let worker_req = match validate_worker_request(
         prompt,
@@ -984,25 +1084,44 @@ async fn handle_inference(
 
     let timeout = Duration::from_secs(req_timeout_sec);
     if is_stream {
-        return stream_inference(state, route, decision, worker_req, timeout, permit);
+        return stream_inference(
+            state,
+            route,
+            decision,
+            worker_req,
+            existing_ref_sha,
+            timeout,
+            expect_json,
+            permit,
+        );
     }
 
-    let (outcome, dedup_hit) = execute_with_dedup(&state, &decision, &worker_req, timeout).await;
+    let (outcome, dedup_hit) = execute_with_dedup(
+        &state,
+        &decision,
+        &worker_req,
+        existing_ref_sha.as_deref(),
+        timeout,
+        expect_json,
+    )
+    .await;
     drop(permit);
+    let route_hdrs = [
+        ("X-GW-Model", decision.model.as_str()),
+        ("X-GW-Mode", decision.mode),
+        ("X-GW-Effort", decision.effort),
+    ];
     match outcome {
         Ok(env) => {
             let rendered = render_json(route, &env);
-            let mut hdrs = vec![
-                ("X-GW-Model", decision.model.as_str()),
-                ("X-GW-Mode", decision.mode),
-                ("X-GW-Effort", decision.effort),
-            ];
+            let mut hdrs = Vec::with_capacity(4);
+            hdrs.extend_from_slice(&route_hdrs);
             if dedup_hit {
                 hdrs.push(("X-GW-Dedup", "hit"));
             }
             json_response(StatusCode::OK, &rendered, &hdrs)
         }
-        Err(err) => error_response(&err),
+        Err(err) => error_response_with_headers(&err, &route_hdrs),
     }
 }
 
@@ -1010,29 +1129,63 @@ async fn execute_with_dedup(
     state: &GatewayState,
     decision: &RouteDecision,
     worker_req: &WorkerRequest,
-    timeout: Duration,
+    existing_ref_sha: Option<&str>,
+    req_timeout: Duration,
+    expect_json: bool,
 ) -> (Result<WorkerEnvelope, GwError>, bool) {
+    if let Some(ref_sha) = existing_ref_sha {
+        return state
+            .dedup
+            .await_existing(&decision.model, ref_sha, req_timeout, expect_json)
+            .await;
+    }
     if decision.mode == "task" && state.dedup.is_enabled() {
+        let pool = state.pool.clone();
+        // Run the shared detached worker with server max timeout so a short-budget owner
+        // timing out never kills or broadcasts 504 to a longer-budget coalesced waiter.
+        let mut shared_req = worker_req.clone();
+        shared_req.timeout_sec = state.timeout_sec;
+        let worker_budget = Duration::from_secs(state.timeout_sec);
         state
             .dedup
-            .execute(&decision.model, &worker_req.prompt, || {
-                run_worker_call(&state.pool, worker_req, timeout)
-            })
+            .execute(
+                &decision.model,
+                &worker_req.prompt,
+                req_timeout,
+                expect_json,
+                move || async move { run_worker_call(&pool, &shared_req, worker_budget).await },
+            )
             .await
     } else {
         (
-            run_worker_call(&state.pool, worker_req, timeout).await,
+            run_worker_call(&state.pool, worker_req, req_timeout).await,
             false,
         )
     }
 }
 
+struct StreamCounterGuard {
+    active_streams: Arc<AtomicUsize>,
+    streams_done: Arc<Notify>,
+}
+
+impl Drop for StreamCounterGuard {
+    fn drop(&mut self) {
+        if self.active_streams.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.streams_done.notify_waiters();
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stream_inference(
     state: Arc<GatewayState>,
     route: WireRoute,
     decision: RouteDecision,
     worker_req: WorkerRequest,
+    existing_ref_sha: Option<String>,
     timeout: Duration,
+    expect_json: bool,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Response<RespBody> {
     let (tx, rx) = mpsc::channel::<Bytes>(32);
@@ -1041,9 +1194,24 @@ fn stream_inference(
     let mode_hdr = decision.mode;
     let effort_hdr = decision.effort;
 
+    let mut shutdown_rx = state.shutdown_tx.subscribe();
+    state.active_streams.fetch_add(1, Ordering::SeqCst);
+    let stream_guard = StreamCounterGuard {
+        active_streams: state.active_streams.clone(),
+        streams_done: state.streams_done.clone(),
+    };
+
     tokio::spawn(async move {
+        let _stream_guard = stream_guard;
         let _permit_hold = permit;
-        let work_fut = execute_with_dedup(&state, &decision, &worker_req, timeout);
+        let work_fut = execute_with_dedup(
+            &state,
+            &decision,
+            &worker_req,
+            existing_ref_sha.as_deref(),
+            timeout,
+            expect_json,
+        );
         tokio::pin!(work_fut);
 
         let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
@@ -1051,6 +1219,9 @@ fn stream_inference(
         let outcome = loop {
             tokio::select! {
                 biased;
+                _ = shutdown_rx.changed() => {
+                    return;
+                }
                 _ = tx.closed() => {
                     // Client disconnected; dropping `work_fut` triggers ChildCleanupGuard -> kill-on-drop!
                     return;
@@ -1131,6 +1302,11 @@ async fn handle_mcp(
         Some(Value::Object(m)) => m.clone(),
         Some(_) => return rpc_error(id, -32602, INVALID_REQUEST),
     };
+    if let Some(meta) = params.get("_meta") {
+        if !meta.is_object() {
+            return rpc_error(id, -32602, INVALID_REQUEST);
+        }
+    }
 
     match method {
         "ping" => rpc_result(id, json!({})),
@@ -1186,7 +1362,9 @@ async fn handle_mcp(
                                            "description": "Tasks use default. Explicit low, medium or high selects temporary chat when mode is omitted."},
                                 "mode": {"type": "string", "enum": ["chat", "task", "auto"], "default": "task",
                                          "description": "Native tasks may persist in Gemini. Auto uses task only when the prompt starts with [task] followed by whitespace and text."},
-                                "timeout_sec": {"type": "integer", "minimum": 1, "maximum": server_timeout}
+                                "timeout_sec": {"type": "integer", "minimum": 1, "maximum": server_timeout},
+                                "expect_json_object": {"type": "boolean",
+                                                       "description": "Require a single JSON object reply and retry malformed chat replies."}
                             },
                             "required": ["prompt", "model", "timeout_sec"],
                             "additionalProperties": false
@@ -1214,31 +1392,34 @@ async fn handle_mcp(
                 return rpc_error(id, -32602, INVALID_REQUEST);
             }
             let Some(prompt) = args.get("prompt").and_then(Value::as_str) else {
-                return error_response(&GwError::bad_request());
+                return rpc_error(id, -32602, INVALID_REQUEST);
             };
             let Some(raw_model) = args.get("model").and_then(Value::as_str) else {
-                return error_response(&GwError::bad_request());
+                return rpc_error(id, -32602, INVALID_REQUEST);
             };
             let Some(budget) = args.get("timeout_sec").and_then(Value::as_u64) else {
-                return error_response(&GwError::bad_request());
+                return rpc_error(id, -32602, INVALID_REQUEST);
             };
-            if budget == 0 || budget > server_timeout {
+            if budget == 0 {
+                return rpc_error(id, -32602, INVALID_REQUEST);
+            }
+            if budget > server_timeout {
                 return error_response(&GwError::bad_request());
             }
             let raw_mode = match args.get("mode") {
                 None => None,
                 Some(Value::String(s)) => Some(s.as_str()),
-                Some(_) => return error_response(&GwError::bad_request()),
+                Some(_) => return rpc_error(id, -32602, INVALID_REQUEST),
             };
             let raw_effort = match args.get("effort") {
                 None => None,
                 Some(Value::String(s)) => Some(s.as_str()),
-                Some(_) => return error_response(&GwError::bad_request()),
+                Some(_) => return rpc_error(id, -32602, INVALID_REQUEST),
             };
             let expect_json = match args.get("expect_json_object") {
                 None => false,
                 Some(Value::Bool(b)) => *b,
-                Some(_) => return error_response(&GwError::bad_request()),
+                Some(_) => return rpc_error(id, -32602, INVALID_REQUEST),
             };
 
             let resolved_mode_str = if raw_mode == Some("auto") {
@@ -1256,7 +1437,7 @@ async fn handle_mcp(
 
             let decision = match route_model(raw_model, resolved_mode_str, raw_effort) {
                 Ok(d) => d,
-                Err(e) => return error_response(&e),
+                Err(_) => return rpc_error(id, -32602, INVALID_REQUEST),
             };
             let worker_req = match validate_worker_request(
                 prompt.to_string(),
@@ -1267,12 +1448,18 @@ async fn handle_mcp(
                 expect_json,
             ) {
                 Ok(r) => r,
-                Err(e) => return error_response(&e),
+                Err(_) => return rpc_error(id, -32602, INVALID_REQUEST),
             };
 
-            let (outcome, _) =
-                execute_with_dedup(&state, &decision, &worker_req, Duration::from_secs(budget))
-                    .await;
+            let (outcome, _) = execute_with_dedup(
+                &state,
+                &decision,
+                &worker_req,
+                None,
+                Duration::from_secs(budget),
+                expect_json,
+            )
+            .await;
             match outcome {
                 Ok(env) => {
                     let text = serde_json::to_string(&env.to_json_value()).unwrap_or_default();

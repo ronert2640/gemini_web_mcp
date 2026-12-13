@@ -110,22 +110,15 @@ pub fn validate_prompt_ref_dir(dir: &Path) -> Result<(), GwError> {
     verify_dir_fd(fd)
 }
 
-/// Resolve a `GW_PROMPT_REF:<id>:<sha256>` sidecar file securely and unlink it on read.
-///
-/// Security invariants:
-/// 1. Opens `allowed_dir` with `O_DIRECTORY | O_NOFOLLOW` and verifies `S_IFDIR`,
-///    `st_uid == geteuid()`, and `(st_mode & 0o077) == 0` (owner-only, rejecting e.g. `/tmp` or `0755`).
-/// 2. Only opens direct child inside `allowed_dir` using `openat` + `O_NOFOLLOW` (no symlinks, no traversal).
-/// 3. Verifies via `fstat`: regular file (`S_ISREG`), `st_uid == geteuid()`, `st_nlink == 1`,
-///    and `0 < st_size <= 2 MiB`.
-/// 4. Reads at most `2 MiB + 1` bytes; rejects files exceeding `2 MiB` with `413 GW_LIMIT`.
-/// 5. Verifies SHA-256 in constant time against `<sha256>`.
-/// 6. Validates UTF-8 & non-whitespace.
-/// 7. Unlinks the sidecar file via `unlinkat` so each ref is strictly single-use.
-pub fn resolve_prompt_ref(text: &str, allowed_dir: &Path) -> Result<Option<String>, GwError> {
-    let Some(parsed) = parse_prompt_ref(text)? else {
-        return Ok(None);
-    };
+/// Resolve a pre-parsed `(id, sha256)` sidecar file inside `allowed_dir` and fail closed on `unlinkat`.
+pub fn resolve_prompt_ref_parsed(
+    id: &str,
+    expected_sha256: &str,
+    allowed_dir: &Path,
+) -> Result<String, GwError> {
+    if !is_safe_ref_id(id) || !is_hex_sha256(expected_sha256) {
+        return Err(GwError::bad_request());
+    }
 
     let c_dir =
         CString::new(allowed_dir.as_os_str().as_bytes()).map_err(|_| GwError::bad_request())?;
@@ -141,14 +134,25 @@ pub fn resolve_prompt_ref(text: &str, allowed_dir: &Path) -> Result<Option<Strin
     let _dir_guard = OwnedFd(dirfd);
     verify_dir_fd(dirfd)?;
 
-    let c_name = CString::new(parsed.id).map_err(|_| GwError::bad_request())?;
-    let fd = unsafe {
+    let mut c_name = CString::new(id).map_err(|_| GwError::bad_request())?;
+    let mut fd = unsafe {
         libc::openat(
             dirfd,
             c_name.as_ptr(),
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
+    if fd < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+        let alt = format!("{id}.prompt");
+        c_name = CString::new(alt).map_err(|_| GwError::bad_request())?;
+        fd = unsafe {
+            libc::openat(
+                dirfd,
+                c_name.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            )
+        };
+    }
     if fd < 0 {
         return Err(GwError::bad_request());
     }
@@ -182,7 +186,7 @@ pub fn resolve_prompt_ref(text: &str, allowed_dir: &Path) -> Result<Option<Strin
     let actual_digest = sha256_hex(&buf);
     let digest_ok: bool = actual_digest
         .as_bytes()
-        .ct_eq(parsed.sha256.as_bytes())
+        .ct_eq(expected_sha256.as_bytes())
         .into();
     if !digest_ok {
         return Err(GwError::bad_request());
@@ -193,9 +197,31 @@ pub fn resolve_prompt_ref(text: &str, allowed_dir: &Path) -> Result<Option<Strin
         return Err(GwError::bad_request());
     }
 
-    // Drop file descriptor before unlinking (unlink works either way on Linux, drop keeps it tidy).
+    // Drop file descriptor before unlinking, and fail closed if unlinkat fails
+    // (prevents concurrent double-consumption and non-writable 0500 dir replay).
     drop(file);
-    let _ = unsafe { libc::unlinkat(dirfd, c_name.as_ptr(), 0) };
+    if unsafe { libc::unlinkat(dirfd, c_name.as_ptr(), 0) } != 0 {
+        return Err(GwError::bad_request());
+    }
 
-    Ok(Some(content))
+    Ok(content)
+}
+
+/// Resolve a `GW_PROMPT_REF:<id>:<sha256>` sidecar file securely and unlink it on read.
+///
+/// Security invariants:
+/// 1. Opens `allowed_dir` with `O_DIRECTORY | O_NOFOLLOW` and verifies `S_IFDIR`,
+///    `st_uid == geteuid()`, and `(st_mode & 0o077) == 0` (owner-only, rejecting e.g. `/tmp` or `0755`).
+/// 2. Only opens direct child inside `allowed_dir` using `openat` + `O_NOFOLLOW` (no symlinks, no traversal).
+/// 3. Verifies via `fstat`: regular file (`S_ISREG`), `st_uid == geteuid()`, `st_nlink == 1`,
+///    and `0 < st_size <= 2 MiB`.
+/// 4. Reads at most `2 MiB + 1` bytes; rejects files exceeding `2 MiB` with `413 GW_LIMIT`.
+/// 5. Verifies SHA-256 in constant time against `<sha256>`.
+/// 6. Validates UTF-8 & non-whitespace.
+/// 7. Unlinks the sidecar file via `unlinkat` and fails closed on error so each ref is strictly single-use.
+pub fn resolve_prompt_ref(text: &str, allowed_dir: &Path) -> Result<Option<String>, GwError> {
+    let Some(parsed) = parse_prompt_ref(text)? else {
+        return Ok(None);
+    };
+    resolve_prompt_ref_parsed(parsed.id, parsed.sha256, allowed_dir).map(Some)
 }

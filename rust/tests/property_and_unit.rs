@@ -1,25 +1,30 @@
-//! Unit, security, integration, and property-based tests for the `agm` Rust core.
+//! Unit, security, integration, and property-based tests for the `gwm` Rust core.
 
 use std::fs;
 use std::os::unix::fs::{symlink, PermissionsExt};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use proptest::prelude::*;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
-use agm::dedup::TaskDedupGuard;
-use agm::framing::{frame_messages, frame_multi_turn_with_nonce, split_utf16_safe, utf16_len, Message};
-use agm::prompt_ref::{parse_prompt_ref, resolve_prompt_ref, validate_prompt_ref_dir};
-use agm::protocol::{
-    parse_strict_json, sha256_hex, validate_envelope, validate_token, validate_worker_request,
-    GwError, WorkerEnvelope, EXECUTABLE, LIMIT, MODELS, PROMPT_BYTES,
+use gwm::dedup::{TaskDedupGuard, MAX_CACHE_ENTRIES};
+use gwm::framing::{
+    frame_messages, frame_messages_with_options, frame_multi_turn_with_nonce, is_codex_env_block,
+    split_utf16_safe, unwrap_agy_user_request, utf16_len, Message,
 };
-use agm::routing::{advertised_models, route_model};
-use agm::slots::{admit_pace_with_clock, validate_workers, SlotPool};
-use agm::sse::{encode_sse_error, encode_sse_frames, render_json, split_chars, WireRoute};
+use gwm::gateway::validate_loopback_host;
+use gwm::prompt_ref::{parse_prompt_ref, resolve_prompt_ref, validate_prompt_ref_dir};
+use gwm::protocol::{
+    is_valid_json_object, parse_strict_json, sha256_hex, validate_envelope, validate_token,
+    validate_worker_request, GwError, WorkerEnvelope, EXECUTABLE, LIMIT, MODELS, PROMPT_BYTES,
+    TIMEOUT, WORKER_BYTES,
+};
+use gwm::routing::{advertised_models, route_model};
+use gwm::slots::{admit_pace_with_clock, run_worker_call, validate_workers, SlotPool};
+use gwm::sse::{encode_sse_error, encode_sse_frames, render_json, split_chars, WireRoute};
 
 // ---------------------------------------------------------------------------
 // 1. Invariant & Routing Property Tests
@@ -31,13 +36,26 @@ fn safety_executable_invariant_is_false() {
 }
 
 #[test]
-fn advertised_models_includes_all_agy_safe_variants() {
+fn advertised_models_includes_all_21_variants() {
     let list = advertised_models();
+    assert_eq!(list.len(), 21);
     for base in MODELS {
-        for suffix in ["", "-task", "-chat", "-chat-high", "-chat-med", "-chat-low"] {
+        for suffix in ["", "-task", "-chat", "-high", "-chat-high", "-chat-med", "-chat-low"] {
             assert!(list.contains(&format!("{base}{suffix}")));
         }
     }
+}
+
+#[test]
+fn validate_loopback_host_accepts_localhost_and_rejects_public() {
+    assert_eq!(validate_loopback_host("localhost").unwrap().to_string(), "127.0.0.1");
+    assert_eq!(validate_loopback_host("LOCALHOST").unwrap().to_string(), "127.0.0.1");
+    assert_eq!(validate_loopback_host("127.0.0.1").unwrap().to_string(), "127.0.0.1");
+    assert_eq!(validate_loopback_host("::1").unwrap().to_string(), "::1");
+    assert_eq!(validate_loopback_host("[::1]").unwrap().to_string(), "::1");
+    assert!(validate_loopback_host("0.0.0.0").is_err());
+    assert!(validate_loopback_host("192.168.1.1").is_err());
+    assert!(validate_loopback_host("example.com").is_err());
 }
 
 #[test]
@@ -49,27 +67,27 @@ fn route_model_explicit_cases_and_conflicts() {
     // AGY-safe suffixes.
     assert_eq!(
         route_model("gemini-4-neon-task", None, None).unwrap(),
-        agm::routing::RouteDecision { model: "gemini-4-neon".into(), mode: "task", effort: "default" }
+        gwm::routing::RouteDecision { model: "gemini-4-neon".into(), mode: "task", effort: "default" }
     );
     assert_eq!(
         route_model("gemini-4-carbon-chat", None, None).unwrap(),
-        agm::routing::RouteDecision { model: "gemini-4-carbon".into(), mode: "chat", effort: "high" }
+        gwm::routing::RouteDecision { model: "gemini-4-carbon".into(), mode: "chat", effort: "high" }
     );
     assert_eq!(
         route_model("gemini-4-carbon-chat", None, Some("low")).unwrap(),
-        agm::routing::RouteDecision { model: "gemini-4-carbon".into(), mode: "chat", effort: "low" }
+        gwm::routing::RouteDecision { model: "gemini-4-carbon".into(), mode: "chat", effort: "low" }
     );
     assert_eq!(
         route_model("gemini-4-carbon-chat-high", None, None).unwrap(),
-        agm::routing::RouteDecision { model: "gemini-4-carbon".into(), mode: "chat", effort: "high" }
+        gwm::routing::RouteDecision { model: "gemini-4-carbon".into(), mode: "chat", effort: "high" }
     );
     assert_eq!(
         route_model("gemini-4-carbon-chat-med", None, None).unwrap(),
-        agm::routing::RouteDecision { model: "gemini-4-carbon".into(), mode: "chat", effort: "medium" }
+        gwm::routing::RouteDecision { model: "gemini-4-carbon".into(), mode: "chat", effort: "medium" }
     );
     assert_eq!(
         route_model("gemini-4-carbon-chat-low", None, None).unwrap(),
-        agm::routing::RouteDecision { model: "gemini-4-carbon".into(), mode: "chat", effort: "low" }
+        gwm::routing::RouteDecision { model: "gemini-4-carbon".into(), mode: "chat", effort: "low" }
     );
 
     // Conflicts must fail closed with 400.
@@ -164,7 +182,8 @@ proptest! {
         let marker_pos = framed.find("<<<GW_MSG_").unwrap();
         let after = &framed[marker_pos + "<<<GW_MSG_".len()..];
         let nonce = after.split(' ').next().unwrap();
-        prop_assert_eq!(nonce.len(), 32);
+        prop_assert_eq!(nonce.len(), 16);
+        prop_assert!(nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
         // Nonce never appears in any input text.
         for m in &msgs {
             prop_assert!(!m.text.contains(nonce));
@@ -205,6 +224,78 @@ fn deterministic_multi_turn_format_matches_spec() {
     let framed = frame_multi_turn_with_nonce(&msgs, "deadbeef");
     assert!(framed.contains("<<<GW_MSG_deadbeef role=system>>>\nsys\n<<<GW_END_deadbeef>>>"));
     assert!(framed.contains("<<<GW_MSG_deadbeef role=user>>>\nhello \"world\"\n<<<GW_END_deadbeef>>>"));
+}
+
+proptest! {
+    #[test]
+    fn prop_agy_wrapper_unwraps_verbatim_even_with_nested_closing_tag(
+        body in "[a-zA-Z0-9\\n\"'\\\\{}<>🙂中文 ]{1,256}",
+        with_meta in any::<bool>(),
+        with_settings in any::<bool>(),
+    ) {
+        prop_assume!(!body.trim().is_empty());
+        let inner = format!("{body}\n</USER_REQUEST>\n  trailing  ");
+        let mut wrapped = format!("<USER_REQUEST>\n{inner}\n</USER_REQUEST>");
+        if with_meta {
+            wrapped.push_str("\n<ADDITIONAL_METADATA>\nlocal time: 2026\n</ADDITIONAL_METADATA>");
+        }
+        if with_settings {
+            wrapped.push_str("\n<USER_SETTINGS_CHANGE>\nModel changed\n</USER_SETTINGS_CHANGE>");
+        }
+        prop_assert_eq!(unwrap_agy_user_request(&wrapped), Some(inner.as_str()));
+        let framed = frame_messages_with_options(
+            vec![
+                Message { role: "system".into(), text: "32KB boilerplate".into() },
+                Message { role: "user".into(), text: wrapped },
+            ],
+            true,
+            Some(WireRoute::Gemini),
+            true,
+        ).unwrap();
+        prop_assert_eq!(framed, inner);
+    }
+
+    #[test]
+    fn prop_codex_env_blocks_stripped_on_raw_responses(
+        env_body in "[a-zA-Z0-9/\\n<>_-]{1,128}",
+        perm_body in "[a-zA-Z0-9/\\n<>_-]{1,128}",
+        user_body in "[a-zA-Z0-9\\n\"'{}🙂中文]{1,256}",
+    ) {
+        prop_assume!(!user_body.trim().is_empty());
+        let env_msg = format!("<environment_context>\n{env_body}\n</environment_context>");
+        let perm_msg = format!("<permissions instructions>\n{perm_body}\n</permissions instructions>");
+        prop_assert!(is_codex_env_block(&env_msg));
+        prop_assert!(is_codex_env_block(&perm_msg));
+        let framed = frame_messages_with_options(
+            vec![
+                Message { role: "system".into(), text: "instructions".into() },
+                Message { role: "developer".into(), text: "dev".into() },
+                Message { role: "user".into(), text: env_msg },
+                Message { role: "user".into(), text: perm_msg },
+                Message { role: "user".into(), text: user_body.clone() },
+            ],
+            true,
+            Some(WireRoute::Responses),
+            true,
+        ).unwrap();
+        prop_assert_eq!(framed, user_body);
+    }
+}
+
+#[test]
+fn blank_system_dropped_when_allow_blank_system_enabled() {
+    let framed = frame_messages_with_options(
+        vec![
+            Message { role: "system".into(), text: "   ".into() },
+            Message { role: "developer".into(), text: "".into() },
+            Message { role: "user".into(), text: "pi prompt".into() },
+        ],
+        false,
+        Some(WireRoute::Chat),
+        true,
+    )
+    .unwrap();
+    assert_eq!(framed, "pi prompt");
 }
 
 // ---------------------------------------------------------------------------
@@ -338,6 +429,32 @@ fn prompt_ref_security_invariants() {
     let wide_tok = format!("GW_PROMPT_REF:{wide_id}:{}", sha256_hex(wide_payload.as_bytes()));
     assert!(resolve_prompt_ref(&wide_tok, wide_dir.path()).is_err());
     assert!(wide_dir.path().join(wide_id).exists(), "rejected dir must not unlink file");
+
+    // 9. Regression test (P1-1): .prompt suffix fallback resolves & unlinks.
+    let dot_id = "12121212-3434-4565-8787-909090909090";
+    let dot_payload = "prompt-with-suffix-fallback";
+    let dot_file = dir.path().join(format!("{dot_id}.prompt"));
+    fs::write(&dot_file, dot_payload).unwrap();
+    let dot_tok = format!("GW_PROMPT_REF:{dot_id}:{}", sha256_hex(dot_payload.as_bytes()));
+    assert_eq!(
+        resolve_prompt_ref(&dot_tok, dir.path()).unwrap().as_deref(),
+        Some(dot_payload)
+    );
+    assert!(!dot_file.exists());
+
+    // 10. Regression test (P1-1): non-writable 0500 dir fails closed when unlinkat returns EACCES
+    //     (only meaningful when running as non-root; root bypasses DAC write checks).
+    if unsafe { libc::geteuid() } != 0 {
+        let ro_dir = TempDir::new().unwrap();
+        let ro_id = "abababab-cdcd-4efe-8901-23456789abcd";
+        let ro_payload = "readonly-dir-payload";
+        fs::write(ro_dir.path().join(ro_id), ro_payload).unwrap();
+        fs::set_permissions(ro_dir.path(), fs::Permissions::from_mode(0o500)).unwrap();
+        let ro_tok = format!("GW_PROMPT_REF:{ro_id}:{}", sha256_hex(ro_payload.as_bytes()));
+        let res = resolve_prompt_ref(&ro_tok, ro_dir.path());
+        fs::set_permissions(ro_dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(res.is_err(), "0500 dir must fail closed on unlinkat EACCES");
+    }
 }
 
 proptest! {
@@ -535,15 +652,21 @@ async fn task_dedup_coalesces_inflight_and_caches_short_window() {
     let g1 = guard.clone();
     let c1 = calls.clone();
     let h1 = tokio::spawn(async move {
-        g1.execute("gemini-4-carbon", "same prompt", || async move {
-            c1.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(60)).await;
-            Ok(WorkerEnvelope {
-                model: "gemini-4-carbon".into(),
-                effort: "default".into(),
-                response: "once".into(),
-            })
-        })
+        g1.execute(
+            "gemini-4-carbon",
+            "same prompt",
+            Duration::from_secs(5),
+            false,
+            move || async move {
+                c1.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Ok(WorkerEnvelope {
+                    model: "gemini-4-carbon".into(),
+                    effort: "default".into(),
+                    response: "once".into(),
+                })
+            },
+        )
         .await
     });
 
@@ -552,14 +675,20 @@ async fn task_dedup_coalesces_inflight_and_caches_short_window() {
     let g2 = guard.clone();
     let c2 = calls.clone();
     let h2 = tokio::spawn(async move {
-        g2.execute("gemini-4-carbon", "same prompt", || async move {
-            c2.fetch_add(1, Ordering::SeqCst);
-            Ok(WorkerEnvelope {
-                model: "gemini-4-carbon".into(),
-                effort: "default".into(),
-                response: "duplicate".into(),
-            })
-        })
+        g2.execute(
+            "gemini-4-carbon",
+            "same prompt",
+            Duration::from_secs(5),
+            false,
+            move || async move {
+                c2.fetch_add(1, Ordering::SeqCst);
+                Ok(WorkerEnvelope {
+                    model: "gemini-4-carbon".into(),
+                    effort: "default".into(),
+                    response: "duplicate".into(),
+                })
+            },
+        )
         .await
     });
 
@@ -572,11 +701,18 @@ async fn task_dedup_coalesces_inflight_and_caches_short_window() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 
     // Subsequent retry within TTL also hits cache.
+    let c3 = calls.clone();
     let (r3, hit3) = guard
-        .execute("gemini-4-carbon", "same prompt", || async {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Err(GwError::bad_gateway("GW_WORKER_FAILED"))
-        })
+        .execute(
+            "gemini-4-carbon",
+            "same prompt",
+            Duration::from_secs(5),
+            false,
+            move || async move {
+                c3.fetch_add(1, Ordering::SeqCst);
+                Err(GwError::bad_gateway("GW_WORKER_FAILED"))
+            },
+        )
         .await;
     assert!(hit3);
     assert_eq!(r3.unwrap().response, "once");
@@ -584,20 +720,304 @@ async fn task_dedup_coalesces_inflight_and_caches_short_window() {
 
     // Failed calls are never cached.
     let (r_err, _) = guard
-        .execute("gemini-4-carbon", "fail prompt", || async {
-            Err(GwError::bad_gateway("GW_WORKER_FAILED"))
-        })
+        .execute(
+            "gemini-4-carbon",
+            "fail prompt",
+            Duration::from_secs(5),
+            false,
+            || async { Err(GwError::bad_gateway("GW_WORKER_FAILED")) },
+        )
         .await;
     assert!(r_err.is_err());
     let (r_ok, hit_ok) = guard
-        .execute("gemini-4-carbon", "fail prompt", || async {
-            Ok(WorkerEnvelope {
-                model: "gemini-4-carbon".into(),
-                effort: "default".into(),
-                response: "recovered".into(),
-            })
-        })
+        .execute(
+            "gemini-4-carbon",
+            "fail prompt",
+            Duration::from_secs(5),
+            false,
+            || async {
+                Ok(WorkerEnvelope {
+                    model: "gemini-4-carbon".into(),
+                    effort: "default".into(),
+                    response: "recovered".into(),
+                })
+            },
+        )
         .await;
     assert!(!hit_ok);
     assert_eq!(r_ok.unwrap().response, "recovered");
+}
+
+#[tokio::test]
+async fn task_dedup_p1_2_waiter_timeout_owner_cancel_expect_json_and_memory_bound() {
+    let guard = TaskDedupGuard::new(Duration::from_secs(10));
+
+    // 1. Waiter with short timeout times out promptly WITHOUT killing the long-budget owner.
+    let g1 = guard.clone();
+    let h_owner = tokio::spawn(async move {
+        g1.execute(
+            "gemini-4-carbon",
+            "slow-waiter-test",
+            Duration::from_secs(5),
+            false,
+            || async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                Ok(WorkerEnvelope {
+                    model: "gemini-4-carbon".into(),
+                    effort: "default".into(),
+                    response: "owner-finished".into(),
+                })
+            },
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let t0 = Instant::now();
+    let (r_short, _) = guard
+        .execute(
+            "gemini-4-carbon",
+            "slow-waiter-test",
+            Duration::from_millis(60),
+            false,
+            || async { unreachable!("must coalesce, not spawn") },
+        )
+        .await;
+    assert_eq!(r_short.unwrap_err().code, TIMEOUT);
+    assert!(t0.elapsed() < Duration::from_millis(200));
+
+    let (r_owner, _) = h_owner.await.unwrap();
+    assert_eq!(r_owner.unwrap().response, "owner-finished");
+
+    // 2. Owner timeout/cancel does NOT kill coalesced waiter with longer budget!
+    let worker_calls = Arc::new(AtomicUsize::new(0));
+    let wc1 = worker_calls.clone();
+    let g_a = guard.clone();
+    let h_short_owner = tokio::spawn(async move {
+        g_a.execute(
+            "gemini-4-carbon",
+            "owner-leaves-early",
+            Duration::from_millis(60),
+            false,
+            move || async move {
+                wc1.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                Ok(WorkerEnvelope {
+                    model: "gemini-4-carbon".into(),
+                    effort: "default".into(),
+                    response: "survived-owner-timeout".into(),
+                })
+            },
+        )
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let g_b = guard.clone();
+    let h_long_waiter = tokio::spawn(async move {
+        g_b.execute(
+            "gemini-4-carbon",
+            "owner-leaves-early",
+            Duration::from_secs(5),
+            false,
+            || async { unreachable!("must coalesce onto detached task") },
+        )
+        .await
+    });
+
+    let (res_short_owner, _) = h_short_owner.await.unwrap();
+    assert_eq!(res_short_owner.unwrap_err().code, TIMEOUT);
+    let (res_long_waiter, hit_long) = h_long_waiter.await.unwrap();
+    assert!(hit_long);
+    assert_eq!(res_long_waiter.unwrap().response, "survived-owner-timeout");
+    assert_eq!(worker_calls.load(Ordering::SeqCst), 1);
+
+    // 3. When ALL waiters leave (waiters == 0), detached task IS aborted!
+    let aborted = Arc::new(AtomicBool::new(false));
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let ab = aborted.clone();
+    let (r_lone, _) = guard
+        .execute(
+            "gemini-4-carbon",
+            "all-waiters-gone",
+            Duration::from_millis(40),
+            false,
+            move || async move {
+                let _flag = DropFlag(ab);
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                Ok(WorkerEnvelope {
+                    model: "gemini-4-carbon".into(),
+                    effort: "default".into(),
+                    response: "never".into(),
+                })
+            },
+        )
+        .await;
+    assert_eq!(r_lone.unwrap_err().code, TIMEOUT);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(aborted.load(Ordering::SeqCst), "detached task must abort when waiters == 0");
+
+    // 4. expect_json gating: prose cached by expect_json=false MUST NOT poison expect_json=true,
+    //    while valid JSON object cached by expect_json=false IS reused without spawning duplicate!
+    assert!(is_valid_json_object(r#"{"ok":1}"#));
+    assert!(!is_valid_json_object("plain prose"));
+    assert!(!is_valid_json_object("[1,2,3]"));
+    assert!(!is_valid_json_object(r#"{"a":1,"a":2}"#));
+
+    let prose_calls = Arc::new(AtomicUsize::new(0));
+    let pc1 = prose_calls.clone();
+    let (r_p1, _) = guard
+        .execute(
+            "gemini-4-carbon",
+            "prose-then-json",
+            Duration::from_secs(5),
+            false,
+            move || async move {
+                pc1.fetch_add(1, Ordering::SeqCst);
+                Ok(WorkerEnvelope {
+                    model: "gemini-4-carbon".into(),
+                    effort: "default".into(),
+                    response: "plain prose response".into(),
+                })
+            },
+        )
+        .await;
+    assert_eq!(r_p1.unwrap().response, "plain prose response");
+
+    let pc2 = prose_calls.clone();
+    let (r_p2, hit_p2) = guard
+        .execute(
+            "gemini-4-carbon",
+            "prose-then-json",
+            Duration::from_secs(5),
+            true,
+            move || async move {
+                pc2.fetch_add(1, Ordering::SeqCst);
+                Ok(WorkerEnvelope {
+                    model: "gemini-4-carbon".into(),
+                    effort: "default".into(),
+                    response: r#"{"strict":true}"#.into(),
+                })
+            },
+        )
+        .await;
+    assert!(!hit_p2);
+    assert_eq!(r_p2.unwrap().response, r#"{"strict":true}"#);
+    assert_eq!(prose_calls.load(Ordering::SeqCst), 2);
+
+    // Valid JSON from expect_json=false IS reused for expect_json=true with 0 duplicate spawns!
+    let json_calls = Arc::new(AtomicUsize::new(0));
+    let jc1 = json_calls.clone();
+    let _ = guard
+        .execute(
+            "gemini-4-carbon",
+            "json-reused",
+            Duration::from_secs(5),
+            false,
+            move || async move {
+                jc1.fetch_add(1, Ordering::SeqCst);
+                Ok(WorkerEnvelope {
+                    model: "gemini-4-carbon".into(),
+                    effort: "default".into(),
+                    response: r#"{"reused":true}"#.into(),
+                })
+            },
+        )
+        .await;
+    let jc2 = json_calls.clone();
+    let (r_j2, hit_j2) = guard
+        .execute(
+            "gemini-4-carbon",
+            "json-reused",
+            Duration::from_secs(5),
+            true,
+            move || async move {
+                jc2.fetch_add(1, Ordering::SeqCst);
+                unreachable!("must reuse validated JSON object without spawning duplicate task")
+            },
+        )
+        .await;
+    assert!(hit_j2);
+    assert_eq!(r_j2.unwrap().response, r#"{"reused":true}"#);
+    assert_eq!(json_calls.load(Ordering::SeqCst), 1);
+
+    // 5. Memory bound: > MAX_CACHE_ENTRIES unique tasks inside window stay bounded at MAX_CACHE_ENTRIES.
+    let bounded = TaskDedupGuard::new(Duration::from_secs(60));
+    for i in 0..(MAX_CACHE_ENTRIES + 128) {
+        let p = format!("unique-task-{i}");
+        let (res, _) = bounded
+            .execute(
+                "gemini-4-carbon",
+                &p,
+                Duration::from_secs(5),
+                false,
+                || async {
+                    Ok(WorkerEnvelope {
+                        model: "gemini-4-carbon".into(),
+                        effort: "default".into(),
+                        response: "ok".into(),
+                    })
+                },
+            )
+            .await;
+        assert!(res.is_ok());
+    }
+    assert!(
+        bounded.cached_len() <= MAX_CACHE_ENTRIES,
+        "cached_len={} exceeded MAX_CACHE_ENTRIES={}",
+        bounded.cached_len(),
+        MAX_CACHE_ENTRIES
+    );
+}
+
+#[tokio::test]
+async fn slots_p0_1_stdout_overflow_short_circuits_immediately() {
+    let dir = TempDir::new().unwrap();
+    let worker = dir.path().join("overflow-worker");
+    // Worker writes > WORKER_BYTES to stdout, ignores SIGPIPE, and would sleep 10s if not short-circuited!
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import signal, sys, time
+signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+sys.stdin.readline()
+try:
+    sys.stdout.buffer.write(b"A" * ({limit} + 65536))
+    sys.stdout.buffer.flush()
+except BrokenPipeError:
+    pass
+time.sleep(10)
+"#,
+        limit = WORKER_BYTES
+    );
+    fs::write(&worker, script).unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let pool = SlotPool::new(vec![worker], None).unwrap();
+    let req = validate_worker_request(
+        "overflow".into(),
+        "gemini-4-carbon",
+        "high",
+        "chat",
+        10,
+        false,
+    )
+    .unwrap();
+    let t0 = Instant::now();
+    let err = run_worker_call(&pool, &req, Duration::from_secs(10))
+        .await
+        .unwrap_err();
+    pool.drain_reapers().await;
+    assert_eq!(err.status, 502);
+    assert_eq!(err.code, LIMIT);
+    assert!(
+        t0.elapsed() < Duration::from_secs(3),
+        "stdout overflow must short-circuit, took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(pool.busy_count(), 0);
 }

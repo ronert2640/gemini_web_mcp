@@ -1,16 +1,16 @@
 [package]
-name = "agm"
+name = "gwm"
 version = "0.1.0"
 edition = "2021"
-description = "High-performance Rust loopback gateway and CLI dispatcher for antigravity-gemini-web"
+description = "High-performance Rust loopback gateway and CLI dispatcher for gemini-web-mcp"
 license = "MIT"
 
 [lib]
-name = "agm"
+name = "gwm"
 path = "src/lib.rs"
 
 [[bin]]
-name = "agm"
+name = "gwm"
 path = "src/main.rs"
 
 [dependencies]

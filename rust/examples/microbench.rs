@@ -1,4 +1,4 @@
-//! Pure CPU hot-path microbenchmark for `agm` Rust core (apples-to-apples with Python baseline).
+//! Pure CPU hot-path microbenchmark for `gwm` Rust core (apples-to-apples with Python baseline).
 
 use std::ffi::CString;
 use std::fs;
@@ -8,10 +8,10 @@ use std::time::Instant;
 use serde_json::json;
 use tempfile::TempDir;
 
-use agm::framing::{frame_messages_owned, Message};
-use agm::protocol::{parse_strict_json, sha256_hex, WorkerEnvelope};
-use agm::slots::admit_pace_with_clock;
-use agm::sse::{encode_sse_blob, render_json, WireRoute};
+use gwm::framing::{frame_messages_owned, Message};
+use gwm::protocol::{parse_strict_json, sha256_hex, WorkerEnvelope};
+use gwm::slots::admit_pace_with_clock;
+use gwm::sse::{encode_sse_blob, render_json, WireRoute};
 
 fn main() {
     let mut results = serde_json::Map::new();
