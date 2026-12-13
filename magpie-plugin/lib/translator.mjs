@@ -3,10 +3,11 @@ import {
   DEFAULT_MODE,
   DEFAULT_MODELS,
   DEFAULT_TIMEOUT_SEC,
+  MAX_PROMPT_BYTES,
   MAX_TIMEOUT_SEC,
   SSE_HEARTBEAT_MS,
   httpStatusForTag,
-  makeAgmError,
+  makeGwmError,
   routeModel,
   workerErrorTag,
 } from "./constants.mjs"
@@ -15,6 +16,11 @@ import {
   extractToolCallsFromText,
   normalizeTools,
 } from "./tool-bridge.mjs"
+
+const CODEX_ENV_BLOCK_RE =
+  /^\s*<(?:environment_context|permissions instructions)>[\s\S]*?<\/(?:environment_context|permissions instructions)>\s*$/
+const AGY_USER_WRAPPER_RE =
+  /^<USER_REQUEST>\n([\s\S]*)\n<\/USER_REQUEST>(?:\n<ADDITIONAL_METADATA>[\s\S]*?<\/ADDITIONAL_METADATA>|\n<USER_SETTINGS_CHANGE>[\s\S]*?<\/USER_SETTINGS_CHANGE>)*\s*$/
 
 function flattenContent(content) {
   if (typeof content === "string") return content
@@ -44,6 +50,22 @@ function flattenContent(content) {
   return parts.join("")
 }
 
+function parseBodyExpectJson(value) {
+  if (value === undefined) return undefined
+  if (typeof value === "boolean") return value
+  throw makeGwmError("GW_INVALID_REQUEST", "expect_json_object must be a boolean", 400)
+}
+
+export function parseExpectJsonHeader(rawHeader) {
+  if (rawHeader === undefined || rawHeader === null || String(rawHeader).trim() === "") {
+    return undefined
+  }
+  const s = String(rawHeader).trim().toLowerCase()
+  if (s === "1" || s === "true") return true
+  if (s === "0" || s === "false") return false
+  throw makeGwmError("GW_INVALID_REQUEST", `Invalid X-GW-Expect-Json header: ${rawHeader}`, 400)
+}
+
 export function generateSafeNonce(texts) {
   for (;;) {
     const nonce = crypto.randomBytes(8).toString("hex")
@@ -53,33 +75,64 @@ export function generateSafeNonce(texts) {
   }
 }
 
+function validateBuiltPrompt(out) {
+  if (typeof out !== "string" || !out.trim()) {
+    throw makeGwmError("GW_INVALID_REQUEST", "Prompt must be non-empty", 400)
+  }
+  if (Buffer.byteLength(out, "utf8") > MAX_PROMPT_BYTES) {
+    throw makeGwmError("GW_LIMIT", `Prompt exceeded ${MAX_PROMPT_BYTES} bytes`, 413)
+  }
+  return out
+}
+
 /**
  * Frame conversation turns into a single prompt string:
- * - On `/raw/*`: when there is a single user turn, strips harness system boilerplate
- *   and passes the user message text byte-for-byte verbatim (zero escaping, zero bloat).
+ * - On `/raw/*`: strips harness system boilerplate, Codex synthetic environment blocks
+ *   (on `/raw/v1/responses`), and AGY `<USER_REQUEST>` wrappers (on `/raw/v1beta/models/...`),
+ *   passing a single user turn byte-for-byte verbatim (zero escaping, zero bloat).
  * - On standard routes: a single user turn with no system prompt and no tool bridge
  *   is also passed byte-for-byte verbatim.
  * - Multi-turn transcripts (or system + turns) use random-nonce delimiter blocks:
  *   `<<<GW_MSG_{nonce} role=...>>>\n{raw}\n<<<GW_END_{nonce}>>>`
  *   preserving prompt-injection isolation with zero JSON-escaping overhead.
+ * - Validates non-empty user turn and `<= MAX_PROMPT_BYTES` before streaming or slot acquisition.
  */
 export function buildPromptText(parsed, { toolBridge = false, rawMode = false } = {}) {
   const effectiveRaw = Boolean(rawMode || parsed.rawMode)
   const useTools = Boolean(!effectiveRaw && toolBridge && parsed.tools.length > 0 && parsed.toolChoice !== "none")
-  const turns = Array.isArray(parsed.turns) ? parsed.turns : []
+  const rawTurns = Array.isArray(parsed.turns) ? parsed.turns : []
 
-  if (turns.length === 0) {
-    throw makeAgmError("GW_INVALID_REQUEST", "Request must contain at least one message", 400)
+  if (rawTurns.length === 0) {
+    throw makeGwmError("GW_INVALID_REQUEST", "Request must contain at least one message", 400)
+  }
+
+  let turns = rawTurns.slice()
+  if (effectiveRaw && parsed.protocol === "responses" && turns.length >= 2 && turns.every((t) => t.role === "user")) {
+    while (turns.length > 1 && CODEX_ENV_BLOCK_RE.test(turns[0].text)) {
+      turns.shift()
+    }
+  }
+
+  const hasNonEmptyUserTurn = turns.some((t) => t.role === "user" && String(t.text ?? "").trim().length > 0)
+  if (!hasNonEmptyUserTurn) {
+    throw makeGwmError("GW_INVALID_REQUEST", "Request must contain a non-empty user message", 400)
   }
 
   // `/raw/` single-user passthrough: strip harness system boilerplate and forward verbatim.
   if (effectiveRaw && turns.length === 1 && turns[0].role === "user") {
-    return turns[0].text
+    let content = turns[0].text
+    if (parsed.protocol === "gemini") {
+      const match = AGY_USER_WRAPPER_RE.exec(content)
+      if (match && match[1].trim()) {
+        content = match[1]
+      }
+    }
+    return validateBuiltPrompt(content)
   }
 
   // Standard single-user turn with no system prompt and no tool bridge: verbatim passthrough.
   if (!parsed.system && !useTools && turns.length === 1 && turns[0].role === "user") {
-    return turns[0].text
+    return validateBuiltPrompt(turns[0].text)
   }
 
   const records = []
@@ -98,12 +151,14 @@ export function buildPromptText(parsed, { toolBridge = false, rawMode = false } 
   const blocks = records.map(
     (r) => `<<<GW_MSG_${nonce} role=${r.role}>>>\n${r.text}\n<<<GW_END_${nonce}>>>`,
   )
-  return `Continue the conversation represented by these delimited message blocks.\n${blocks.join("\n")}`
+  return validateBuiltPrompt(
+    `Continue the conversation represented by these delimited message blocks.\n${blocks.join("\n")}`,
+  )
 }
 
 export function parseChatRequest(body = {}, { defaultMode = DEFAULT_MODE, rawMode = false } = {}) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
-    throw makeAgmError("GW_INVALID_REQUEST", "Request body must be a JSON object", 400)
+    throw makeGwmError("GW_INVALID_REQUEST", "Request body must be a JSON object", 400)
   }
   const routed = routeModel(body.model, {
     mode: body.mode,
@@ -153,13 +208,13 @@ export function parseChatRequest(body = {}, { defaultMode = DEFAULT_MODE, rawMod
     turns,
     tools,
     toolChoice: body.tool_choice ?? null,
-    expectJsonObject: Boolean(body.expect_json_object),
+    expectJsonObject: parseBodyExpectJson(body.expect_json_object),
   }
 }
 
 export function parseResponsesRequest(body = {}, { defaultMode = DEFAULT_MODE, rawMode = false } = {}) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
-    throw makeAgmError("GW_INVALID_REQUEST", "Request body must be a JSON object", 400)
+    throw makeGwmError("GW_INVALID_REQUEST", "Request body must be a JSON object", 400)
   }
   const effort = body.reasoning && typeof body.reasoning === "object" ? body.reasoning.effort : undefined
   const routed = routeModel(body.model, {
@@ -211,13 +266,13 @@ export function parseResponsesRequest(body = {}, { defaultMode = DEFAULT_MODE, r
     turns,
     tools,
     toolChoice: body.tool_choice ?? null,
-    expectJsonObject: Boolean(body.expect_json_object),
+    expectJsonObject: parseBodyExpectJson(body.expect_json_object),
   }
 }
 
 export function parseAnthropicRequest(body = {}, { defaultMode = DEFAULT_MODE, rawMode = false } = {}) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
-    throw makeAgmError("GW_INVALID_REQUEST", "Request body must be a JSON object", 400)
+    throw makeGwmError("GW_INVALID_REQUEST", "Request body must be a JSON object", 400)
   }
   const routed = routeModel(body.model, {
     mode: body.mode,
@@ -245,7 +300,7 @@ export function parseAnthropicRequest(body = {}, { defaultMode = DEFAULT_MODE, r
     turns,
     tools,
     toolChoice: body.tool_choice ?? null,
-    expectJsonObject: Boolean(body.expect_json_object),
+    expectJsonObject: parseBodyExpectJson(body.expect_json_object),
   }
 }
 
@@ -255,7 +310,7 @@ export function parseGeminiRequest(
   { defaultMode = DEFAULT_MODE, rawMode = false, stream = true } = {},
 ) {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
-    throw makeAgmError("GW_INVALID_REQUEST", "Request body must be a JSON object", 400)
+    throw makeGwmError("GW_INVALID_REQUEST", "Request body must be a JSON object", 400)
   }
   const thinking = body.generationConfig?.thinkingConfig || {}
   const effort = thinking.thinkingLevel !== undefined ? String(thinking.thinkingLevel).toLowerCase() : undefined
@@ -287,7 +342,7 @@ export function parseGeminiRequest(
     turns,
     tools: [],
     toolChoice: null,
-    expectJsonObject: Boolean(body.expect_json_object),
+    expectJsonObject: parseBodyExpectJson(body.expect_json_object),
   }
 }
 
@@ -308,7 +363,7 @@ export function buildModelsListResponse() {
       id: m.id,
       object: "model",
       created,
-      owned_by: "agm-gemini-web",
+      owned_by: "gwm-gemini-web",
     })),
   }
 }
@@ -318,12 +373,12 @@ export function gwHeaders(routed, errorTag = null) {
   if (routed?.model) headers["X-GW-Model"] = routed.model
   if (routed?.mode) headers["X-GW-Mode"] = routed.mode
   if (routed?.effort) headers["X-GW-Effort"] = routed.effort
-  if (errorTag) headers["X-GW-Error-Tag"] = errorTag
+  if (errorTag) headers["X-GW-Error-Tag"] = workerErrorTag(errorTag)
   return headers
 }
 
 export function buildProtocolErrorResponse(protocol, err, routed = null) {
-  const tag = err?.tag || workerErrorTag(err?.code || err?.message)
+  const tag = workerErrorTag(err?.tag || err?.code || err?.message)
   const status = Number(err?.httpStatus) || httpStatusForTag(tag)
   const message = String(err?.message || tag)
   const headers = {
@@ -599,7 +654,7 @@ export async function executeProtocolRequest(
   {
     toolBridge = false,
     timeoutSec = DEFAULT_TIMEOUT_SEC,
-    expectJsonObject = false,
+    expectJsonObject = undefined,
     heartbeatMs = SSE_HEARTBEAT_MS,
     signal = null,
     onComplete = null,
@@ -612,12 +667,14 @@ export async function executeProtocolRequest(
     return buildProtocolErrorResponse(parsed.protocol, err, parsed)
   }
 
+  const resolvedExpectJson = expectJsonObject !== undefined ? expectJsonObject : parsed.expectJsonObject
+
   const runOpts = {
     model: parsed.model,
     mode: parsed.mode,
     effort: parsed.effort,
     timeoutSec,
-    expectJsonObject: Boolean(expectJsonObject || parsed.expectJsonObject),
+    expectJsonObject: resolvedExpectJson,
     signal,
   }
 
@@ -681,7 +738,7 @@ export async function executeProtocolRequest(
           send(frame)
         }
       } catch (err) {
-        const tag = err?.tag || workerErrorTag(err?.code || err?.message)
+        const tag = workerErrorTag(err?.tag || err?.code || err?.message)
         const msg = String(err?.message || tag)
         if (parsed.protocol === "anthropic") {
           send(`event: error\ndata: ${JSON.stringify({ type: "error", error: { type: tag, message: msg } })}\n\n`)

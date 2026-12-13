@@ -4,20 +4,15 @@ import http from "node:http"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 import {
-  DEFAULT_CDP_PORT,
   DEFAULT_LOCAL_HOST,
   DEFAULT_LOCAL_PORT,
-  DEFAULT_MODE,
   DEFAULT_MODELS,
-  DEFAULT_PACE_SEC,
-  DEFAULT_SLOTS,
-  DEFAULT_TOOL_BRIDGE,
   MAX_SLOTS,
   MAX_TIMEOUT_SEC,
   PACKAGE_VERSION,
   PROVIDER_ID,
   PROVIDER_NAME,
-  makeAgmError,
+  makeGwmError,
 } from "./lib/constants.mjs"
 import { CooperativeSlotPool } from "./lib/slot-pool.mjs"
 import { StateStore, maskSecret } from "./lib/store.mjs"
@@ -27,6 +22,7 @@ import {
   executeProtocolRequest,
   parseAnthropicRequest,
   parseChatRequest,
+  parseExpectJsonHeader,
   parseGeminiRequest,
   parseResponsesRequest,
   parseTimeoutHeader,
@@ -52,17 +48,25 @@ function readReqBody(req, maxBytes = 16 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = []
     let total = 0
+    let settled = false
+    const finish = (fn, val) => {
+      if (settled) return
+      settled = true
+      fn(val)
+    }
     req.on("data", (chunk) => {
+      if (settled) return
       total += chunk.length
       if (total > maxBytes) {
         req.destroy()
-        reject(makeAgmError("GW_LIMIT", `Request body exceeded ${maxBytes} bytes`, 413))
+        finish(reject, makeGwmError("GW_LIMIT", `Request body exceeded ${maxBytes} bytes`, 413))
         return
       }
       chunks.push(chunk)
     })
-    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")))
-    req.on("error", reject)
+    req.on("end", () => finish(resolve, Buffer.concat(chunks).toString("utf8")))
+    req.on("aborted", () => finish(reject, makeGwmError("GW_CANCELLED", "Request stream aborted", 499)))
+    req.on("error", (err) => finish(reject, err))
   })
 }
 
@@ -74,12 +78,12 @@ function ownHosts(port) {
   return new Set([`127.0.0.1:${port}`, `localhost:${port}`, `[::1]:${port}`])
 }
 
-function corsHeaders(req, { port, allowNullOrigin = false } = {}) {
+function corsHeaders(req, { port, allowNullOrigin = false, allowOrigin = false } = {}) {
   const origin = req?.headers?.origin
   const headers = { Vary: "Origin" }
   if (!origin) return headers
   const lower = String(origin).toLowerCase()
-  if (ownOrigins(port).has(lower) || (origin === "null" && allowNullOrigin)) {
+  if (ownOrigins(port).has(lower) || allowOrigin || (origin === "null" && allowNullOrigin)) {
     headers["Access-Control-Allow-Origin"] = origin
     headers["Access-Control-Allow-Headers"] =
       "Authorization, Content-Type, X-Api-Key, X-Goog-Api-Key, X-UI-Token, Anthropic-Version, X-GW-Expect-Json, X-GW-Timeout-Sec"
@@ -89,6 +93,7 @@ function corsHeaders(req, { port, allowNullOrigin = false } = {}) {
 }
 
 function sendJson(res, status, obj, extraHeaders = {}) {
+  if (res.destroyed || res.writableEnded) return
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
     "Cache-Control": "no-store",
@@ -98,13 +103,14 @@ function sendJson(res, status, obj, extraHeaders = {}) {
 }
 
 async function pipeWebResponse(res, webRes, extraHeaders = {}) {
+  if (res.destroyed || res.writableEnded) return
   const headers = { ...extraHeaders }
   webRes.headers.forEach((v, k) => {
     headers[k] = v
   })
   res.writeHead(webRes.status, headers)
   if (!webRes.body) {
-    res.end()
+    if (!res.writableEnded) res.end()
     return
   }
   const reader = webRes.body.getReader()
@@ -112,13 +118,21 @@ async function pipeWebResponse(res, webRes, extraHeaders = {}) {
     while (true) {
       const { done, value } = await reader.read()
       if (done) break
-      if (value && !res.destroyed) res.write(Buffer.from(value))
+      if (value && !res.destroyed && !res.writableEnded) {
+        res.write(Buffer.from(value))
+      }
     }
+  } catch {
+    // Client disconnect or stream abort during piping should never crash the server process.
   } finally {
     try {
       reader.releaseLock()
     } catch {}
-    if (!res.writableEnded) res.end()
+    if (!res.destroyed && !res.writableEnded) {
+      try {
+        res.end()
+      } catch {}
+    }
   }
 }
 
@@ -130,10 +144,16 @@ function matchApiRoute(pathname) {
   if (stripped === "/v1/messages") return { protocol: "anthropic", rawMode }
   const gemini = GEMINI_ROUTE_RE.exec(pathname)
   if (gemini) {
+    let modelFromPath
+    try {
+      modelFromPath = decodeURIComponent(gemini[1])
+    } catch {
+      throw makeGwmError("GW_INVALID_REQUEST", "Malformed URL encoding in model path", 400)
+    }
     return {
       protocol: "gemini",
       rawMode,
-      modelFromPath: decodeURIComponent(gemini[1]),
+      modelFromPath,
       stream: gemini[2] === "streamGenerateContent",
     }
   }
@@ -240,14 +260,24 @@ export async function startServer({
     }
   }
 
-  const server = http.createServer(async (req, res) => {
-    const urlObj = new URL(req.url || "/", `http://${DEFAULT_LOCAL_HOST}:${actualPort}`)
+  const handleRequest = async (req, res) => {
+    let urlObj
+    try {
+      urlObj = new URL(req.url || "/", `http://${DEFAULT_LOCAL_HOST}:${actualPort}`)
+    } catch {
+      return sendJson(
+        res,
+        400,
+        { error: { message: "Invalid request URL", code: "GW_INVALID_REQUEST" } },
+        { "X-GW-Error-Tag": "GW_INVALID_REQUEST" },
+      )
+    }
     const pathname = urlObj.pathname
 
-    // Host header DNS-rebinding protection on loopback
+    // Host header DNS-rebinding protection on loopback (reject empty or non-loopback Host)
     if (isLoopbackHost(host)) {
-      const reqHost = String(req.headers.host || "").toLowerCase()
-      if (reqHost && !ownHosts(actualPort).has(reqHost)) {
+      const reqHost = String(req.headers.host || "").trim().toLowerCase()
+      if (!reqHost || !ownHosts(actualPort).has(reqHost)) {
         return sendJson(res, 403, { error: { message: "Forbidden Host header", code: "GW_INVALID_REQUEST" } })
       }
     }
@@ -255,13 +285,13 @@ export async function startServer({
     const isHealth = pathname === "/health" || pathname === "/healthz" || pathname === "/health.svg"
     const isUiApi = pathname.startsWith("/api/ui/")
     const origin = req.headers.origin
+    const lowerOrigin = origin ? String(origin).toLowerCase() : ""
+    const hasValidUiToken = isUiApi && checkUiAuth(req)
+    const isLocalOrigin = Boolean(origin && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(lowerOrigin))
 
     if (origin) {
-      const lower = String(origin).toLowerCase()
-      const hasValidUiToken = isUiApi && checkUiAuth(req)
-      const isLocalOrigin = /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(lower)
       const allowed =
-        ownOrigins(actualPort).has(lower) ||
+        ownOrigins(actualPort).has(lowerOrigin) ||
         hasValidUiToken ||
         (isHealth && (isLocalOrigin || origin === "null")) ||
         (origin === "null" && isUiApi)
@@ -270,7 +300,11 @@ export async function startServer({
       }
     }
 
-    const cors = corsHeaders(req, { port: actualPort, allowNullOrigin: isHealth || isUiApi })
+    const cors = corsHeaders(req, {
+      port: actualPort,
+      allowNullOrigin: isHealth || isUiApi,
+      allowOrigin: (isHealth && isLocalOrigin) || hasValidUiToken,
+    })
 
     if (req.method === "OPTIONS") {
       res.writeHead(204, cors)
@@ -302,7 +336,7 @@ export async function startServer({
     }
 
     // STRICT GW-MCP-03 /health & /healthz:
-    // Probes ONLY /json/version and local flock lock status — NEVER inspects active task tabs!
+    // Probes ONLY /json/version and read-only lock status — NEVER inspects active task tabs!
     if (req.method === "GET" && (pathname === "/health" || pathname === "/healthz")) {
       const poolHealth = await probeHealthSafe()
       return sendJson(
@@ -327,8 +361,8 @@ export async function startServer({
       }
       let html = fs.existsSync(UI_HTML_PATH)
         ? fs.readFileSync(UI_HTML_PATH, "utf8")
-        : "<!doctype html><h1>AGM Gemini Web</h1>"
-      html = html.replace("__AGM_UI_TOKEN__", JSON.stringify(store.uiToken))
+        : "<!doctype html><h1>GWM Gemini Web</h1>"
+      html = html.replace("__GWM_UI_TOKEN__", JSON.stringify(store.uiToken))
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
@@ -470,7 +504,16 @@ export async function startServer({
     }
 
     // Protocol API routes (OpenAI Chat, OpenAI Responses, Anthropic Messages, Gemini stream/generateContent, /raw/*)
-    const route = req.method === "POST" ? matchApiRoute(pathname) : null
+    let route = null
+    if (req.method === "POST") {
+      try {
+        route = matchApiRoute(pathname)
+      } catch (err) {
+        const errRes = buildProtocolErrorResponse("gemini", err)
+        await pipeWebResponse(res, errRes, cors)
+        return
+      }
+    }
     if (route) {
       if (!checkApiAuth(req)) {
         return sendJson(
@@ -487,7 +530,7 @@ export async function startServer({
       } catch (err) {
         const errRes = buildProtocolErrorResponse(
           route.protocol,
-          err?.tag ? err : makeAgmError("GW_INVALID_REQUEST", "Invalid JSON body", 400),
+          err?.tag ? err : makeGwmError("GW_INVALID_REQUEST", "Invalid JSON body", 400),
         )
         await pipeWebResponse(res, errRes, cors)
         return
@@ -495,6 +538,7 @@ export async function startServer({
 
       const state = store.get()
       let parsed
+      let hdrExpectJson
       try {
         if (route.protocol === "anthropic") {
           parsed = parseAnthropicRequest(body, { defaultMode: state.defaultMode, rawMode: route.rawMode })
@@ -509,8 +553,9 @@ export async function startServer({
         } else {
           parsed = parseChatRequest(body, { defaultMode: state.defaultMode, rawMode: route.rawMode })
         }
+        hdrExpectJson = parseExpectJsonHeader(req.headers["x-gw-expect-json"])
       } catch (err) {
-        const errRes = buildProtocolErrorResponse(route.protocol, err)
+        const errRes = buildProtocolErrorResponse(route.protocol, err, parsed)
         await pipeWebResponse(res, errRes, cors)
         return
       }
@@ -520,8 +565,7 @@ export async function startServer({
         if (!res.writableEnded) ac.abort()
       })
 
-      const expectJsonHdr = String(req.headers["x-gw-expect-json"] || "").toLowerCase()
-      const expectJsonObject = expectJsonHdr === "1" || expectJsonHdr === "true" || parsed.expectJsonObject
+      const expectJsonObject = hdrExpectJson !== undefined ? hdrExpectJson : parsed.expectJsonObject
       const reqTimeoutSec = parseTimeoutHeader(req.headers["x-gw-timeout-sec"], state.timeoutSec)
 
       const started = Date.now()
@@ -555,6 +599,27 @@ export async function startServer({
     }
 
     return sendJson(res, 404, { error: { message: `Not found: ${pathname}`, code: "not_found" } }, cors)
+  }
+
+  const server = http.createServer((req, res) => {
+    handleRequest(req, res).catch((err) => {
+      try {
+        if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+          sendJson(
+            res,
+            400,
+            { error: { message: err?.message || "Invalid request", code: "GW_INVALID_REQUEST" } },
+            { "X-GW-Error-Tag": "GW_INVALID_REQUEST" },
+          )
+        } else if (!res.destroyed && !res.writableEnded) {
+          res.end()
+        }
+      } catch {
+        try {
+          res.destroy()
+        } catch {}
+      }
+    })
   })
 
   let listening = false
@@ -611,7 +676,7 @@ export async function startServer({
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 if (isMain) {
   const port = process.env.PORT ? Number(process.env.PORT) : undefined
-  const cdpPort = process.env.AGM_CDP_PORT ? Number(process.env.AGM_CDP_PORT) : undefined
+  const cdpPort = process.env.GWM_CDP_PORT ? Number(process.env.GWM_CDP_PORT) : undefined
   startServer({ port, cdpPort })
     .then((svc) => {
       console.log(`[${PROVIDER_ID}] Gateway listening on http://${DEFAULT_LOCAL_HOST}:${svc.port}`)

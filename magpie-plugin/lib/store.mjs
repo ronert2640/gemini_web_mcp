@@ -17,15 +17,25 @@ import {
 } from "./constants.mjs"
 
 export function defaultDataDir() {
-  const explicit = String(process.env.AGM_MAGPIE_DIR || process.env.AGM_STATE_DIR || "").trim()
+  const explicit = String(process.env.GWM_MAGPIE_DIR || process.env.GWM_STATE_DIR || "").trim()
   if (explicit) return path.resolve(explicit)
   const xdg = String(process.env.XDG_CONFIG_HOME || "").trim()
   const base = xdg || path.join(os.homedir(), ".config")
   return path.join(base, PROVIDER_ID)
 }
 
+export function readStoredApiKey(dataDir = defaultDataDir()) {
+  try {
+    const stateFile = path.join(path.resolve(dataDir), "state.json")
+    const parsed = JSON.parse(fs.readFileSync(stateFile, "utf8"))
+    return typeof parsed?.apiKey === "string" ? parsed.apiKey : ""
+  } catch {
+    return ""
+  }
+}
+
 export function generateApiKey() {
-  return `agm_${crypto.randomBytes(24).toString("hex")}`
+  return `gwm_${crypto.randomBytes(24).toString("hex")}`
 }
 
 export function generateUiToken() {
@@ -52,10 +62,10 @@ export class StateStore {
   }
 
   _defaults() {
-    const cdpPort = Number(process.env.AGM_CDP_PORT) || DEFAULT_CDP_PORT
-    const cdpUrl = String(process.env.AGM_CDP_URL || "").trim() || `http://127.0.0.1:${cdpPort}`
+    const cdpPort = Number(process.env.GWM_CDP_PORT) || DEFAULT_CDP_PORT
+    const cdpUrl = String(process.env.GWM_CDP_URL || "").trim() || `http://127.0.0.1:${cdpPort}`
     return {
-      port: Number(process.env.AGM_GATEWAY_PORT) || DEFAULT_LOCAL_PORT,
+      port: Number(process.env.GWM_GATEWAY_PORT) || DEFAULT_LOCAL_PORT,
       cdpUrl,
       geminiUrl: GEMINI_APP_URL,
       slots: DEFAULT_SLOTS,

@@ -6,13 +6,14 @@ import {
   DEFAULT_CDP_PORT,
   EFFORT_LEVELS,
   GEMINI_APP_URL,
+  MAX_PROMPT_BYTES,
   MAX_TIMEOUT_SEC,
   workerErrorTag,
 } from "./constants.mjs"
 import { pageOperation, readMenuOption, renderMarkdown } from "./page.mjs"
 import { mergeSelectors } from "./selectors.mjs"
 
-export const MAX_PROMPT_BYTES = 2 ** 21
+export { MAX_PROMPT_BYTES }
 export const MAX_RESPONSE_BYTES = 2 ** 19
 export const MAX_FRAME_BYTES = 6 * MAX_PROMPT_BYTES + 1024
 export const UI_LIMIT = 24000
@@ -75,8 +76,8 @@ function fail(label) {
 export function resolveCdpEndpoints({ cdpUrl = null, cdpPort = null } = {}) {
   const raw =
     String(cdpUrl || "").trim() ||
-    String(process.env.AGM_CDP_URL || "").trim() ||
-    `http://127.0.0.1:${Number(cdpPort || process.env.AGM_CDP_PORT) || DEFAULT_CDP_PORT}`
+    String(process.env.GWM_CDP_URL || "").trim() ||
+    `http://127.0.0.1:${Number(cdpPort || process.env.GWM_CDP_PORT) || DEFAULT_CDP_PORT}`
   let parsed
   try {
     parsed = new URL(raw.includes("://") ? raw : `http://${raw}`)
@@ -301,7 +302,7 @@ export async function closeTarget(id, request, timeoutMs = CLOSE_TIMEOUT_MS) {
   fail("cleanup_failed")
 }
 
-export function windowTargetParams(marker, slot = process.env.GW_SLOT ?? process.env.AGM_SLOT ?? "1") {
+export function windowTargetParams(marker, slot = process.env.GW_SLOT ?? process.env.GWM_SLOT ?? "1") {
   const slotStr = String(slot)
   if (!/^(?:[1-9]|1[0-2])$/u.test(slotStr)) fail("invalid_request")
   const offset = [0, 4, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11][Number(slotStr) - 1]
@@ -325,7 +326,7 @@ export async function openTab(signal, startupSignal, options = {}) {
   startupSignal.throwIfAborted()
   const { httpBase, wsBase } = resolveCdpEndpoints(options)
   const geminiUrl = options.geminiUrl || GEMINI_APP_URL
-  const slot = options.slot ?? process.env.GW_SLOT ?? process.env.AGM_SLOT ?? "1"
+  const slot = options.slot ?? process.env.GW_SLOT ?? process.env.GWM_SLOT ?? "1"
   const selectors = mergeSelectors(options.selectors)
   const closeTimeoutMs = options.closeTimeoutMs ?? CLOSE_TIMEOUT_MS
   const chromeFetch = makeChromeFetch(httpBase, options.fetchImpl)
@@ -677,7 +678,7 @@ export async function executeRequest(
   signal = null,
   {
     perform = runRequest,
-    expectJsonObject = false,
+    expectJsonObject = undefined,
     maxRetries = MAX_RETRIES,
     backoffMs = 2000,
     ...runOptions
@@ -686,14 +687,21 @@ export async function executeRequest(
   const request = validateRequest(rawRequest)
   const requestAbort = new AbortController()
   const abort = (label) => requestAbort.abort(new WorkerError(label))
-  const relay = () => abort("cancelled")
+  const relay = () => {
+    const reason = signal?.reason
+    if (reason instanceof WorkerError) abort(reason.label)
+    else if (reason?.name === "TimeoutError" || reason?.tag === "GW_TIMEOUT") abort("timeout")
+    else abort("cancelled")
+  }
   if (signal?.aborted) relay()
   signal?.addEventListener("abort", relay, { once: true })
   const timer = setTimeout(() => abort("timeout"), request.timeout_sec * 1000)
 
-  const checkJson = Boolean(
-    expectJsonObject || request.expect_json_object === true || request.prompt.endsWith(JSON_OBJECT_SENTINEL),
-  )
+  const explicitExpect =
+    request.expect_json_object !== undefined ? request.expect_json_object : expectJsonObject
+  const checkJson =
+    explicitExpect === true ||
+    (explicitExpect !== false && request.prompt.endsWith(JSON_OBJECT_SENTINEL))
 
   try {
     for (let retry = 0; ; retry++) {

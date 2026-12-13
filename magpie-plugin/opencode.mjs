@@ -1,1 +1,1 @@
-export { AgmPlugin } from "./index.mjs"
+export { GwmPlugin } from "./index.mjs"

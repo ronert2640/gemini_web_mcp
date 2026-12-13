@@ -1,5 +1,6 @@
 (async () => {
-  const DEFAULT_PORT = 14329
+  const DEFAULT_PORT = 14330
+  const EXPECTED_SERVICE = "gwm-magpie-plugin"
   const bar = document.getElementById("bar")
   const msg = document.getElementById("msg")
   const hint = document.getElementById("hint")
@@ -105,13 +106,7 @@
   }
 
   const svgProbeUrls = resolveProbeUrls("health.svg")
-  const jsonProbeUrls = resolveProbeUrls("health").filter((u) => {
-    try {
-      return new URL(u).origin === location.origin
-    } catch {
-      return false
-    }
-  })
+  const jsonProbeUrls = resolveProbeUrls("health")
 
   const probeImage = (base, timeoutMs) =>
     new Promise((resolve) => {
@@ -148,7 +143,13 @@
         signal: ctl?.signal,
       })
       clearTimeout(timer)
-      if (res.ok) return { ok: true, kind: "ok", ms: Date.now() - started }
+      if (res.ok) {
+        const data = await res.json().catch(() => null)
+        if (data?.service === EXPECTED_SERVICE) {
+          return { ok: true, kind: "ok", ms: Date.now() - started }
+        }
+        return { ok: false, kind: "wrong_service", ms: Date.now() - started }
+      }
       return { ok: false, kind: `http_${res.status}`, ms: Date.now() - started }
     } catch {
       clearTimeout(timer)
@@ -182,7 +183,7 @@
           if (pending === 0) {
             done = true
             const sawServerNotReady = results.some(
-              (x) => x.kind === "timeout" || (x.kind && x.kind.startsWith("http_")),
+              (x) => x.kind === "timeout" || x.kind === "wrong_service" || (x.kind && x.kind.startsWith("http_")),
             )
             const allFast = results.every((x) => x.ms < 200)
             resolve({ ok: false, allFastBlocked: !sawServerNotReady && allFast })
@@ -266,8 +267,8 @@
     if (hint) {
       hint.textContent =
         lang === "zh"
-          ? `AGM 本地网关可能仍在启动，或端口 ${port} 被占用。点击「重试连接」或「直接打开」。`
-          : `The AGM local gateway may still be starting or port ${port} is busy. Click Retry or Open Directly.`
+          ? `GWM 本地网关可能仍在启动，或端口 ${port} 被占用。点击「重试连接」或「直接打开」。`
+          : `The GWM local gateway may still be starting or port ${port} is busy. Click Retry or Open Directly.`
       hint.hidden = false
     }
     if (actions) actions.hidden = false

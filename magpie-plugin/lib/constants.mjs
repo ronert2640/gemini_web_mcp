@@ -4,13 +4,16 @@ import { fileURLToPath } from "node:url"
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 
-export const PROVIDER_ID = "agm-magpie-plugin"
-export const PROVIDER_NAME = "AGM Gemini Web"
-export const PACKAGE_NAME = "agm-magpie-plugin"
+export const PROVIDER_ID = "gwm-magpie-plugin"
+export const PROVIDER_NAME = "GWM Gemini Web"
+export const PACKAGE_NAME = "gwm-magpie-plugin"
 export const PACKAGE_VERSION = "1.0.0"
 
+export const VIRTUAL_HOST = "gwm-magpie-plugin.local"
+export const VIRTUAL_BASE_URL = `https://${VIRTUAL_HOST}/v1`
+
 export const DEFAULT_LOCAL_HOST = "127.0.0.1"
-export const DEFAULT_LOCAL_PORT = 14329
+export const DEFAULT_LOCAL_PORT = 14330
 export const DEFAULT_CDP_PORT = 29229
 export const DEFAULT_SLOTS = 5
 export const MAX_SLOTS = 12
@@ -20,6 +23,7 @@ export const DEFAULT_TOOL_BRIDGE = false
 export const DEFAULT_TIMEOUT_SEC = 600
 export const MAX_TIMEOUT_SEC = 7200
 export const DEFAULT_TIMEOUT_MS = DEFAULT_TIMEOUT_SEC * 1000
+export const MAX_PROMPT_BYTES = 2 ** 21
 export const SSE_HEARTBEAT_MS = 10_000
 
 export const NPM_CHAT = "@ai-sdk/openai-compatible"
@@ -157,9 +161,11 @@ export const WORKER_ERROR_TAGS = Object.freeze({
   unauthorized: "GW_UNAUTHORIZED",
 })
 
+export const ALLOWED_ERROR_TAGS = new Set([...Object.values(WORKER_ERROR_TAGS), "GW_WORKER_FAILED"])
+
 export function workerErrorTag(label) {
   const raw = String(label || "").trim()
-  if (raw.startsWith("GW_")) return raw
+  if (ALLOWED_ERROR_TAGS.has(raw)) return raw
   return WORKER_ERROR_TAGS[raw] || "GW_WORKER_FAILED"
 }
 
@@ -185,7 +191,7 @@ export function httpStatusForTag(tag) {
   }
 }
 
-export function makeAgmError(tagOrLabel, message = null, httpStatus = null) {
+export function makeGwmError(tagOrLabel, message = null, httpStatus = null) {
   const tag = workerErrorTag(tagOrLabel)
   const err = new Error(message || tag)
   err.tag = tag
@@ -211,7 +217,7 @@ export function stripProviderPrefix(modelId) {
     const prefix = s.slice(0, slash).toLowerCase()
     if (
       prefix === PROVIDER_ID ||
-      prefix === "agm" ||
+      prefix === "gwm" ||
       prefix === "models" ||
       prefix.includes("gemini") ||
       prefix.includes("google")
@@ -227,14 +233,14 @@ function normalizeEffort(value) {
   const s = String(value).trim().toLowerCase()
   if (s === "med") return "medium"
   if (s === "low" || s === "medium" || s === "high" || s === "default") return s
-  throw makeAgmError("GW_INVALID_REQUEST", `Unsupported reasoning effort: ${value}`, 400)
+  throw makeGwmError("GW_INVALID_REQUEST", `Unsupported reasoning effort: ${value}`, 400)
 }
 
 function normalizeMode(value) {
   if (value === undefined || value === null || value === "") return undefined
   const s = String(value).trim().toLowerCase()
   if (s === "task" || s === "chat") return s
-  throw makeAgmError("GW_INVALID_REQUEST", `Unsupported mode: ${value}`, 400)
+  throw makeGwmError("GW_INVALID_REQUEST", `Unsupported mode: ${value}`, 400)
 }
 
 /**
@@ -250,7 +256,7 @@ export function routeModel(rawModel, { mode, effort, defaultMode = DEFAULT_MODE 
   const fallbackMode = normalizeMode(defaultMode) || DEFAULT_MODE
 
   if (!requestedModel || typeof requestedModel !== "string") {
-    throw makeAgmError("GW_INVALID_REQUEST", "Model is required", 400)
+    throw makeGwmError("GW_INVALID_REQUEST", "Model is required", 400)
   }
 
   let base = requestedModel
@@ -259,49 +265,49 @@ export function routeModel(rawModel, { mode, effort, defaultMode = DEFAULT_MODE 
 
   // Check explicit suffixes longest-first so `-chat-high` beats `-high` and `-chat`.
   if (base.endsWith("-chat-high")) {
-    if (resolvedMode === "task") throw makeAgmError("GW_INVALID_REQUEST", "Conflicting mode=task with -chat-high", 400)
+    if (resolvedMode === "task") throw makeGwmError("GW_INVALID_REQUEST", "Conflicting mode=task with -chat-high", 400)
     if (resolvedEffort !== undefined && resolvedEffort !== "high") {
-      throw makeAgmError("GW_INVALID_REQUEST", `Conflicting effort=${resolvedEffort} with -chat-high`, 400)
+      throw makeGwmError("GW_INVALID_REQUEST", `Conflicting effort=${resolvedEffort} with -chat-high`, 400)
     }
     base = base.slice(0, -"-chat-high".length)
     resolvedMode = "chat"
     resolvedEffort = "high"
   } else if (base.endsWith("-chat-med")) {
-    if (resolvedMode === "task") throw makeAgmError("GW_INVALID_REQUEST", "Conflicting mode=task with -chat-med", 400)
+    if (resolvedMode === "task") throw makeGwmError("GW_INVALID_REQUEST", "Conflicting mode=task with -chat-med", 400)
     if (resolvedEffort !== undefined && resolvedEffort !== "medium") {
-      throw makeAgmError("GW_INVALID_REQUEST", `Conflicting effort=${resolvedEffort} with -chat-med`, 400)
+      throw makeGwmError("GW_INVALID_REQUEST", `Conflicting effort=${resolvedEffort} with -chat-med`, 400)
     }
     base = base.slice(0, -"-chat-med".length)
     resolvedMode = "chat"
     resolvedEffort = "medium"
   } else if (base.endsWith("-chat-low")) {
-    if (resolvedMode === "task") throw makeAgmError("GW_INVALID_REQUEST", "Conflicting mode=task with -chat-low", 400)
+    if (resolvedMode === "task") throw makeGwmError("GW_INVALID_REQUEST", "Conflicting mode=task with -chat-low", 400)
     if (resolvedEffort !== undefined && resolvedEffort !== "low") {
-      throw makeAgmError("GW_INVALID_REQUEST", `Conflicting effort=${resolvedEffort} with -chat-low`, 400)
+      throw makeGwmError("GW_INVALID_REQUEST", `Conflicting effort=${resolvedEffort} with -chat-low`, 400)
     }
     base = base.slice(0, -"-chat-low".length)
     resolvedMode = "chat"
     resolvedEffort = "low"
   } else if (base.endsWith("-task")) {
-    if (resolvedMode === "chat") throw makeAgmError("GW_INVALID_REQUEST", "Conflicting mode=chat with -task", 400)
+    if (resolvedMode === "chat") throw makeGwmError("GW_INVALID_REQUEST", "Conflicting mode=chat with -task", 400)
     if (resolvedEffort !== undefined && resolvedEffort !== "default") {
-      throw makeAgmError("GW_INVALID_REQUEST", `Conflicting effort=${resolvedEffort} with -task`, 400)
+      throw makeGwmError("GW_INVALID_REQUEST", `Conflicting effort=${resolvedEffort} with -task`, 400)
     }
     base = base.slice(0, -"-task".length)
     resolvedMode = "task"
     resolvedEffort = "default"
   } else if (base.endsWith("-high")) {
-    if (resolvedMode === "task") throw makeAgmError("GW_INVALID_REQUEST", "Conflicting mode=task with -high", 400)
+    if (resolvedMode === "task") throw makeGwmError("GW_INVALID_REQUEST", "Conflicting mode=task with -high", 400)
     if (resolvedEffort !== undefined && resolvedEffort !== "high") {
-      throw makeAgmError("GW_INVALID_REQUEST", `Conflicting effort=${resolvedEffort} with -high`, 400)
+      throw makeGwmError("GW_INVALID_REQUEST", `Conflicting effort=${resolvedEffort} with -high`, 400)
     }
     base = base.slice(0, -"-high".length)
     resolvedMode = "chat"
     resolvedEffort = "high"
   } else if (base.endsWith("-chat")) {
-    if (resolvedMode === "task") throw makeAgmError("GW_INVALID_REQUEST", "Conflicting mode=task with -chat", 400)
+    if (resolvedMode === "task") throw makeGwmError("GW_INVALID_REQUEST", "Conflicting mode=task with -chat", 400)
     if (resolvedEffort === "default") {
-      throw makeAgmError("GW_INVALID_REQUEST", "Conflicting effort=default with -chat", 400)
+      throw makeGwmError("GW_INVALID_REQUEST", "Conflicting effort=default with -chat", 400)
     }
     base = base.slice(0, -"-chat".length)
     resolvedMode = "chat"
@@ -309,7 +315,7 @@ export function routeModel(rawModel, { mode, effort, defaultMode = DEFAULT_MODE 
   }
 
   if (!BASE_MODEL_IDS.includes(base)) {
-    throw makeAgmError("GW_INVALID_REQUEST", `Unsupported model: ${rawModel}`, 400)
+    throw makeGwmError("GW_INVALID_REQUEST", `Unsupported model: ${rawModel}`, 400)
   }
 
   if (resolvedMode === undefined) {
@@ -327,7 +333,7 @@ export function routeModel(rawModel, { mode, effort, defaultMode = DEFAULT_MODE 
   }
 
   if ((resolvedMode === "task") !== (resolvedEffort === "default")) {
-    throw makeAgmError(
+    throw makeGwmError(
       "GW_INVALID_REQUEST",
       `Invalid mode/effort combination: mode=${resolvedMode}, effort=${resolvedEffort}`,
       400,

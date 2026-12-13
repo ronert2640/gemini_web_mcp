@@ -312,6 +312,28 @@ test("explicit expectJsonObject option validates JSON object and retries malform
   )
   assert.equal(legacyAttempts, 2)
   assert.equal(legacyRes.response, '{"legacy":true}')
+
+  // P2-1: Explicit expect_json_object: false suppresses legacy JSON_OBJECT_SENTINEL check.
+  let optOutAttempts = 0
+  const optOutRes = await executeRequest(
+    { ...baseChatReq, prompt: `Discuss: ${JSON_OBJECT_SENTINEL}`, expect_json_object: false },
+    null,
+    {
+      backoffMs: 0,
+      perform: async () => {
+        optOutAttempts += 1
+        return {
+          status: "SUCCESS",
+          model: baseChatReq.model,
+          effort: baseChatReq.effort,
+          response: "Not JSON at all — allowed because expect_json_object: false",
+          usage: null,
+        }
+      },
+    },
+  )
+  assert.equal(optOutAttempts, 1)
+  assert.equal(optOutRes.response, "Not JSON at all — allowed because expect_json_object: false")
 })
 
 test("abort during active send clears draft and verifies tab close", async () => {

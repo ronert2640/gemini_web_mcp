@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process"
 import fs from "node:fs"
-import { open } from "node:fs/promises"
+import { open, readFile, stat } from "node:fs/promises"
 import path from "node:path"
 import { setTimeout as sleep } from "node:timers/promises"
 import {
@@ -10,7 +10,7 @@ import {
   DEFAULT_PACE_SEC,
   DEFAULT_SLOTS,
   MAX_SLOTS,
-  makeAgmError,
+  makeGwmError,
   workerErrorTag,
 } from "./constants.mjs"
 import { executeRequest, resolveCdpEndpoints } from "./worker.mjs"
@@ -27,6 +27,7 @@ export const COOLDOWN_SEC = Object.freeze({
 const FLOCK_BUSY_EXIT = 75
 const DEFAULT_POLL_MS = 50
 const DEFAULT_LOGIN_LEASE_WAIT_MS = 900_000
+const PROC_FLOCK_LINE_RE = /^\d+:\s+FLOCK\s+ADVISORY\s+(WRITE|READ)\s+\d+\s+([0-9a-f]+:[0-9a-f]+:\d+)\b/
 
 /**
  * Linux CLOCK_MONOTONIC in milliseconds (matches Python `int(time.monotonic() * 1000)`).
@@ -38,11 +39,11 @@ export function monotonicNowMs() {
 export function resolveRuntimeDir(explicitDir = null) {
   const dir =
     String(explicitDir || "").trim() ||
-    String(process.env.AGM_RUNTIME_DIR || "").trim() ||
+    String(process.env.GWM_RUNTIME_DIR || "").trim() ||
     String(process.env.XDG_RUNTIME_DIR || "").trim() ||
     `/run/user/${typeof process.getuid === "function" ? process.getuid() : 0}`
   if (!path.isAbsolute(dir)) {
-    throw makeAgmError("GW_INVALID_REQUEST", "Runtime directory must be absolute", 503)
+    throw makeGwmError("GW_INVALID_REQUEST", "Runtime directory must be absolute", 503)
   }
   return dir
 }
@@ -52,6 +53,34 @@ function resolveFlockBin(explicitBin = null) {
   if (fs.existsSync("/usr/bin/flock")) return "/usr/bin/flock"
   if (fs.existsSync("/bin/flock")) return "/bin/flock"
   return "flock"
+}
+
+/**
+ * Format a Linux `stat(2)` `st_dev`/`st_ino` into the `/proc/locks` `<major>:<minor>:<ino>` key.
+ */
+export function formatProcLockKey(st) {
+  const d = BigInt(st.dev)
+  const major = Number(((d >> 8n) & 0xfffn) | ((d >> 32n) & ~0xfffn))
+  const minor = Number((d & 0xffn) | ((d >> 12n) & 0xffffff00n))
+  return `${major.toString(16).padStart(2, "0")}:${minor.toString(16).padStart(2, "0")}:${st.ino}`
+}
+
+/**
+ * Parse held Linux `flock(2)` advisory locks from `/proc/locks` content.
+ * Waiting locks (`->`) are excluded so only currently held locks are reported.
+ */
+export function parseProcFlocks(text) {
+  const writes = new Set()
+  const allLocks = new Set()
+  for (const line of String(text || "").split("\n")) {
+    const m = PROC_FLOCK_LINE_RE.exec(line)
+    if (!m) continue
+    const mode = m[1]
+    const key = m[2].toLowerCase()
+    allLocks.add(key)
+    if (mode === "WRITE") writes.add(key)
+  }
+  return { writes, allLocks }
 }
 
 /**
@@ -70,7 +99,7 @@ async function tryFlockFd(fd, { shared = false, flockBin = resolveFlockBin() } =
   })
   if (code === 0) return true
   if (code === FLOCK_BUSY_EXIT) return false
-  throw makeAgmError("GW_BROWSER_UNAVAILABLE", `flock failed with exit code ${code}`, 503)
+  throw makeGwmError("GW_BROWSER_UNAVAILABLE", `flock failed with exit code ${code}`, 503)
 }
 
 async function openRegularLockFile(filePath, { requirePrivate = false } = {}) {
@@ -80,19 +109,19 @@ async function openRegularLockFile(filePath, { requirePrivate = false } = {}) {
     fh = await open(filePath, O_RDWR | O_CREAT | O_NOFOLLOW | O_NONBLOCK, 0o600)
     const st = await fh.stat()
     if (!st.isFile()) {
-      throw makeAgmError("GW_INVALID_REQUEST", `Lock path is not a regular file: ${filePath}`, 503)
+      throw makeGwmError("GW_INVALID_REQUEST", `Lock path is not a regular file: ${filePath}`, 503)
     }
     if (requirePrivate) {
       const uid = typeof process.getuid === "function" ? process.getuid() : st.uid
       if (st.uid !== uid || (st.mode & 0o077) !== 0 || st.nlink !== 1) {
-        throw makeAgmError("GW_INVALID_REQUEST", `Unsafe pace file permissions or link count: ${filePath}`, 400)
+        throw makeGwmError("GW_INVALID_REQUEST", `Unsafe pace file permissions or link count: ${filePath}`, 400)
       }
     }
     return fh
   } catch (err) {
     await fh?.close().catch(() => {})
     if (err?.tag) throw err
-    throw makeAgmError("GW_BROWSER_UNAVAILABLE", `Unable to open lock file ${filePath}: ${err?.message || err}`, 503)
+    throw makeGwmError("GW_BROWSER_UNAVAILABLE", `Unable to open lock file ${filePath}: ${err?.message || err}`, 503)
   }
 }
 
@@ -112,12 +141,12 @@ async function tryAcquireFileLock(filePath, { shared = false, flockBin = resolve
 }
 
 async function sleepAbortable(ms, signal) {
-  if (signal?.aborted) throw makeAgmError("GW_CANCELLED", "Slot acquisition cancelled", 499)
+  if (signal?.aborted) throw makeGwmError("GW_CANCELLED", "Slot acquisition cancelled", 499)
   try {
     await sleep(ms, undefined, signal ? { signal } : undefined)
   } catch (err) {
     if (signal?.aborted || err?.name === "AbortError" || err?.code === "ABORT_ERR") {
-      throw makeAgmError("GW_CANCELLED", "Slot acquisition cancelled", 499)
+      throw makeGwmError("GW_CANCELLED", "Slot acquisition cancelled", 499)
     }
     throw err
   }
@@ -134,6 +163,7 @@ export class CooperativeSlotPool {
     pollMs = DEFAULT_POLL_MS,
     loginLeaseWaitMs = DEFAULT_LOGIN_LEASE_WAIT_MS,
     flockBin = null,
+    procLocksPath = "/proc/locks",
     clock = monotonicNowMs,
     cdpUrl = null,
     cdpPort = DEFAULT_CDP_PORT,
@@ -143,7 +173,7 @@ export class CooperativeSlotPool {
   } = {}) {
     const n = Number(slots)
     if (!Number.isInteger(n) || n < 1 || n > MAX_SLOTS) {
-      throw makeAgmError("GW_INVALID_REQUEST", `slots must be an integer 1..${MAX_SLOTS}`, 400)
+      throw makeGwmError("GW_INVALID_REQUEST", `slots must be an integer 1..${MAX_SLOTS}`, 400)
     }
     this.slots = n
     this.runtimeDir = resolveRuntimeDir(runtimeDir)
@@ -152,11 +182,12 @@ export class CooperativeSlotPool {
     this.paceFile =
       paceFile !== null && paceFile !== undefined
         ? String(paceFile).trim() || null
-        : String(process.env.GW_PACE_FILE || process.env.AGM_PACE_FILE || "").trim() || null
+        : String(process.env.GW_PACE_FILE || process.env.GWM_PACE_FILE || "").trim() || null
     this.paceSec = Number.isFinite(Number(paceSec)) && Number(paceSec) >= 0 ? Number(paceSec) : DEFAULT_PACE_SEC
     this.pollMs = Math.max(5, Number(pollMs) || DEFAULT_POLL_MS)
     this.loginLeaseWaitMs = Math.max(100, Number(loginLeaseWaitMs) || DEFAULT_LOGIN_LEASE_WAIT_MS)
     this.flockBin = resolveFlockBin(flockBin)
+    this.procLocksPath = procLocksPath
     this.clock = clock
     this.cdpUrl = cdpUrl || `http://127.0.0.1:${Number(cdpPort) || DEFAULT_CDP_PORT}`
     this.geminiUrl = geminiUrl
@@ -204,8 +235,9 @@ export class CooperativeSlotPool {
       const { bytesRead } = await fh.read(buf, 0, buf.length, 0)
       const raw = buf.subarray(0, bytesRead).toString("utf8").trim()
       const current = this.clock()
+      const maxWindowMs = Math.max(60_000, Math.round(this.paceSec * 1000))
       let after = raw ? Number.parseInt(raw, 10) : 0
-      if (!Number.isFinite(after) || after < 0 || after > current + 60_000) {
+      if (!Number.isFinite(after) || after < 0 || after > current + maxWindowMs) {
         after = 0
       }
       if (!failure && current < after) {
@@ -239,14 +271,14 @@ export class CooperativeSlotPool {
    */
   async acquireSlot({ signal = null, timeoutMs = null, skipPace = false } = {}) {
     if (!fs.existsSync(this.runtimeDir)) {
-      throw makeAgmError("GW_BROWSER_UNAVAILABLE", `Runtime lock directory missing: ${this.runtimeDir}`, 503)
+      throw makeGwmError("GW_BROWSER_UNAVAILABLE", `Runtime lock directory missing: ${this.runtimeDir}`, 503)
     }
-    const deadline = timeoutMs ? this.clock() + timeoutMs : Infinity
+    const deadline = timeoutMs !== null && timeoutMs !== undefined ? this.clock() + timeoutMs : Infinity
     const leaseDeadline = this.clock() + this.loginLeaseWaitMs
 
     while (true) {
-      if (signal?.aborted) throw makeAgmError("GW_CANCELLED", "Slot acquisition cancelled", 499)
-      if (this.clock() >= deadline) throw makeAgmError("GW_TIMEOUT", "Timed out waiting for a free browser slot", 504)
+      if (signal?.aborted) throw makeGwmError("GW_CANCELLED", "Slot acquisition cancelled", 499)
+      if (this.clock() >= deadline) throw makeGwmError("GW_TIMEOUT", "Timed out waiting for a free browser slot", 504)
 
       // 1. Acquire shared lock on alpha-mcp.lock.
       // If a human desktop login lease holds an exclusive lock on alpha-mcp.lock,
@@ -257,7 +289,7 @@ export class CooperativeSlotPool {
       })
       if (!globalFh) {
         if (this.isLoginLeaseActive() && this.clock() >= leaseDeadline) {
-          throw makeAgmError("GW_BUSY", "Timed out waiting for exclusive desktop login lease", 429)
+          throw makeGwmError("GW_BUSY", "Timed out waiting for exclusive desktop login lease", 429)
         }
         await sleepAbortable(this.pollMs, signal)
         continue
@@ -336,7 +368,8 @@ export class CooperativeSlotPool {
   }
 
   /**
-   * Execute a Gemini Web prompt through an acquired cooperative slot.
+   * Execute a Gemini Web prompt through an acquired cooperative slot, enforcing
+   * a single wall-clock deadline across slot wait + worker execution.
    */
   async runPrompt(
     promptText,
@@ -345,49 +378,145 @@ export class CooperativeSlotPool {
       mode = "task",
       effort = mode === "task" ? "default" : "high",
       timeoutSec = 600,
-      expectJsonObject = false,
+      expectJsonObject = undefined,
       signal = null,
       cdpUrl = this.cdpUrl,
       geminiUrl = this.geminiUrl,
       selectors = this.selectors,
     } = {},
   ) {
-    const req = {
-      prompt: promptText,
-      model,
-      effort,
-      timeout_sec: timeoutSec,
-      ...(mode === "task" ? { mode: "task" } : {}),
-      ...(expectJsonObject ? { expect_json_object: true } : {}),
-    }
+    const totalMs = Math.max(1, Math.round(Number(timeoutSec) * 1000))
+    const deadlineMs = this.clock() + totalMs
 
     return this.withSlot(
       async (slot) => {
-        const result = await this.workerExecutor(req, signal, {
-          cdpUrl,
-          geminiUrl: geminiUrl || undefined,
-          slot: String(slot),
-          selectors,
-          expectJsonObject,
-        })
-        return {
-          text: result.response,
-          model: result.model,
-          effort: result.effort,
-          mode,
-          slot,
-          usage: null,
+        const remainingMs = deadlineMs - this.clock()
+        if (remainingMs <= 0) {
+          throw makeGwmError("GW_TIMEOUT", "Request timeout budget exhausted while waiting for slot", 504)
+        }
+        const remainingSec = Math.max(1, Math.ceil(remainingMs / 1000))
+        const req = {
+          prompt: promptText,
+          model,
+          effort,
+          timeout_sec: remainingSec,
+          ...(mode === "task" ? { mode: "task" } : {}),
+          ...(expectJsonObject !== undefined ? { expect_json_object: Boolean(expectJsonObject) } : {}),
+        }
+
+        const budgetAc = new AbortController()
+        const budgetTimer = setTimeout(
+          () => budgetAc.abort(makeGwmError("GW_TIMEOUT", "Request timed out", 504)),
+          Math.max(1, remainingMs),
+        )
+        const execSignal = signal ? AbortSignal.any([signal, budgetAc.signal]) : budgetAc.signal
+
+        try {
+          const result = await this.workerExecutor(req, execSignal, {
+            cdpUrl,
+            geminiUrl: geminiUrl || undefined,
+            slot: String(slot),
+            selectors,
+            expectJsonObject,
+          })
+          return {
+            text: result.response,
+            model: result.model,
+            effort: result.effort,
+            mode,
+            slot,
+            usage: null,
+          }
+        } catch (err) {
+          if (budgetAc.signal.aborted && !signal?.aborted) {
+            throw makeGwmError("GW_TIMEOUT", "Request timed out", 504)
+          }
+          throw err
+        } finally {
+          clearTimeout(budgetTimer)
         }
       },
-      { signal, timeoutMs: timeoutSec * 1000 },
+      { signal, timeoutMs: totalMs },
     )
   }
 
   /**
+   * Read-only lock inspection via Linux `/proc/locks` — zero `flock` acquisition,
+   * zero file creation, zero subprocesses, never collides with `run-23` / `bridge.py` / `gwm`.
+   */
+  async _probeLocksReadOnly() {
+    const content = await readFile(this.procLocksPath, "utf8")
+    const { writes, allLocks } = parseProcFlocks(content)
+
+    let globalExclusiveLocked = false
+    try {
+      const st = await stat(this.globalLockPath(), { bigint: true })
+      globalExclusiveLocked = writes.has(formatProcLockKey(st))
+    } catch (err) {
+      if (err?.code !== "ENOENT") globalExclusiveLocked = true
+    }
+
+    const slotStatuses = []
+    for (let slot = 1; slot <= this.slots; slot++) {
+      let busy = false
+      try {
+        const st = await stat(this.slotLockPath(slot), { bigint: true })
+        busy = allLocks.has(formatProcLockKey(st))
+      } catch (err) {
+        if (err?.code !== "ENOENT") busy = true
+      }
+      slotStatuses.push({ slot, busy })
+    }
+
+    return { globalExclusiveLocked, slotStatuses }
+  }
+
+  /**
+   * Non-Linux fallback when `/proc/locks` is unavailable.
+   */
+  async _probeLocksFallback() {
+    let globalExclusiveLocked = false
+    const slotStatuses = []
+
+    try {
+      const probeGlobal = await tryAcquireFileLock(this.globalLockPath(), {
+        shared: true,
+        flockBin: this.flockBin,
+      })
+      if (probeGlobal) {
+        await probeGlobal.close().catch(() => {})
+      } else {
+        globalExclusiveLocked = true
+      }
+    } catch {
+      globalExclusiveLocked = true
+    }
+
+    for (let slot = 1; slot <= this.slots; slot++) {
+      let busy = true
+      try {
+        const probe = await tryAcquireFileLock(this.slotLockPath(slot), {
+          shared: false,
+          flockBin: this.flockBin,
+        })
+        if (probe) {
+          busy = false
+          await probe.close().catch(() => {})
+        }
+      } catch {
+        busy = true
+      }
+      slotStatuses.push({ slot, busy })
+    }
+
+    return { globalExclusiveLocked, slotStatuses }
+  }
+
+  /**
    * STRICT GW-MCP-03 INVARIANT:
-   * Only probes `GET /json/version` and local `flock` slot lock files.
-   * NEVER calls `/json/list`, NEVER opens CDP WebSockets, and NEVER touches or inspects
-   * any active `about:blank#gw-mcp-*` task tabs!
+   * Only probes `GET /json/version` and local lock status (read-only via `/proc/locks` on Linux).
+   * NEVER calls `/json/list`, NEVER opens CDP WebSockets, NEVER acquires `flock` on Linux,
+   * and NEVER touches or inspects any active `about:blank#gw-mcp-*` task tabs!
    */
   async probeHealth({ cdpUrl = this.cdpUrl, fetchImpl = globalThis.fetch, signal = null } = {}) {
     const { httpBase } = resolveCdpEndpoints({ cdpUrl })
@@ -419,40 +548,13 @@ export class CooperativeSlotPool {
 
     const loginLeaseActive = this.isLoginLeaseActive()
     let globalExclusiveLocked = false
-    const slotStatuses = []
+    let slotStatuses = []
 
     if (fs.existsSync(this.runtimeDir)) {
-      // Non-blocking shared lock probe detects if desktop login holds an exclusive lock on alpha-mcp.lock.
-      try {
-        const probeGlobal = await tryAcquireFileLock(this.globalLockPath(), {
-          shared: true,
-          flockBin: this.flockBin,
-        })
-        if (probeGlobal) {
-          await probeGlobal.close().catch(() => {})
-        } else {
-          globalExclusiveLocked = true
-        }
-      } catch {
-        globalExclusiveLocked = true
-      }
-
-      for (let slot = 1; slot <= this.slots; slot++) {
-        let busy = true
-        try {
-          const probe = await tryAcquireFileLock(this.slotLockPath(slot), {
-            shared: false,
-            flockBin: this.flockBin,
-          })
-          if (probe) {
-            busy = false
-            await probe.close().catch(() => {})
-          }
-        } catch {
-          busy = true
-        }
-        slotStatuses.push({ slot, busy })
-      }
+      const useProcLocks = Boolean(this.procLocksPath && fs.existsSync(this.procLocksPath))
+      const probed = useProcLocks ? await this._probeLocksReadOnly() : await this._probeLocksFallback()
+      globalExclusiveLocked = probed.globalExclusiveLocked
+      slotStatuses = probed.slotStatuses
     } else {
       for (let slot = 1; slot <= this.slots; slot++) {
         slotStatuses.push({ slot, busy: true })

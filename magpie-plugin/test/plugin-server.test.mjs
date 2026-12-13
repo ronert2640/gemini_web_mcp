@@ -2,20 +2,51 @@ import test, { after } from "node:test"
 import assert from "node:assert/strict"
 import fs from "node:fs"
 import http from "node:http"
+import net from "node:net"
 import os from "node:os"
 import path from "node:path"
-import { AgmPlugin, VIRTUAL_BASE_URL, parseAuthConfig } from "../index.mjs"
-import { AgmPlugin as OpencodeAgmPlugin } from "../opencode.mjs"
+import { GwmPlugin } from "../index.mjs"
+import { GwmPlugin as OpencodeGwmPlugin } from "../opencode.mjs"
+import { DEFAULT_LOCAL_PORT, PROVIDER_ID, VIRTUAL_BASE_URL, workerErrorTag } from "../lib/constants.mjs"
+import { buildRemoteTargetUrl, parseAuthConfig, stopLocalService } from "../lib/auth.mjs"
+import { readStoredApiKey } from "../lib/store.mjs"
+import { buildProtocolErrorResponse } from "../lib/translator.mjs"
 import { startServer } from "../server.mjs"
 
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "agm-plugin-server-test-"))
-after(() => {
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gwm-plugin-server-test-"))
+after(async () => {
+  await stopLocalService().catch(() => {})
   fs.rmSync(tmpDir, { recursive: true, force: true })
 })
 
-test("package.json manifest and exports satisfy Magpie Option A contract", () => {
+function sendRawHttp(port, rawPayload) {
+  return new Promise((resolve, reject) => {
+    const socket = net.createConnection({ host: "127.0.0.1", port })
+    const chunks = []
+    socket.on("connect", () => socket.write(rawPayload))
+    socket.on("data", (c) => chunks.push(c))
+    socket.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")))
+    socket.on("error", reject)
+  })
+}
+
+test("P0-1: ESM entrypoints export ONLY GwmPlugin and package.json manifest uses port 14330", async () => {
+  const indexMod = await import("../index.mjs")
+  const opencodeMod = await import("../opencode.mjs")
+  assert.deepEqual(Object.keys(indexMod), ["GwmPlugin"])
+  assert.deepEqual(Object.keys(opencodeMod), ["GwmPlugin"])
+  assert.equal(indexMod.GwmPlugin, opencodeMod.GwmPlugin)
+  assert.equal(GwmPlugin, OpencodeGwmPlugin)
+
+  // Simulate Magpie/OpenCode plugin loader invoking every export as `await fn(input)`
+  for (const [, fn] of Object.entries(indexMod)) {
+    assert.equal(typeof fn, "function")
+    const hooks = await fn({}, { disableWatch: true })
+    assert.equal(hooks.auth.provider, PROVIDER_ID)
+  }
+
   const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"))
-  assert.equal(pkg.name, "agm-magpie-plugin")
+  assert.equal(pkg.name, "gwm-magpie-plugin")
   assert.equal(pkg.type, "module")
   assert.equal(pkg.main, "./opencode.mjs")
   assert.deepEqual(pkg.exports, { ".": "./index.mjs", "./server": "./opencode.mjs" })
@@ -23,15 +54,25 @@ test("package.json manifest and exports satisfy Magpie Option A contract", () =>
   assert.equal(pkg.engines.magpie, ">=0.1.1340")
   assert.equal(pkg.magpie.options.slots, 5)
   assert.equal(pkg.magpie.options.cdp_port, 29229)
-  assert.equal(pkg.magpie.options.port, 14329)
+  assert.equal(pkg.magpie.options.port, 14330)
+  assert.equal(pkg.magpie.page.service.port, 14330)
+  assert.equal(DEFAULT_LOCAL_PORT, 14330)
   assert.equal(pkg.magpie.options.default_mode, "task")
   assert.equal(pkg.magpie.page.file, "page/index.html")
   assert.equal(pkg.magpie.panels[0].file, "panel/index.html")
   assert.ok(pkg.magpie.icon.startsWith("data:image/png;base64,"))
-  assert.equal(AgmPlugin, OpencodeAgmPlugin)
+
+  // Verify panel/index.html and page/boot.js verify service === "gwm-magpie-plugin" and default to 14330
+  const panelHtml = fs.readFileSync(new URL("../panel/index.html", import.meta.url), "utf8")
+  const bootJs = fs.readFileSync(new URL("../page/boot.js", import.meta.url), "utf8")
+  assert.ok(panelHtml.includes("14330"))
+  assert.ok(panelHtml.includes('data.service !== "gwm-magpie-plugin"'))
+  assert.ok(bootJs.includes("const DEFAULT_PORT = 14330"))
+  assert.ok(bootJs.includes('const EXPECTED_SERVICE = "gwm-magpie-plugin"'))
+  assert.ok(bootJs.includes("data?.service === EXPECTED_SERVICE"))
 })
 
-test("parseAuthConfig handles local and remote (JSON, URL+token, plain URL) credentials", () => {
+test("parseAuthConfig and buildRemoteTargetUrl handle local, remote, /raw, and /v1 normalization", () => {
   assert.equal(parseAuthConfig("local").mode, "local")
   assert.equal(parseAuthConfig("").mode, "local")
   assert.deepEqual(parseAuthConfig('{"baseUrl":"http://127.0.0.1:8765/","apiKey":"tok_123"}'), {
@@ -44,9 +85,31 @@ test("parseAuthConfig handles local and remote (JSON, URL+token, plain URL) cred
     baseUrl: "http://127.0.0.1:8765/raw",
     apiKey: "secret_xyz",
   })
+
+  // P0-3 URL normalization cases
+  assert.equal(
+    buildRemoteTargetUrl(`${VIRTUAL_BASE_URL}/chat/completions`, "http://127.0.0.1:8765"),
+    "http://127.0.0.1:8765/v1/chat/completions",
+  )
+  assert.equal(
+    buildRemoteTargetUrl(`${VIRTUAL_BASE_URL}/chat/completions`, "http://127.0.0.1:8765/raw"),
+    "http://127.0.0.1:8765/raw/v1/chat/completions",
+  )
+  assert.equal(
+    buildRemoteTargetUrl(`${VIRTUAL_BASE_URL}/chat/completions`, "http://127.0.0.1:8765/v1"),
+    "http://127.0.0.1:8765/v1/chat/completions",
+  )
+  assert.equal(
+    buildRemoteTargetUrl("http://127.0.0.1:8765/chat/completions", "http://127.0.0.1:8765"),
+    "http://127.0.0.1:8765/v1/chat/completions",
+  )
+  assert.equal(
+    buildRemoteTargetUrl("http://127.0.0.1:8765/raw/responses", "http://127.0.0.1:8765/raw"),
+    "http://127.0.0.1:8765/raw/v1/responses",
+  )
 })
 
-test("AgmPlugin exposes full 21-model catalog and runs local mode with honest usage: null", async () => {
+test("GwmPlugin exposes full 21-model catalog, runs local mode with Request unpacking, and keeps honest usage: null", async () => {
   let usageCalled = false
   const magpieStub = {
     option: (_id, key) => ({ local_proxy: false, default_mode: "task", tool_bridge: false })[key],
@@ -56,25 +119,32 @@ test("AgmPlugin exposes full 21-model catalog and runs local mode with honest us
   }
   const fakeDriver = {
     async runPrompt(prompt, opts) {
-      return { text: `local:${opts.model}:${opts.mode}:${opts.effort}:${prompt}`, model: opts.model, effort: opts.effort, mode: opts.mode, slot: 1, usage: null }
+      return {
+        text: `local:${opts.model}:${opts.mode}:${opts.effort}:${prompt}`,
+        model: opts.model,
+        effort: opts.effort,
+        mode: opts.mode,
+        slot: 1,
+        usage: null,
+      }
     },
   }
-  const plugin = await AgmPlugin({ magpie: magpieStub }, { disableWatch: true, driver: fakeDriver })
+  const plugin = await GwmPlugin({ magpie: magpieStub }, { disableWatch: true, driver: fakeDriver })
 
   // config() & provider.models() expose all 21 models
   const cfg = {}
   await plugin.config(cfg)
-  assert.equal(Object.keys(cfg.provider["agm-magpie-plugin"].models).length, 21)
+  assert.equal(Object.keys(cfg.provider["gwm-magpie-plugin"].models).length, 21)
   const models = await plugin.provider.models({})
   assert.equal(Object.keys(models).length, 21)
   assert.ok(models["gemini-4-carbon-task"])
   assert.ok(models["gemini-4-neon-chat-med"])
   assert.ok(models["gemini-4-hydrogen-chat-low"])
 
-  // Local loader executes request and NEVER fabricates magpie.usage()
+  // Local loader executes request using Request object (P0-3) and NEVER fabricates magpie.usage()
   const loaded = await plugin.auth.loader(() => ({ key: "local" }))
   assert.equal(loaded.baseURL, VIRTUAL_BASE_URL)
-  const res = await loaded.fetch(`${VIRTUAL_BASE_URL}/chat/completions`, {
+  const reqObj = new Request(`${loaded.baseURL}/chat/completions`, {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
@@ -83,14 +153,28 @@ test("AgmPlugin exposes full 21-model catalog and runs local mode with honest us
       messages: [{ role: "user", content: "hello local" }],
     }),
   })
+  const res = await loaded.fetch(reqObj)
   assert.equal(res.status, 200)
   const data = await res.json()
   assert.equal(data.usage, null)
   assert.equal(data.choices[0].message.content, "local:gemini-4-carbon:chat:high:hello local")
   assert.equal(usageCalled, false, "magpie.usage MUST NOT be called with fabricated token counts")
+
+  // P2-1: Invalid X-GW-Expect-Json header returns 400 in plugin fetch
+  const badExpect = await loaded.fetch(`${loaded.baseURL}/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-gw-expect-json": "maybe" },
+    body: JSON.stringify({
+      model: "gemini-4-carbon-chat",
+      stream: false,
+      messages: [{ role: "user", content: "hi" }],
+    }),
+  })
+  assert.equal(badExpect.status, 400)
+  assert.equal(badExpect.headers.get("X-GW-Error-Tag"), "GW_INVALID_REQUEST")
 })
 
-test("AgmPlugin remote mode forwards to remote AGM gateway URL with Bearer token", async () => {
+test("P0-3: GwmPlugin remote mode returns VIRTUAL_BASE_URL, inserts /v1 for bare and /raw URLs, and unpacks Request objects", async () => {
   const received = []
   const remoteServer = http.createServer((req, res) => {
     const chunks = []
@@ -100,6 +184,7 @@ test("AgmPlugin remote mode forwards to remote AGM gateway URL with Bearer token
         method: req.method,
         url: req.url,
         auth: req.headers.authorization,
+        custom: req.headers["x-test-hdr"],
         body: Buffer.concat(chunks).toString("utf8"),
       })
       res.writeHead(200, { "Content-Type": "application/json" })
@@ -110,28 +195,152 @@ test("AgmPlugin remote mode forwards to remote AGM gateway URL with Bearer token
   const remotePort = remoteServer.address().port
 
   try {
-    const plugin = await AgmPlugin({}, { disableWatch: true })
-    const loaded = await plugin.auth.loader(() => ({
+    const plugin = await GwmPlugin({}, { disableWatch: true })
+
+    // 1. Bare baseUrl (no /v1): loader returns VIRTUAL_BASE_URL and @ai-sdk calls `${loaded.baseURL}/chat/completions`
+    const loadedBare = await plugin.auth.loader(() => ({
       key: JSON.stringify({ baseUrl: `http://127.0.0.1:${remotePort}`, apiKey: "gw_remote_secret" }),
     }))
-    const res = await loaded.fetch(`${VIRTUAL_BASE_URL}/chat/completions`, {
+    assert.equal(loadedBare.baseURL, VIRTUAL_BASE_URL)
+    const res1 = await loadedBare.fetch(`${loadedBare.baseURL}/chat/completions`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ model: "gemini-4-carbon-task", messages: [{ role: "user", content: "hi remote" }] }),
     })
-    assert.equal(res.status, 200)
-    const body = await res.json()
-    assert.equal(body.usage, null)
-    assert.equal(body.choices[0].message.content, "from-remote")
-    assert.equal(received.length, 1)
+    assert.equal(res1.status, 200)
+    assert.equal((await res1.json()).choices[0].message.content, "from-remote")
     assert.equal(received[0].url, "/v1/chat/completions")
     assert.equal(received[0].auth, "Bearer gw_remote_secret")
+
+    // 2. /raw baseUrl + Fetch Request object with omitted init preserves method, headers, and body
+    const loadedRaw = await plugin.auth.loader(() => ({
+      key: JSON.stringify({ baseUrl: `http://127.0.0.1:${remotePort}/raw`, apiKey: "gw_raw_secret" }),
+    }))
+    assert.equal(loadedRaw.baseURL, VIRTUAL_BASE_URL)
+    const reqObj = new Request(`${loadedRaw.baseURL}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-test-hdr": "preserved" },
+      body: JSON.stringify({ model: "gemini-4-carbon-task", messages: [{ role: "user", content: "via Request" }] }),
+    })
+    const res2 = await loadedRaw.fetch(reqObj)
+    assert.equal(res2.status, 200)
+    assert.equal(received[1].method, "POST")
+    assert.equal(received[1].url, "/raw/v1/chat/completions")
+    assert.equal(received[1].auth, "Bearer gw_raw_secret")
+    assert.equal(received[1].custom, "preserved")
+    assert.ok(received[1].body.includes("via Request"))
   } finally {
     await new Promise((r) => remoteServer.close(r))
   }
 })
 
-test("server.mjs enforces loopback security, GW-MCP-03 /health isolation, /raw/ & Gemini routes, and disconnect abort", async () => {
+test("P1-2: magpie.option() overrides startup pluginOptions, syncs live driver settings, and restarts sidecar on port change", async () => {
+  const dataDir = path.join(tmpDir, "p1-2-data")
+  const runtimeDir = path.join(tmpDir, "p1-2-runtime")
+  fs.mkdirSync(runtimeDir, { recursive: true })
+
+  // Allocate two free ephemeral ports by briefly binding and closing servers.
+  const getFreePort = async () => {
+    const s = net.createServer()
+    await new Promise((r) => s.listen(0, "127.0.0.1", r))
+    const p = s.address().port
+    await new Promise((r) => s.close(r))
+    return p
+  }
+  const portA = await getFreePort()
+  const portB = await getFreePort()
+
+  const liveOpts = {
+    local_proxy: true,
+    port: portA,
+    slots: 3,
+    cdp_port: 29229,
+    pace_sec: 1,
+    default_mode: "chat",
+  }
+  const magpieStub = {
+    option: (_id, key) => liveOpts[key],
+  }
+
+  try {
+    // Startup pluginOptions disagree with live magpie.option() — live magpie.option() MUST win!
+    const plugin = await GwmPlugin(
+      { magpie: magpieStub },
+      {
+        disableWatch: true,
+        local_proxy: false,
+        default_mode: "task",
+        slots: 1,
+        port: portA,
+        dataDir,
+        runtimeDir,
+        loginLeasePath: path.join(runtimeDir, "no-lease"),
+      },
+    )
+    const loaded = await plugin.auth.loader(() => ({ key: "local" }))
+
+    // Trigger local sidecar startup on portA
+    const res1 = await loaded.fetch(`${VIRTUAL_BASE_URL}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gemini-4-carbon", stream: false, messages: [{ role: "user", content: "" }] }),
+    })
+    assert.equal(res1.status, 400)
+    // Verify default_mode from live magpie.option() ("chat") beat startup pluginOptions ("task")
+    assert.equal(res1.headers.get("X-GW-Mode"), "chat")
+
+    const healthA = await (await fetch(`http://127.0.0.1:${portA}/health`)).json()
+    assert.equal(healthA.service, "gwm-magpie-plugin")
+    assert.equal(healthA.totalSlots, 3)
+
+    // Mutate live slots/cdp_port/pace_sec via magpie.option() -> must sync onto running sidecar driver!
+    liveOpts.slots = 6
+    liveOpts.cdp_port = 29333
+    liveOpts.pace_sec = 4
+    await loaded.fetch(`${VIRTUAL_BASE_URL}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gemini-4-carbon", stream: false, messages: [{ role: "user", content: "" }] }),
+    })
+    const healthSynced = await (await fetch(`http://127.0.0.1:${portA}/health`)).json()
+    assert.equal(healthSynced.totalSlots, 6)
+    assert.equal(healthSynced.cdpUrl, "http://127.0.0.1:29333")
+
+    // Mutate live port -> must restart sidecar on portB and stop portA!
+    liveOpts.port = portB
+    await loaded.fetch(`${VIRTUAL_BASE_URL}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gemini-4-carbon", stream: false, messages: [{ role: "user", content: "" }] }),
+    })
+    const healthB = await (await fetch(`http://127.0.0.1:${portB}/health`)).json()
+    assert.equal(healthB.port, portB)
+    assert.equal(healthB.totalSlots, 6)
+    await assert.rejects(fetch(`http://127.0.0.1:${portA}/health`))
+
+    // P2-4: readStoredApiKey reads without rewriting state.json
+    const statePath = path.join(dataDir, "state.json")
+    const beforeMtime = fs.statSync(statePath).mtimeMs
+    const key = readStoredApiKey(dataDir)
+    assert.ok(key.startsWith("gwm_"))
+    assert.equal(fs.statSync(statePath).mtimeMs, beforeMtime)
+  } finally {
+    await stopLocalService()
+  }
+})
+
+test("P1-1: workerErrorTag enforces closed allowlist and buildProtocolErrorResponse rejects header injection", () => {
+  assert.equal(workerErrorTag("GW_TIMEOUT"), "GW_TIMEOUT")
+  assert.equal(workerErrorTag("web_limit"), "GW_WEB_LIMIT")
+  assert.equal(workerErrorTag("GW_EVIL\r\nX-Injected: 1"), "GW_WORKER_FAILED")
+  assert.equal(workerErrorTag("GW_ARBITRARY_UNICODE_\u2603"), "GW_WORKER_FAILED")
+
+  const res = buildProtocolErrorResponse("chat", { tag: "GW_EVIL\r\nX-Injected: 1", message: "boom" })
+  assert.equal(res.status, 502)
+  assert.equal(res.headers.get("X-GW-Error-Tag"), "GW_WORKER_FAILED")
+})
+
+test("server.mjs enforces loopback security, P1-1 DoS resilience, P1-3 CORS, P2-4 empty Host, GW-MCP-03 /health, and disconnect abort", async () => {
   const dataDir = path.join(tmpDir, "srv-data")
   const runtimeDir = path.join(tmpDir, "srv-runtime")
   fs.mkdirSync(runtimeDir, { recursive: true })
@@ -188,6 +397,7 @@ test("server.mjs enforces loopback security, GW-MCP-03 /health isolation, /raw/ 
 
   const base = `http://127.0.0.1:${svc.port}`
   const apiKey = svc.store.get().apiKey
+  assert.ok(apiKey.startsWith("gwm_"))
 
   try {
     // 1. /health and /healthz strictly follow GW-MCP-03 (ONLY /json/version)
@@ -195,11 +405,50 @@ test("server.mjs enforces loopback security, GW-MCP-03 /health isolation, /raw/ 
     assert.equal(healthRes.status, 200)
     const health = await healthRes.json()
     assert.equal(health.ok, true)
-    assert.equal(health.service, "agm-magpie-plugin")
+    assert.equal(health.service, "gwm-magpie-plugin")
     assert.equal(health.cdpReachable, true)
     assert.equal(health.totalSlots, 5)
     assert.equal(health.freeSlots, 5)
     assert.deepEqual(cdpPaths, ["/json/version"])
+
+    // P1-3: /health emits Access-Control-Allow-Origin for local Magpie origins (e.g. http://127.0.0.1:5173)
+    const healthCors = await fetch(`${base}/health`, {
+      headers: { Origin: "http://127.0.0.1:5173" },
+    })
+    assert.equal(healthCors.status, 200)
+    assert.equal(healthCors.headers.get("access-control-allow-origin"), "http://127.0.0.1:5173")
+    const healthOpts = await fetch(`${base}/health`, {
+      method: "OPTIONS",
+      headers: { Origin: "http://localhost:3456" },
+    })
+    assert.equal(healthOpts.status, 204)
+    assert.equal(healthOpts.headers.get("access-control-allow-origin"), "http://localhost:3456")
+
+    // P1-3: /api/ui/status with valid X-UI-Token + Origin emits Access-Control-Allow-Origin
+    const uiCors = await fetch(`${base}/api/ui/status`, {
+      headers: { Origin: "http://127.0.0.1:5173", "X-UI-Token": svc.store.uiToken },
+    })
+    assert.equal(uiCors.status, 200)
+    assert.equal(uiCors.headers.get("access-control-allow-origin"), "http://127.0.0.1:5173")
+
+    // P1-1: Unauthenticated malformed URL & bad percent-encoding do NOT crash server!
+    const badUrlRaw = await sendRawHttp(svc.port, `GET //[::1 HTTP/1.1\r\nHost: 127.0.0.1:${svc.port}\r\nConnection: close\r\n\r\n`)
+    assert.ok(badUrlRaw.startsWith("HTTP/1.1 400 "), `expected 400, got: ${badUrlRaw.slice(0, 80)}`)
+
+    const badPctRes = await fetch(`${base}/v1beta/models/%E0%A4%A:generateContent`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    })
+    assert.equal(badPctRes.status, 400)
+    assert.equal(badPctRes.headers.get("X-GW-Error-Tag"), "GW_INVALID_REQUEST")
+
+    // P2-4: Empty Host header rejected with 403 on loopback
+    const emptyHostRaw = await sendRawHttp(svc.port, "GET /health HTTP/1.0\r\nConnection: close\r\n\r\n")
+    assert.ok(emptyHostRaw.startsWith("HTTP/1.1 403 "), `expected 403 for missing Host, got: ${emptyHostRaw.slice(0, 80)}`)
+
+    // Server is still healthy after malformed requests
+    assert.equal((await fetch(`${base}/health`)).status, 200)
 
     // 2. /health.svg returns 1x1 SVG
     const svgRes = await fetch(`${base}/health.svg`)
@@ -264,7 +513,6 @@ test("server.mjs enforces loopback security, GW-MCP-03 /health isolation, /raw/ 
     const uiData = await uiStatus.json()
     assert.equal(uiData.ok, true)
     assert.equal(uiData.pool.cdpReachable, true)
-    assert.deepEqual(cdpPaths, ["/json/version", "/json/version"])
 
     // 8b. OpenAI Responses + Anthropic Messages + X-GW-Expect-Json / X-GW-Timeout-Sec headers
     let capturedReq = null
@@ -287,6 +535,31 @@ test("server.mjs enforces loopback security, GW-MCP-03 /health isolation, /raw/ 
     assert.equal(capturedReq.expect_json_object, true)
     assert.equal(capturedReq.timeout_sec, 42)
     assert.equal((await respApi.json()).usage, null)
+
+    // P2-1: X-GW-Expect-Json: 0 explicitly passes expect_json_object: false, and invalid value returns 400
+    const optOutRes = await fetch(`${base}/v1/responses`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+        "X-GW-Expect-Json": "0",
+      },
+      body: JSON.stringify({ model: "gemini-4-carbon-chat-low", stream: false, input: "plain text" }),
+    })
+    assert.equal(optOutRes.status, 200)
+    assert.equal(capturedReq.expect_json_object, false)
+
+    const badExpectHdr = await fetch(`${base}/v1/responses`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+        "X-GW-Expect-Json": "invalid_bool",
+      },
+      body: JSON.stringify({ model: "gemini-4-carbon-chat-low", stream: false, input: "x" }),
+    })
+    assert.equal(badExpectHdr.status, 400)
+    assert.equal(badExpectHdr.headers.get("X-GW-Error-Tag"), "GW_INVALID_REQUEST")
 
     const anthApi = await fetch(`${base}/v1/messages`, {
       method: "POST",

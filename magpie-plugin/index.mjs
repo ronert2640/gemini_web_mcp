@@ -1,5 +1,3 @@
-import path from "node:path"
-import { fileURLToPath, pathToFileURL } from "node:url"
 import {
   DEFAULT_CDP_PORT,
   DEFAULT_LOCAL_HOST,
@@ -14,39 +12,44 @@ import {
   NPM_CHAT,
   PROVIDER_ID,
   PROVIDER_NAME,
-  makeAgmError,
+  VIRTUAL_BASE_URL,
+  makeGwmError,
   toConfigModel,
 } from "./lib/constants.mjs"
+import {
+  buildRemoteTargetUrl,
+  ensureLocalService,
+  parseAuthConfig,
+  stopLocalService,
+  unpackFetchArgs,
+} from "./lib/auth.mjs"
 import { CooperativeSlotPool } from "./lib/slot-pool.mjs"
-import { StateStore, defaultDataDir } from "./lib/store.mjs"
+import { defaultDataDir, readStoredApiKey } from "./lib/store.mjs"
 import {
   buildModelsListResponse,
   buildProtocolErrorResponse,
   executeProtocolRequest,
   parseAnthropicRequest,
   parseChatRequest,
+  parseExpectJsonHeader,
   parseGeminiRequest,
   parseResponsesRequest,
   parseTimeoutHeader,
 } from "./lib/translator.mjs"
 
-export const VIRTUAL_BASE_URL = "https://agm-magpie-plugin.local/v1"
-const HERE = path.dirname(fileURLToPath(import.meta.url))
 const GEMINI_PATH_RE = /^\/(?:(?:raw|text)\/)?v1beta\/models\/([^/:]+):(streamGenerateContent|generateContent)$/
 
-let localServerPromise = null
 let gatewayWatch = null
 let directPoolRef = null
 let directPoolSig = ""
 
 function getOption(magpie, pluginOptions, key, fallback) {
-  if (pluginOptions && pluginOptions[key] !== undefined) return pluginOptions[key]
   try {
     const val = magpie?.option?.(PROVIDER_ID, key)
-    return val === undefined ? fallback : val
-  } catch {
-    return fallback
-  }
+    if (val !== undefined) return val
+  } catch {}
+  if (pluginOptions && pluginOptions[key] !== undefined) return pluginOptions[key]
+  return fallback
 }
 
 function getBoolOption(magpie, pluginOptions, key, fallback = false) {
@@ -81,63 +84,14 @@ function getDirectPool({ slots, cdpPort, paceSec, runtimeDir, paceFile, loginLea
   return directPoolRef
 }
 
-async function probeExistingGateway(port) {
-  try {
-    const res = await fetch(`http://${DEFAULT_LOCAL_HOST}:${port}/health`, {
-      signal: AbortSignal.timeout(1200),
-    })
-    if (!res.ok) return false
-    const data = await res.json().catch(() => null)
-    return Boolean(data?.ok && data?.service === PROVIDER_ID)
-  } catch {
-    return false
-  }
-}
-
-function ensureLocalService(port, serviceOpts = {}) {
-  if (!localServerPromise) {
-    localServerPromise = (async () => {
-      if (await probeExistingGateway(port)) {
-        return { port, reused: true, stop: async () => {} }
-      }
-      const m = await import(pathToFileURL(path.join(HERE, "server.mjs")).href)
-      return m.startServer({
-        port,
-        slots: serviceOpts.slots,
-        cdpPort: serviceOpts.cdpPort,
-        defaultMode: serviceOpts.defaultMode,
-        paceSec: serviceOpts.paceSec,
-        toolBridge: serviceOpts.toolBridge,
-        runtimeDir: serviceOpts.runtimeDir,
-        paceFile: serviceOpts.paceFile,
-        loginLeasePath: serviceOpts.loginLeasePath,
-        dataDir: serviceOpts.dataDir,
-        driver: serviceOpts.driver,
-        silentOnBusy: true,
-        releaseOnStdinEnd: Boolean(process.versions?.bun || process.env.MAGPIE_PLUGIN_HOST),
-      })
-    })().catch((err) => {
-      localServerPromise = null
-      console.error(`[${PROVIDER_ID}] failed to start local gateway:`, err?.message || err)
-      return null
-    })
-  }
-  return localServerPromise
-}
-
-export async function stopLocalService() {
-  const pending = localServerPromise
-  localServerPromise = null
-  const svc = await pending?.catch(() => null)
-  try {
-    await svc?.stop?.()
-  } catch {}
-}
-
 function isLocalProxyEnabled(magpie, pluginOptions) {
-  if (pluginOptions?.localProxy === false || pluginOptions?.local_proxy === false) return false
-  if (pluginOptions?.localProxy === true || pluginOptions?.local_proxy === true) return true
-  return getBoolOption(magpie, pluginOptions, "local_proxy", true)
+  const fallback =
+    pluginOptions?.localProxy !== undefined
+      ? pluginOptions.localProxy
+      : pluginOptions?.local_proxy !== undefined
+        ? pluginOptions.local_proxy
+        : true
+  return getBoolOption(magpie, pluginOptions, "local_proxy", Boolean(fallback))
 }
 
 function watchLocalService(magpie, pluginOptions) {
@@ -165,7 +119,7 @@ function watchLocalService(magpie, pluginOptions) {
         dataDir: pluginOptions?.dataDir,
         driver: pluginOptions?.driver,
       })
-    } else if (seenOn && localServerPromise) {
+    } else if (seenOn) {
       await stopLocalService()
     }
   }
@@ -175,84 +129,18 @@ function watchLocalService(magpie, pluginOptions) {
   return tick().catch(() => {})
 }
 
-/**
- * Parse stored Magpie auth credential into `{ mode: "local" }` or
- * `{ mode: "remote", baseUrl, apiKey }`.
- */
-export function parseAuthConfig(rawKey) {
-  if (rawKey && typeof rawKey === "object") {
-    const baseUrl = String(rawKey.baseUrl || rawKey.url || "").trim().replace(/\/+$/, "")
-    const apiKey = String(rawKey.apiKey || rawKey.token || rawKey.access || "").trim()
-    if (baseUrl) return { mode: "remote", baseUrl, apiKey }
-    if (rawKey.key) return parseAuthConfig(rawKey.key)
-    return { mode: "local", apiKey }
-  }
-  const s = String(rawKey || "").trim()
-  if (!s || s.toLowerCase() === "local") return { mode: "local", apiKey: "" }
-  if (s.startsWith("{")) {
-    try {
-      const parsed = JSON.parse(s)
-      if (parsed && typeof parsed === "object") {
-        const baseUrl = String(parsed.baseUrl || parsed.url || "").trim().replace(/\/+$/, "")
-        const apiKey = String(parsed.apiKey || parsed.token || "").trim()
-        if (baseUrl) return { mode: "remote", baseUrl, apiKey }
-      }
-    } catch {}
-  }
-  const spaceMatch = /^(https?:\/\/\S+)\s+(\S+)$/i.exec(s)
-  if (spaceMatch) {
-    return { mode: "remote", baseUrl: spaceMatch[1].replace(/\/+$/, ""), apiKey: spaceMatch[2] }
-  }
-  if (/^https?:\/\//i.test(s)) {
-    return { mode: "remote", baseUrl: s.replace(/\/+$/, ""), apiKey: "" }
-  }
-  return { mode: "local", apiKey: s }
-}
-
-function buildRemoteTargetUrl(url, remoteBaseUrl) {
-  const raw = String(url || "")
-  const base = remoteBaseUrl.replace(/\/+$/, "")
-  const baseHasV1 = base.endsWith("/v1")
-  if (raw.startsWith(VIRTUAL_BASE_URL)) {
-    const suffix = raw.slice(VIRTUAL_BASE_URL.length)
-    if (baseHasV1) return `${base}${suffix}`
-    return `${base}/v1${suffix}`
-  }
-  if (/^https?:\/\//i.test(raw)) {
-    try {
-      const parsed = new URL(raw)
-      if (parsed.hostname === "agm-magpie-plugin.local") {
-        const pathAndQuery = `${parsed.pathname}${parsed.search}`
-        if (baseHasV1 && pathAndQuery.startsWith("/v1/")) {
-          return `${base}${pathAndQuery.slice(3)}`
-        }
-        return `${base}${pathAndQuery}`
-      }
-    } catch {}
-    return raw
-  }
-  const cleanPath = raw.startsWith("/") ? raw : `/${raw}`
-  if (baseHasV1 && cleanPath.startsWith("/v1/")) return `${base}${cleanPath.slice(3)}`
-  return `${base}${cleanPath}`
-}
-
-function headerValue(headersLike, name) {
-  if (!headersLike) return undefined
-  const lower = name.toLowerCase()
-  if (headersLike instanceof Headers) return headersLike.get(lower) ?? undefined
-  for (const [k, v] of Object.entries(headersLike)) {
-    if (k.toLowerCase() === lower) return Array.isArray(v) ? v[0] : v
-  }
-  return undefined
-}
-
 function parseRouteAndBody(pathname, body, { defaultMode }) {
   const rawMode = pathname.startsWith("/raw/")
   const normalized = pathname.replace(/^\/(?:raw|text)(?=\/)/, "")
 
   const geminiMatch = GEMINI_PATH_RE.exec(pathname)
   if (geminiMatch) {
-    const modelFromPath = decodeURIComponent(geminiMatch[1])
+    let modelFromPath
+    try {
+      modelFromPath = decodeURIComponent(geminiMatch[1])
+    } catch {
+      throw makeGwmError("GW_INVALID_REQUEST", "Malformed URL encoding in model path", 400)
+    }
     const isStream = geminiMatch[2] === "streamGenerateContent"
     return parseGeminiRequest(body, modelFromPath, { defaultMode, rawMode, stream: isStream })
   }
@@ -265,7 +153,14 @@ function parseRouteAndBody(pathname, body, { defaultMode }) {
   return parseChatRequest(body, { defaultMode, rawMode })
 }
 
-export const AgmPlugin = async (input = {}, options = {}) => {
+function protocolForPathname(pathname) {
+  if (pathname.endsWith("/messages")) return "anthropic"
+  if (pathname.endsWith("/responses")) return "responses"
+  if (GEMINI_PATH_RE.test(pathname)) return "gemini"
+  return "chat"
+}
+
+export const GwmPlugin = async (input = {}, options = {}) => {
   const magpie = input?.magpie
   const fetchImpl = options.fetchImpl || globalThis.fetch
   watchLocalService(magpie, options)
@@ -285,14 +180,14 @@ export const AgmPlugin = async (input = {}, options = {}) => {
           key: "port",
           type: "number",
           label: "Sidecar Port",
-          description: "Loopback port for the local gateway and console (default 14329)",
+          description: `Loopback port for the local gateway and console (default ${DEFAULT_LOCAL_PORT})`,
           default: DEFAULT_LOCAL_PORT,
         },
         {
           key: "cdp_port",
           type: "number",
           label: "Chrome CDP Port",
-          description: "Local Chrome remote debugging port (default 29229)",
+          description: `Local Chrome remote debugging port (default ${DEFAULT_CDP_PORT})`,
           default: DEFAULT_CDP_PORT,
         },
         {
@@ -347,19 +242,19 @@ export const AgmPlugin = async (input = {}, options = {}) => {
         },
         {
           type: "api",
-          label: "Remote AGM Gateway (SSH Tunnel + Bearer Token)",
+          label: "Remote GWM Gateway (SSH Tunnel + Bearer Token)",
           prompts: [
             {
               type: "text",
               key: "baseUrl",
-              message: "Remote AGM gateway base URL (e.g. http://127.0.0.1:8765 or http://127.0.0.1:8765/raw)",
+              message: "Remote GWM gateway base URL (e.g. http://127.0.0.1:8765 or http://127.0.0.1:8765/raw)",
               placeholder: "http://127.0.0.1:8765",
             },
             {
               type: "text",
               key: "token",
               message: "Bearer token (GEMINI_WEB_GATEWAY_TOKEN)",
-              placeholder: "agm_...",
+              placeholder: "gwm_...",
             },
           ],
           async callback(inputs = {}) {
@@ -383,23 +278,27 @@ export const AgmPlugin = async (input = {}, options = {}) => {
         const parsedAuth = parseAuthConfig(stored.key || stored.access || stored)
 
         return {
-          apiKey: parsedAuth.apiKey || "agm-magpie-local",
-          baseURL: parsedAuth.mode === "remote" ? parsedAuth.baseUrl : VIRTUAL_BASE_URL,
+          apiKey: parsedAuth.apiKey || "gwm-magpie-local",
+          baseURL: VIRTUAL_BASE_URL,
           async fetch(reqInput, init = {}) {
-            const url = typeof reqInput === "string" ? reqInput : reqInput?.url || ""
-            const signal = init?.signal || (typeof reqInput === "object" ? reqInput?.signal : undefined)
+            const { url, method, headers, body: rawReqBody, signal } = await unpackFetchArgs(reqInput, init)
 
-            // Remote AGM gateway mode (e.g., SSH tunnel + Bearer token)
+            // Remote GWM gateway mode (e.g., SSH tunnel + Bearer token)
             if (parsedAuth.mode === "remote") {
               const target = buildRemoteTargetUrl(url, parsedAuth.baseUrl)
-              const headers = new Headers(init?.headers || {})
               if (parsedAuth.apiKey && !headers.has("authorization")) {
                 headers.set("authorization", `Bearer ${parsedAuth.apiKey}`)
               }
-              if (parsedAuth.apiKey && GEMINI_PATH_RE.test(new URL(target).pathname) && !headers.has("x-goog-api-key")) {
-                headers.set("x-goog-api-key", parsedAuth.apiKey)
+              try {
+                if (parsedAuth.apiKey && GEMINI_PATH_RE.test(new URL(target).pathname) && !headers.has("x-goog-api-key")) {
+                  headers.set("x-goog-api-key", parsedAuth.apiKey)
+                }
+              } catch {}
+              const forwardInit = { ...init, method, headers, signal }
+              if (rawReqBody !== undefined && method !== "GET" && method !== "HEAD") {
+                forwardInit.body = rawReqBody
               }
-              return fetchImpl(target, { ...init, headers, signal })
+              return fetchImpl(target, forwardInit)
             }
 
             // Local Chrome CDP mode: read dynamic options on every request
@@ -411,16 +310,16 @@ export const AgmPlugin = async (input = {}, options = {}) => {
             const defaultMode = String(getOption(magpie, options, "default_mode", DEFAULT_MODE)) === "chat" ? "chat" : "task"
             const toolBridge = getBoolOption(magpie, options, "tool_bridge", DEFAULT_TOOL_BRIDGE)
 
-            const reqMethod = String(init?.method || (typeof reqInput === "object" ? reqInput?.method : "") || "GET").toUpperCase()
-            const pathname = (() => {
+            const parsedUrl = (() => {
               try {
-                return new URL(url, `http://${DEFAULT_LOCAL_HOST}:${port}`).pathname
+                return new URL(url, `http://${DEFAULT_LOCAL_HOST}:${port}`)
               } catch {
-                return "/v1/chat/completions"
+                return new URL("/v1/chat/completions", `http://${DEFAULT_LOCAL_HOST}:${port}`)
               }
             })()
+            const pathname = parsedUrl.pathname
 
-            if (reqMethod === "GET" && pathname.endsWith("/models")) {
+            if (method === "GET" && pathname.endsWith("/models")) {
               return new Response(JSON.stringify(buildModelsListResponse()), {
                 status: 200,
                 headers: { "Content-Type": "application/json; charset=utf-8" },
@@ -444,17 +343,20 @@ export const AgmPlugin = async (input = {}, options = {}) => {
                   dataDir: options.dataDir,
                 })
                 if (svc?.reused) {
-                  const target = `http://${DEFAULT_LOCAL_HOST}:${port}${pathname}`
-                  const localApiKey = new StateStore(options.dataDir || defaultDataDir()).get().apiKey
-                  const headers = new Headers(init?.headers || {})
+                  const target = `http://${DEFAULT_LOCAL_HOST}:${port}${pathname}${parsedUrl.search}`
+                  const localApiKey = readStoredApiKey(options.dataDir || defaultDataDir())
                   if (localApiKey) headers.set("authorization", `Bearer ${localApiKey}`)
                   if (!headers.has("content-type")) headers.set("content-type", "application/json")
-                  return fetchImpl(target, { ...init, headers, signal })
+                  const forwardInit = { ...init, method, headers, signal }
+                  if (rawReqBody !== undefined && method !== "GET" && method !== "HEAD") {
+                    forwardInit.body = rawReqBody
+                  }
+                  return fetchImpl(target, forwardInit)
                 }
                 if (!svc?.driver) {
                   return buildProtocolErrorResponse(
-                    "chat",
-                    makeAgmError("GW_BROWSER_UNAVAILABLE", "AGM local service is not running", 503),
+                    protocolForPathname(pathname),
+                    makeGwmError("GW_BROWSER_UNAVAILABLE", "GWM local service is not running", 503),
                   )
                 }
                 activeDriver = svc.driver
@@ -474,37 +376,33 @@ export const AgmPlugin = async (input = {}, options = {}) => {
 
             let body = {}
             try {
-              const rawBody =
-                typeof init?.body === "string"
-                  ? init.body
-                  : init?.body instanceof Uint8Array
-                    ? Buffer.from(init.body).toString("utf8")
-                    : ""
-              body = rawBody ? JSON.parse(rawBody) : {}
+              const bodyText =
+                typeof rawReqBody === "string"
+                  ? rawReqBody
+                  : rawReqBody instanceof Uint8Array
+                    ? Buffer.from(rawReqBody).toString("utf8")
+                    : rawReqBody instanceof ArrayBuffer
+                      ? Buffer.from(rawReqBody).toString("utf8")
+                      : ""
+              body = bodyText ? JSON.parse(bodyText) : {}
             } catch {
               return buildProtocolErrorResponse(
-                "chat",
-                makeAgmError("GW_INVALID_REQUEST", "Invalid JSON request body", 400),
+                protocolForPathname(pathname),
+                makeGwmError("GW_INVALID_REQUEST", "Invalid JSON request body", 400),
               )
             }
 
             let parsed
+            let hdrExpectJson
             try {
               parsed = parseRouteAndBody(pathname, body, { defaultMode })
+              hdrExpectJson = parseExpectJsonHeader(headers.get("x-gw-expect-json"))
             } catch (err) {
-              const proto = pathname.endsWith("/messages")
-                ? "anthropic"
-                : pathname.endsWith("/responses")
-                  ? "responses"
-                  : GEMINI_PATH_RE.test(pathname)
-                    ? "gemini"
-                    : "chat"
-              return buildProtocolErrorResponse(proto, err)
+              return buildProtocolErrorResponse(protocolForPathname(pathname), err)
             }
 
-            const expectJsonHdr = String(headerValue(init?.headers, "x-gw-expect-json") || "").toLowerCase()
-            const expectJsonObject = expectJsonHdr === "1" || expectJsonHdr === "true" || parsed.expectJsonObject
-            const reqTimeoutSec = parseTimeoutHeader(headerValue(init?.headers, "x-gw-timeout-sec"), timeoutSec)
+            const expectJsonObject = hdrExpectJson !== undefined ? hdrExpectJson : parsed.expectJsonObject
+            const reqTimeoutSec = parseTimeoutHeader(headers.get("x-gw-timeout-sec"), timeoutSec)
 
             return executeProtocolRequest(parsed, activeDriver, {
               toolBridge,

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AGM Gemini Web Console</title>
+<title>GWM Gemini Web Console</title>
 <style>
   :root {
     color-scheme: light;
@@ -68,7 +68,7 @@
   <div class="wrap">
     <div class="head">
       <div>
-        <div class="title">AGM Gemini Web Console</div>
+        <div class="title">GWM Gemini Web Console</div>
         <div id="meta" class="sub">Loading…</div>
       </div>
       <button id="refreshBtn" type="button">Refresh</button>
@@ -121,7 +121,7 @@
     </div>
   </div>
   <script>
-    const UI_TOKEN = __AGM_UI_TOKEN__;
+    const UI_TOKEN = __GWM_UI_TOKEN__;
     const qs = new URLSearchParams(location.search);
     if (qs.get("theme")) document.documentElement.setAttribute("data-theme", qs.get("theme"));
 

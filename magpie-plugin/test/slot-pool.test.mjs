@@ -8,7 +8,7 @@ import path from "node:path"
 import { CooperativeSlotPool, monotonicNowMs } from "../lib/slot-pool.mjs"
 import { WorkerError } from "../lib/worker.mjs"
 
-const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "agm-slot-pool-test-"))
+const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "gwm-slot-pool-test-"))
 after(() => {
   fs.rmSync(tmpRoot, { recursive: true, force: true })
 })
@@ -30,6 +30,57 @@ function holdExternalFlock(args) {
     },
   }
 }
+
+test("P0-2: probeHealth uses read-only /proc/locks on Linux (zero flock acquisition, zero file creation, zero subprocesses)", async () => {
+  const runtimeDir = path.join(tmpRoot, "proclocks-readonly")
+  fs.mkdirSync(runtimeDir, { recursive: true })
+
+  // Set an invalid flockBin to prove probeHealth NEVER spawns flock on Linux!
+  const pool = new CooperativeSlotPool({
+    slots: 5,
+    runtimeDir,
+    loginLeasePath: path.join(runtimeDir, "no-lease"),
+    flockBin: "/nonexistent/flock-must-not-run-during-probe",
+  })
+
+  // Missing lock files (ENOENT) MUST report busy: false and MUST NOT be created by probeHealth!
+  const hEmpty = await pool.probeHealth({
+    fetchImpl: async () => new Response(JSON.stringify({ Browser: "Chrome/132" }), { status: 200 }),
+  })
+  assert.equal(hEmpty.globalExclusiveLocked, false)
+  assert.equal(hEmpty.freeSlots, 5)
+  assert.equal(hEmpty.busySlots, 0)
+  assert.deepEqual(fs.readdirSync(runtimeDir), [], "probeHealth must NOT create lock files")
+
+  // Concurrent /health polls must never collide or report false busy slots
+  const concurrent = await Promise.all(
+    Array.from({ length: 8 }, () =>
+      pool.probeHealth({
+        fetchImpl: async () => new Response(JSON.stringify({ Browser: "Chrome/132" }), { status: 200 }),
+      }),
+    ),
+  )
+  for (const h of concurrent) {
+    assert.equal(h.freeSlots, 5)
+    assert.equal(h.globalExclusiveLocked, false)
+  }
+
+  // External flock on slot 2 -> read-only /proc/locks sees ONLY slot 2 busy, still zero subprocesses!
+  const slot2Lock = path.join(runtimeDir, "alpha-mcp-2.lock")
+  const holder = holdExternalFlock(["-n", "-x", "-E", "75", slot2Lock])
+  await holder.waitReady()
+  try {
+    const hBusy = await pool.probeHealth({
+      fetchImpl: async () => new Response(JSON.stringify({ Browser: "Chrome/132" }), { status: 200 }),
+    })
+    assert.equal(hBusy.freeSlots, 4)
+    assert.equal(hBusy.busySlots, 1)
+    assert.equal(hBusy.slots.find((s) => s.slot === 2).busy, true)
+    assert.equal(hBusy.slots.find((s) => s.slot === 1).busy, false)
+  } finally {
+    await holder.release()
+  }
+})
 
 test("cooperative slot coexistence with external run-23 flock worker (shared global + exclusive slot)", async () => {
   const runtimeDir = path.join(tmpRoot, "coexist")
@@ -64,7 +115,7 @@ test("cooperative slot coexistence with external run-23 flock worker (shared glo
     assert.ok(!acquiredSlots.includes(1), `must not steal slot 1 from external worker: ${acquiredSlots}`)
     assert.notEqual(l1.slot, l2.slot)
 
-    // Probe health sees slot 1 + l1 + l2 busy, remaining 2 free.
+    // Probe health sees slot 1 + l1 + l2 busy, remaining 2 free, and shared global lock is NOT exclusive.
     const health = await pool.probeHealth({
       fetchImpl: async (url) => {
         assert.ok(url.endsWith("/json/version"))
@@ -72,6 +123,7 @@ test("cooperative slot coexistence with external run-23 flock worker (shared glo
       },
     })
     assert.equal(health.cdpReachable, true)
+    assert.equal(health.globalExclusiveLocked, false)
     assert.equal(health.totalSlots, 5)
     assert.equal(health.freeSlots, 2)
     assert.equal(health.busySlots, 3)
@@ -155,7 +207,7 @@ test("respects /run/gemini-console/approved exclusive login lease on alpha-mcp.l
   await lease.release()
 })
 
-test("GW_PACE_FILE enforces monotonic spacing, 429 cooldown, stale-stamp discard, and private mode", async () => {
+test("GW_PACE_FILE enforces monotonic spacing, 429 cooldown, P2-3 dynamic stale-stamp window, and private mode", async () => {
   const runtimeDir = path.join(tmpRoot, "pace")
   fs.mkdirSync(runtimeDir, { recursive: true })
   const paceFile = path.join(runtimeDir, "pace.state")
@@ -192,7 +244,15 @@ test("GW_PACE_FILE enforces monotonic spacing, 429 cooldown, stale-stamp discard
   fakeNow = 162_500
   assert.equal(await pool.admitPace(), true)
 
-  // Stale timestamp (> current + 60000, e.g. from previous boot) is discarded.
+  // P2-3: Large paceSec (90s) respects Math.max(60_000, paceSec * 1000) window
+  pool.paceSec = 90
+  fakeNow = 200_000
+  assert.equal(await pool.admitPace(), true)
+  assert.equal(fs.readFileSync(paceFile, "utf8").trim(), "290000")
+  fakeNow = 210_000 // 290_000 is 80s ahead (> 60s, <= 90s) -> must NOT discard!
+  assert.equal(await pool.admitPace(), false)
+
+  // Stale timestamp (> current + max(60_000, paceSec * 1000)) is discarded.
   fs.writeFileSync(paceFile, "999999999", { mode: 0o600 })
   fakeNow = 200_000
   assert.equal(await pool.admitPace(), true)
@@ -204,6 +264,54 @@ test("GW_PACE_FILE enforces monotonic spacing, 429 cooldown, stale-stamp discard
 
   // Verify real Linux CLOCK_MONOTONIC returns positive integer milliseconds.
   assert.ok(Number.isInteger(monotonicNowMs()) && monotonicNowMs() > 0)
+})
+
+test("P1-4: runPrompt enforces a single deadlineMs budget across slot-wait and worker execution", async () => {
+  const runtimeDir = path.join(tmpRoot, "budget")
+  fs.mkdirSync(runtimeDir, { recursive: true })
+
+  let fakeNow = 10_000
+  let capturedTimeoutSec = null
+  const pool = new CooperativeSlotPool({
+    slots: 1,
+    runtimeDir,
+    loginLeasePath: path.join(runtimeDir, "no-lease"),
+    paceSec: 0,
+    pollMs: 10,
+    clock: () => fakeNow,
+    workerExecutor: async (req, signal) => {
+      capturedTimeoutSec = req.timeout_sec
+      if (req.prompt === "HANG") {
+        await new Promise((_res, rej) => {
+          signal.addEventListener("abort", () => rej(signal.reason || new Error("aborted")))
+        })
+      }
+      return { status: "SUCCESS", model: req.model, effort: req.effort, response: "ok", usage: null }
+    },
+  })
+
+  // Hold the only slot while clock advances 3.2s of a 5s budget -> worker must receive timeout_sec === 2!
+  const lease = await pool.acquireSlot({ skipPace: true })
+  const pending = pool.runPrompt("hello", { model: "gemini-4-carbon", mode: "task", effort: "default", timeoutSec: 5 })
+  await new Promise((r) => setTimeout(r, 25))
+  fakeNow = 13_200 // 1.8s remaining
+  await lease.release()
+  const out = await pending
+  assert.equal(out.text, "ok")
+  assert.equal(capturedTimeoutSec, 2, "worker timeout_sec must reflect remaining budget after slot wait")
+
+  // If budget expires during execution, runPrompt aborts worker with GW_TIMEOUT within single budget
+  let realClock = 100_000
+  pool.clock = () => realClock
+  const lease2 = await pool.acquireSlot({ skipPace: true })
+  const t0 = Date.now()
+  const hangPromise = pool.runPrompt("HANG", { model: "gemini-4-carbon", mode: "task", effort: "default", timeoutSec: 5 })
+  await new Promise((r) => setTimeout(r, 20))
+  realClock = 104_920 // Only 80ms left!
+  await lease2.release()
+  await assert.rejects(hangPromise, { tag: "GW_TIMEOUT" })
+  const elapsed = Date.now() - t0
+  assert.ok(elapsed < 1000, `expected prompt abort within remaining 80ms budget, took ${elapsed}ms`)
 })
 
 test("GW-MCP-03 strict tab isolation: probeHealth ONLY requests /json/version, never /json/list or WebSocket", async () => {
