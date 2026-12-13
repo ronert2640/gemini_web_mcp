@@ -109,8 +109,19 @@ def frame_messages(messages):
     return header + "\n".join(blocks)
 
 
-def prompt(messages, *, raw=False, route=None, allow_blank_system=False):
-    """Format messages into a prompt with lossless single-turn /raw/ passthrough and nonce framing."""
+def prompt_dedup_key(content: str) -> str:
+    """Deterministic dedup key for single-user passthrough (exact GW_PROMPT_REF sha256 compatibility)."""
+    return hashlib.sha256(content.encode("utf-8")).hexdigest()
+
+
+def framed_messages_dedup_key(messages) -> str:
+    """Domain-separated deterministic dedup key for framed multi-turn messages."""
+    canonical = json.dumps(messages, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return "framed:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def prompt_with_dedup_key(messages, *, raw=False, route=None, allow_blank_system=False) -> tuple[str, str]:
+    """Format messages into (prompt_text, deterministic_dedup_key) before randomized nonce framing."""
     if raw:
         non_system = [m for m in messages if m["role"] not in ("system", "developer")]
         if route == "responses" and len(non_system) >= 2 and all(m["role"] == "user" for m in non_system):
@@ -122,13 +133,21 @@ def prompt(messages, *, raw=False, route=None, allow_blank_system=False):
                 match = _AGY_USER_WRAPPER.match(content)
                 if match and match.group(1).strip():
                     content = match.group(1)
-            return content
+            return content, prompt_dedup_key(content)
     if allow_blank_system:
         messages = [m for m in messages if m["role"] not in ("system", "developer") or m["text"].strip()]
     check(bool(messages))
     if len(messages) == 1 and messages[0]["role"] == "user":
-        return messages[0]["text"]
-    return frame_messages(messages)
+        content = messages[0]["text"]
+        return content, prompt_dedup_key(content)
+    dedup_key = framed_messages_dedup_key(messages)
+    return frame_messages(messages), dedup_key
+
+
+def prompt(messages, *, raw=False, route=None, allow_blank_system=False):
+    """Format messages into a prompt with lossless single-turn /raw/ passthrough and nonce framing."""
+    content, _ = prompt_with_dedup_key(messages, raw=raw, route=route, allow_blank_system=allow_blank_system)
+    return content
 
 
 def format_prompt(messages, *, raw_passthrough=False, route=None, allow_blank_system=False):
@@ -288,7 +307,7 @@ class _DedupLease:
 
 
 class TaskDedup:
-    """Short-window mode='task' duplicate-retry idempotency guard keyed by (model, prompt_sha256)."""
+    """Short-window mode='task' duplicate-retry idempotency guard keyed by (model, dedup_key)."""
 
     MAX_RECENT = 256
 
@@ -362,10 +381,17 @@ class TaskDedup:
         entry.waiters += 1
         return _DedupLease(entry=entry)
 
-    def acquire_or_start(self, paths, args: dict, *, worker_timeout: int | None = None) -> _DedupLease:
+    def acquire_or_start(
+        self,
+        paths,
+        args: dict,
+        *,
+        worker_timeout: int | None = None,
+        dedup_key: str | None = None,
+    ) -> _DedupLease:
         self._prune_recent()
-        sha256 = hashlib.sha256(args["prompt"].encode("utf-8")).hexdigest()
-        key = (args["model"], sha256)
+        key_digest = dedup_key if dedup_key is not None else prompt_dedup_key(args["prompt"])
+        key = (args["model"], key_digest)
         cached = self.recent.get(key)
         if cached is not None:
             self._prune_refs()
@@ -445,13 +471,21 @@ class TaskDedup:
         lease = self.acquire_existing(model, sha256)
         return await self.await_lease(lease, req_timeout, expect_json)
 
-    async def run(self, paths, args: dict, req_timeout: float, *, worker_timeout: int | None = None) -> dict:
+    async def run(
+        self,
+        paths,
+        args: dict,
+        req_timeout: float,
+        *,
+        worker_timeout: int | None = None,
+        dedup_key: str | None = None,
+    ) -> dict:
         expect_json = bool(args.get("expect_json_object", False))
-        lease = self.acquire_or_start(paths, args, worker_timeout=worker_timeout)
+        lease = self.acquire_or_start(paths, args, worker_timeout=worker_timeout, dedup_key=dedup_key)
         return await self.await_lease(lease, req_timeout, expect_json)
 
 
-def openai_request(data, responses, *, raw=False, allow_blank_system=False):
+def openai_request(data, responses, *, raw=False, allow_blank_system=False, with_dedup_key=False):
     if responses:
         fields(data, ("model", "input", "instructions", "stream", "store", "reasoning"))
         check(data.get("store", False) is False)
@@ -480,10 +514,15 @@ def openai_request(data, responses, *, raw=False, allow_blank_system=False):
         blank_ok = allow_blank_system and role in ("system", "developer")
         messages.append({"role": role, "text": text_parts(message.get("content"), kind, allow_blank=blank_ok)})
     route = "responses" if responses else "chat"
-    return data.get("model"), effort, prompt(messages, raw=raw, route=route, allow_blank_system=allow_blank_system)
+    content, dedup_key = prompt_with_dedup_key(
+        messages, raw=raw, route=route, allow_blank_system=allow_blank_system
+    )
+    if with_dedup_key:
+        return data.get("model"), effort, content, dedup_key
+    return data.get("model"), effort, content
 
 
-def vertex_request(data, model, *, raw=False, allow_blank_system=False):
+def vertex_request(data, model, *, raw=False, allow_blank_system=False, with_dedup_key=False):
     fields(data, ("contents", "systemInstruction"))
     source = data.get("contents")
     check(isinstance(source, list) and source)
@@ -503,7 +542,12 @@ def vertex_request(data, model, *, raw=False, allow_blank_system=False):
             "role": "assistant" if role == "model" else role,
             "text": text_parts(item.get("parts"), None),
         })
-    return model, _UNSET, prompt(messages, raw=raw, route="gemini", allow_blank_system=allow_blank_system)
+    content, dedup_key = prompt_with_dedup_key(
+        messages, raw=raw, route="gemini", allow_blank_system=allow_blank_system
+    )
+    if with_dedup_key:
+        return model, _UNSET, content, dedup_key
+    return model, _UNSET, content
 
 
 def client_text(route, data):
@@ -883,20 +927,22 @@ def application(
                 raw_mode = profile == "raw"
                 allow_blank_system = profile is not None
                 if route in ("vertex", "gemini"):
-                    model, effort, content = vertex_request(
+                    model, effort, content, dedup_key = vertex_request(
                         body,
                         request.match_info["model"],
                         raw=raw_mode,
                         allow_blank_system=allow_blank_system,
+                        with_dedup_key=True,
                     )
                     if requested_effort is not _UNSET:
                         effort = requested_effort
                 else:
-                    model, effort, content = openai_request(
+                    model, effort, content, dedup_key = openai_request(
                         body,
                         route == "responses",
                         raw=raw_mode,
                         allow_blank_system=allow_blank_system,
+                        with_dedup_key=True,
                     )
                     if effort is _UNSET and requested_effort is not _UNSET:
                         effort = requested_effort
@@ -921,6 +967,7 @@ def application(
                             existing_ref_sha = ref_sha
                         else:
                             content = resolve_prompt_ref(resolved_ref_dir, ref_id, ref_sha)
+                            dedup_key = ref_sha
                             if routed["mode"] == "task":
                                 consumed_ref = (routed["model"], ref_id, ref_sha)
 
@@ -932,7 +979,9 @@ def application(
                 if existing_ref_sha is not None:
                     lease = task_dedup.acquire_existing(routed["model"], existing_ref_sha)
                 elif routed["mode"] == "task":
-                    lease = task_dedup.acquire_or_start(paths, args, worker_timeout=timeout)
+                    lease = task_dedup.acquire_or_start(
+                        paths, args, worker_timeout=timeout, dedup_key=dedup_key
+                    )
                     if consumed_ref is not None:
                         task_dedup.remember_ref(*consumed_ref)
 

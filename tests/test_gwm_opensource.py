@@ -717,6 +717,202 @@ def test_task_dedup_invariants_expect_json_refs_and_timeouts(tmp_path: Path):
     asyncio.run(scenario())
 
 
+def test_task_dedup_multiturn_framed_http_coalescing_cache_and_invariants(tmp_path: Path):
+    """R2-P1-01: multi-turn framed mode=task deduplicates across random nonces while preserving fresh nonces."""
+    async def scenario():
+        counter = tmp_path / "mt_count.txt"
+        counter.write_text("0", encoding="utf-8")
+        mode_file = tmp_path / "mt_mode.txt"
+        mode_file.write_text("json", encoding="utf-8")
+        prompts_log = tmp_path / "mt_prompts.jsonl"
+
+        worker = _make_mock_worker(
+            tmp_path,
+            "mt-dedup-worker",
+            script_body=(
+                f"#!{sys.executable}\n"
+                "import json, sys, time\n"
+                "from pathlib import Path\n"
+                "req = json.loads(sys.stdin.readline())\n"
+                f"cnt_p = Path({str(counter)!r})\n"
+                "cnt = int(cnt_p.read_text()) + 1\n"
+                "cnt_p.write_text(str(cnt))\n"
+                f"with Path({str(prompts_log)!r}).open('a', encoding='utf-8') as fh:\n"
+                "    fh.write(json.dumps({'call': cnt, 'prompt': req['prompt'], 'expect_json': req.get('expect_json_object')}) + '\\n')\n"
+                f"mode = Path({str(mode_file)!r}).read_text().strip()\n"
+                "time.sleep(0.2)\n"
+                "if mode == 'prose':\n"
+                "    body = 'PLAIN_PROSE_REPLY_' + str(cnt)\n"
+                "else:\n"
+                "    body = json.dumps({'ok': True, 'call': cnt})\n"
+                "out = {'status': 'SUCCESS', 'model': req['model'], 'effort': req['effort'], 'response': body, 'usage': None}\n"
+                "sys.stdout.write(json.dumps(out) + '\\n')\n"
+            ),
+        )
+
+        token = "E" * 40
+        app = gateway.application([str(worker)], token, timeout=10, task_dedup_window_sec=30.0)
+        base_headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+        transcript = [
+            {"role": "system", "content": "KEEP"},
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": "b"},
+            {"role": "user", "content": "c"},
+        ]
+        payload = json.dumps({"model": "gemini-4-carbon-task", "messages": transcript})
+
+        async with TestClient(TestServer(app)) as client:
+            # 1. Concurrent identical multi-turn /raw/v1/chat/completions mode=task executes worker ONCE
+            r1_task = asyncio.create_task(client.post("/raw/v1/chat/completions", headers=base_headers, data=payload))
+            await asyncio.sleep(0.05)
+            r2_task = asyncio.create_task(client.post("/raw/v1/chat/completions", headers=base_headers, data=payload))
+            r1, r2 = await asyncio.gather(r1_task, r2_task)
+            assert r1.status == 200 and r2.status == 200
+            body1 = json.loads((await r1.json())["choices"][0]["message"]["content"])
+            body2 = json.loads((await r2.json())["choices"][0]["message"]["content"])
+            assert body1 == body2 == {"ok": True, "call": 1}
+            assert int(counter.read_text()) == 1
+
+            # Immediate retry hits recent cache (still 1 total execution)
+            r3 = await client.post("/raw/v1/chat/completions", headers=base_headers, data=payload)
+            assert r3.status == 200
+            body3 = json.loads((await r3.json())["choices"][0]["message"]["content"])
+            assert body3 == {"ok": True, "call": 1}
+            assert int(counter.read_text()) == 1
+
+            # Worker MUST still have received a random-nonce framed prompt containing system: KEEP
+            logged = [json.loads(line) for line in prompts_log.read_text(encoding="utf-8").splitlines()]
+            assert len(logged) == 1
+            sent_prompt = logged[0]["prompt"]
+            m_nonce = re.search(r"<<<GW_MSG_([0-9a-f]{16}) role=system>>>\nKEEP\n<<<GW_END_\1>>>", sent_prompt)
+            assert m_nonce is not None
+            assert f"<<<GW_MSG_{m_nonce.group(1)} role=user>>>\nc\n<<<GW_END_{m_nonce.group(1)}>>>" in sent_prompt
+
+            # 2a. Mixed X-GW-Expect-Json on recent cache hit coalesces cleanly (no extra worker run)
+            r4 = await client.post(
+                "/raw/v1/chat/completions",
+                headers={**base_headers, "X-GW-Expect-Json": "1"},
+                data=payload,
+            )
+            assert r4.status == 200
+            assert json.loads((await r4.json())["choices"][0]["message"]["content"]) == {"ok": True, "call": 1}
+            assert int(counter.read_text()) == 1
+
+            # 3. Changed transcript content misses cache -> 2 total executions
+            changed_payload = json.dumps({
+                "model": "gemini-4-carbon-task",
+                "messages": [
+                    {"role": "system", "content": "KEEP"},
+                    {"role": "user", "content": "a"},
+                    {"role": "assistant", "content": "b"},
+                    {"role": "user", "content": "c-changed"},
+                ],
+            })
+            r5 = await client.post("/raw/v1/chat/completions", headers=base_headers, data=changed_payload)
+            assert r5.status == 200
+            assert json.loads((await r5.json())["choices"][0]["message"]["content"]) == {"ok": True, "call": 2}
+            assert int(counter.read_text()) == 2
+
+            # 2b. Concurrent mixed X-GW-Expect-Json (0 vs 1) coalesces cleanly:
+            #     on JSON response both get 200 (1 execution); on prose, plain gets 200 & expect_json gets 502 (1 execution)
+            mixed_json_payload = json.dumps({
+                "model": "gemini-4-carbon-task",
+                "messages": [
+                    {"role": "system", "content": "KEEP"},
+                    {"role": "user", "content": "a"},
+                    {"role": "assistant", "content": "b"},
+                    {"role": "user", "content": "mixed-json"},
+                ],
+            })
+            mj1_t = asyncio.create_task(
+                client.post("/raw/v1/chat/completions", headers={**base_headers, "X-GW-Expect-Json": "0"}, data=mixed_json_payload)
+            )
+            await asyncio.sleep(0.05)
+            mj2_t = asyncio.create_task(
+                client.post("/raw/v1/chat/completions", headers={**base_headers, "X-GW-Expect-Json": "1"}, data=mixed_json_payload)
+            )
+            mj1, mj2 = await asyncio.gather(mj1_t, mj2_t)
+            assert mj1.status == 200 and mj2.status == 200
+            assert json.loads((await mj1.json())["choices"][0]["message"]["content"]) == {"ok": True, "call": 3}
+            assert json.loads((await mj2.json())["choices"][0]["message"]["content"]) == {"ok": True, "call": 3}
+            assert int(counter.read_text()) == 3
+
+            mode_file.write_text("prose", encoding="utf-8")
+            mixed_prose_payload = json.dumps({
+                "model": "gemini-4-carbon-task",
+                "messages": [
+                    {"role": "system", "content": "KEEP"},
+                    {"role": "user", "content": "a"},
+                    {"role": "assistant", "content": "b"},
+                    {"role": "user", "content": "mixed-prose"},
+                ],
+            })
+            mp1_t = asyncio.create_task(
+                client.post("/raw/v1/chat/completions", headers={**base_headers, "X-GW-Expect-Json": "0"}, data=mixed_prose_payload)
+            )
+            await asyncio.sleep(0.05)
+            mp2_t = asyncio.create_task(
+                client.post("/raw/v1/chat/completions", headers={**base_headers, "X-GW-Expect-Json": "1"}, data=mixed_prose_payload)
+            )
+            mp1, mp2 = await asyncio.gather(mp1_t, mp2_t)
+            assert mp1.status == 200
+            assert (await mp1.json())["choices"][0]["message"]["content"] == "PLAIN_PROSE_REPLY_4"
+            assert mp2.status == 502
+            assert mp2.headers["X-GW-Error-Tag"] == "GW_RESPONSE_INCOMPLETE"
+            assert int(counter.read_text()) == 4
+
+            # Verify fresh distinct random nonces were sent across distinct multi-turn calls
+            logged_all = [json.loads(line) for line in prompts_log.read_text(encoding="utf-8").splitlines()]
+            assert len(logged_all) == 4
+            nonces = [re.search(r"<<<GW_MSG_([0-9a-f]{16}) ", item["prompt"]).group(1) for item in logged_all]
+            assert len(set(nonces)) == 4
+
+    asyncio.run(scenario())
+
+
+def test_prompt_dedup_key_property_invariants():
+    """R2-P1-01 property invariants: determinism across nonces, single-user GW_PROMPT_REF parity, domain separation."""
+    rng = random.Random(20261213)
+    roles = ("system", "developer", "user", "assistant")
+    for trial in range(50):
+        # Multi-turn transcript with Unicode, punctuation, and randomized turn counts
+        n_turns = rng.randint(2, 6)
+        msgs = [
+            {"role": "system", "text": f"sys-{trial}-规则"},
+            {"role": "user", "text": f"u0-{trial}"},
+            {"role": "assistant", "text": f"a0-{trial}"},
+        ]
+        for k in range(n_turns - 2):
+            msgs.append({"role": rng.choice(roles), "text": f"t-{trial}-{k}-{rng.getrandbits(32):08x}"})
+
+        framed_a, key_a = gateway.prompt_with_dedup_key(msgs, raw=True, route="chat", allow_blank_system=True)
+        framed_b, key_b = gateway.prompt_with_dedup_key(msgs, raw=True, route="chat", allow_blank_system=True)
+        # Deterministic key despite fresh random nonces in framed prompt
+        assert key_a == key_b
+        assert key_a.startswith("framed:") and len(key_a) == len("framed:") + 64
+        assert framed_a != framed_b
+
+        # Domain separation: single-user prompt with the EXACT canonical JSON text MUST NOT collide
+        canonical_json = json.dumps(msgs, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+        single_prompt, single_key = gateway.prompt_with_dedup_key(
+            [{"role": "user", "text": canonical_json}], raw=True, route="chat", allow_blank_system=True
+        )
+        assert single_prompt == canonical_json
+        assert single_key == hashlib.sha256(canonical_json.encode("utf-8")).hexdigest()
+        assert single_key != key_a
+
+        # Mutating any message text or role changes the multi-turn dedup key
+        mutated = [dict(m) for m in msgs]
+        mutated[-1]["text"] += "!"
+        _, mutated_key = gateway.prompt_with_dedup_key(mutated, raw=True, route="chat", allow_blank_system=True)
+        assert mutated_key != key_a
+
+        # Blank system messages stripped under allow_blank_system=True produce the same dedup key
+        with_blank = [{"role": "system", "text": "   "}] + msgs
+        _, blank_key = gateway.prompt_with_dedup_key(with_blank, raw=True, route="chat", allow_blank_system=True)
+        assert blank_key == key_a
+
+
 # ---------------------------------------------------------------------------
 # 5. Property-based invariants (routing, framing, check_clients, harnesses)
 # ---------------------------------------------------------------------------
