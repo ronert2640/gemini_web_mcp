@@ -168,7 +168,8 @@ function shouldCheckJsonObject(prompt, expectJsonObject) {
 }
 
 /**
- * Short-window `mode === "task"` duplicate-retry idempotency guard keyed by `(model, sha256(prompt))`.
+ * Short-window `mode === "task"` duplicate-retry idempotency guard keyed by
+ * `(model, dedupKey || sha256(prompt))`.
  *
  * - Coalesces concurrent identical native Task calls onto a single shared execution with waiter refcounting:
  *   cancelling/timing out one waiter NEVER aborts the shared task while other waiters remain; the shared
@@ -212,8 +213,11 @@ export class TaskDedup {
     }
   }
 
-  _key(model, prompt) {
-    const hash = crypto.createHash("sha256").update(String(prompt || ""), "utf8").digest("hex")
+  _key(model, prompt, dedupKey = undefined) {
+    const hash =
+      dedupKey !== null && dedupKey !== undefined && String(dedupKey) !== ""
+        ? String(dedupKey)
+        : crypto.createHash("sha256").update(String(prompt || ""), "utf8").digest("hex")
     return `${model}\0${hash}`
   }
 
@@ -247,6 +251,7 @@ export class TaskDedup {
   async run({
     model,
     prompt,
+    dedupKey = undefined,
     timeoutSec = null,
     taskTimeoutSec = undefined,
     expectJsonObject = undefined,
@@ -267,7 +272,7 @@ export class TaskDedup {
       return res
     }
 
-    const key = this._key(model, prompt)
+    const key = this._key(model, prompt, dedupKey)
     const now = this.clock()
     this._prune(now)
 
@@ -668,6 +673,7 @@ export class CooperativeSlotPool {
       expectJsonObject = undefined,
       signal = null,
       skipDedup = false,
+      dedupKey = undefined,
       cdpUrl = this.cdpUrl,
       geminiUrl = this.geminiUrl,
       selectors = this.selectors,
@@ -677,6 +683,7 @@ export class CooperativeSlotPool {
       return this.taskDedup.run({
         model,
         prompt: promptText,
+        dedupKey,
         timeoutSec,
         taskTimeoutSec,
         expectJsonObject,

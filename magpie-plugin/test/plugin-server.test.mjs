@@ -815,3 +815,261 @@ test("E2E P1-03/P1-04/P1-05/P1-06/P2-02: server.mjs & GwmPlugin enforce TaskDedu
     await svc.stop()
   }
 })
+
+test("R2-P1-01 & R2-P1-02 E2E: multi-turn /raw/ & system+user task dedup, mixed X-GW-Expect-Json, empty assistant 400, and Anthropic system whitespace", async () => {
+  const dataDir = path.join(tmpDir, "r2-p1-e2e-data")
+  const runtimeDir = path.join(tmpDir, "r2-p1-e2e-runtime")
+  fs.mkdirSync(runtimeDir, { recursive: true })
+
+  let calls = 0
+  let releaseBarrier = null
+  let barrierArmed = false
+  const receivedPrompts = []
+
+  const svc = await startServer({
+    port: 0,
+    dataDir,
+    runtimeDir,
+    paceSec: 0,
+    loginLeasePath: path.join(runtimeDir, "no-lease"),
+    heartbeatMs: 0,
+  })
+  svc.driver.workerExecutor = async (req) => {
+    calls += 1
+    receivedPrompts.push(req.prompt)
+    if (barrierArmed) {
+      barrierArmed = false
+      await new Promise((resolve) => {
+        releaseBarrier = resolve
+      })
+    }
+    if (req.prompt.includes("MIXED_PROSE_MULTI")) {
+      return { status: "SUCCESS", model: req.model, effort: req.effort, response: "plain prose reply", usage: null }
+    }
+    if (req.prompt.includes("MIXED_JSON_MULTI")) {
+      return { status: "SUCCESS", model: req.model, effort: req.effort, response: '{"ok":true}', usage: null }
+    }
+    return {
+      status: "SUCCESS",
+      model: req.model,
+      effort: req.effort,
+      response: `exec#${calls}`,
+      usage: null,
+    }
+  }
+
+  const base = `http://127.0.0.1:${svc.port}`
+  const apiKey = svc.store.get().apiKey
+  const authHdrs = { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" }
+
+  try {
+    // 1. Concurrent identical multi-turn /raw/v1/chat/completions + immediate retry -> 1 driver execution!
+    const multiRawPayload = JSON.stringify({
+      model: "gemini-4-carbon-task",
+      stream: false,
+      messages: [
+        { role: "system", content: "KEEP" },
+        { role: "user", content: "a" },
+        { role: "assistant", content: "b" },
+        { role: "user", content: "c" },
+      ],
+    })
+    barrierArmed = true
+    const m1 = fetch(`${base}/raw/v1/chat/completions`, { method: "POST", headers: authHdrs, body: multiRawPayload })
+    const m2 = fetch(`${base}/raw/v1/chat/completions`, { method: "POST", headers: authHdrs, body: multiRawPayload })
+    while (!releaseBarrier) await new Promise((r) => setTimeout(r, 5))
+    releaseBarrier()
+    releaseBarrier = null
+    const [mr1, mr2] = await Promise.all([m1, m2])
+    assert.equal(mr1.status, 200)
+    assert.equal(mr2.status, 200)
+    assert.equal(calls, 1, "concurrent identical multi-turn /raw/ task calls MUST invoke driver ONCE")
+    assert.equal((await mr1.json()).choices[0].message.content, "exec#1")
+    assert.equal((await mr2.json()).choices[0].message.content, "exec#1")
+    // Immediate retry hits TaskDedup recent cache -> STILL 1 execution!
+    const mr3 = await fetch(`${base}/raw/v1/chat/completions`, { method: "POST", headers: authHdrs, body: multiRawPayload })
+    assert.equal(mr3.status, 200)
+    assert.equal((await mr3.json()).choices[0].message.content, "exec#1")
+    assert.equal(calls, 1, "immediate retry of identical multi-turn /raw/ task MUST reuse cached execution")
+    assert.match(receivedPrompts[0], /<<<GW_MSG_([0-9a-f]{16}) role=system>>>\nKEEP\n<<<GW_END_\1>>>/)
+
+    // 2. Ordinary non-raw system+user concurrent identical mode="task" -> 1 driver execution!
+    const sysUserPayload = JSON.stringify({
+      model: "gemini-4-carbon-task",
+      stream: false,
+      messages: [
+        { role: "system", content: "SYS_RULES" },
+        { role: "user", content: "hello task" },
+      ],
+    })
+    barrierArmed = true
+    const su1 = fetch(`${base}/v1/chat/completions`, { method: "POST", headers: authHdrs, body: sysUserPayload })
+    const su2 = fetch(`${base}/v1/chat/completions`, { method: "POST", headers: authHdrs, body: sysUserPayload })
+    while (!releaseBarrier) await new Promise((r) => setTimeout(r, 5))
+    releaseBarrier()
+    releaseBarrier = null
+    const [sur1, sur2] = await Promise.all([su1, su2])
+    assert.equal(sur1.status, 200)
+    assert.equal(sur2.status, 200)
+    assert.equal(calls, 2, "concurrent identical non-raw system+user task calls MUST invoke driver ONCE")
+    assert.equal((await sur1.json()).choices[0].message.content, "exec#2")
+    assert.equal((await sur2.json()).choices[0].message.content, "exec#2")
+
+    // 3. Mixed X-GW-Expect-Json on multi-turn task coalesces cleanly (1 execution), and changed transcript runs fresh!
+    const mixedProseBody = JSON.stringify({
+      model: "gemini-4-carbon-task",
+      stream: false,
+      messages: [
+        { role: "system", content: "KEEP" },
+        { role: "user", content: "MIXED_PROSE_MULTI" },
+        { role: "assistant", content: "ack" },
+        { role: "user", content: "go" },
+      ],
+    })
+    barrierArmed = true
+    const mpPlain = fetch(`${base}/raw/v1/chat/completions`, {
+      method: "POST",
+      headers: { ...authHdrs, "X-GW-Expect-Json": "0" },
+      body: mixedProseBody,
+    })
+    const mpJson = fetch(`${base}/raw/v1/chat/completions`, {
+      method: "POST",
+      headers: { ...authHdrs, "X-GW-Expect-Json": "1" },
+      body: mixedProseBody,
+    })
+    while (!releaseBarrier) await new Promise((r) => setTimeout(r, 5))
+    releaseBarrier()
+    releaseBarrier = null
+    const [mpPlainRes, mpJsonRes] = await Promise.all([mpPlain, mpJson])
+    assert.equal(calls, 3, "mixed X-GW-Expect-Json on identical multi-turn task MUST coalesce onto 1 execution")
+    assert.equal(mpPlainRes.status, 200)
+    assert.equal((await mpPlainRes.json()).choices[0].message.content, "plain prose reply")
+    assert.equal(mpJsonRes.status, 502)
+    assert.equal(mpJsonRes.headers.get("X-GW-Error-Tag"), "GW_RESPONSE_INCOMPLETE")
+
+    const mixedJsonBody = JSON.stringify({
+      model: "gemini-4-carbon-task",
+      stream: false,
+      messages: [
+        { role: "system", content: "KEEP" },
+        { role: "user", content: "MIXED_JSON_MULTI" },
+        { role: "assistant", content: "ack" },
+        { role: "user", content: "go" },
+      ],
+    })
+    barrierArmed = true
+    const mj1 = fetch(`${base}/raw/v1/chat/completions`, {
+      method: "POST",
+      headers: { ...authHdrs, "X-GW-Expect-Json": "0" },
+      body: mixedJsonBody,
+    })
+    const mj2 = fetch(`${base}/raw/v1/chat/completions`, {
+      method: "POST",
+      headers: { ...authHdrs, "X-GW-Expect-Json": "1" },
+      body: mixedJsonBody,
+    })
+    while (!releaseBarrier) await new Promise((r) => setTimeout(r, 5))
+    releaseBarrier()
+    releaseBarrier = null
+    const [mj1Res, mj2Res] = await Promise.all([mj1, mj2])
+    assert.equal(calls, 4, "changed transcript triggers fresh execution and coalesces mixed X-GW-Expect-Json callers")
+    assert.equal(mj1Res.status, 200)
+    assert.equal(mj2Res.status, 200)
+    assert.equal((await mj1Res.json()).choices[0].message.content, '{"ok":true}')
+    assert.equal((await mj2Res.json()).choices[0].message.content, '{"ok":true}')
+
+    // Changed transcript (user "c" -> "d") triggers fresh execution!
+    const changedRes = await fetch(`${base}/raw/v1/chat/completions`, {
+      method: "POST",
+      headers: authHdrs,
+      body: JSON.stringify({
+        model: "gemini-4-carbon-task",
+        stream: false,
+        messages: [
+          { role: "system", content: "KEEP" },
+          { role: "user", content: "a" },
+          { role: "assistant", content: "b" },
+          { role: "user", content: "d" },
+        ],
+      }),
+    })
+    assert.equal(changedRes.status, 200)
+    assert.equal(calls, 5, "changed multi-turn transcript MUST execute fresh task")
+
+    // 4. R2-P1-02: empty assistant on /raw/ NEVER silently drops KEEP -> rejected 400 before driver!
+    const callsBeforeEmpty = calls
+    const emptyAssistRes = await fetch(`${base}/raw/v1/chat/completions`, {
+      method: "POST",
+      headers: authHdrs,
+      body: JSON.stringify({
+        model: "gemini-4-carbon-task",
+        stream: false,
+        messages: [
+          { role: "system", content: "KEEP" },
+          { role: "user", content: "a" },
+          { role: "assistant", content: "" },
+        ],
+      }),
+    })
+    assert.equal(emptyAssistRes.status, 400)
+    assert.equal(emptyAssistRes.headers.get("X-GW-Error-Tag"), "GW_INVALID_REQUEST")
+    assert.equal(calls, callsBeforeEmpty, "driver MUST NOT be invoked for empty assistant turn")
+
+    // 5. R2-P1-02: Anthropic multi-turn preserves exact `"  KEEP\n"` without trimming
+    const anthRes = await fetch(`${base}/raw/v1/messages`, {
+      method: "POST",
+      headers: { "x-api-key": apiKey, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        model: "gemini-4-carbon-task",
+        stream: false,
+        system: "  KEEP\n",
+        messages: [
+          { role: "user", content: "a" },
+          { role: "assistant", content: "b" },
+          { role: "user", content: "c" },
+        ],
+      }),
+    })
+    assert.equal(anthRes.status, 200)
+    const anthPrompt = receivedPrompts[receivedPrompts.length - 1]
+    assert.match(anthPrompt, /<<<GW_MSG_([0-9a-f]{16}) role=system>>>\n  KEEP\n\n<<<GW_END_\1>>>/)
+
+    // 6. GwmPlugin direct fetch: concurrent identical multi-turn /raw/ task coalesces onto 1 driver call!
+    let pluginCalls = 0
+    let releasePlugin = null
+    const plugin = await GwmPlugin(
+      { magpie: { option: (_id, key) => ({ local_proxy: false, default_mode: "task" })[key] } },
+      {
+        disableWatch: true,
+        driver: {
+          async runPrompt(_prompt, opts) {
+            pluginCalls += 1
+            await new Promise((resolve) => {
+              releasePlugin = resolve
+            })
+            return { text: `plugin-multi#${pluginCalls}`, model: opts.model, effort: opts.effort, mode: opts.mode, usage: null }
+          },
+        },
+      },
+    )
+    const loaded = await plugin.auth.loader(() => ({ key: "local" }))
+    const pMulti1 = loaded.fetch(`${VIRTUAL_BASE_URL}/raw/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: multiRawPayload,
+    })
+    const pMulti2 = loaded.fetch(`${VIRTUAL_BASE_URL}/raw/v1/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: multiRawPayload,
+    })
+    while (!releasePlugin) await new Promise((r) => setTimeout(r, 5))
+    releasePlugin()
+    const [pmr1, pmr2] = await Promise.all([pMulti1, pMulti2])
+    assert.equal(pmr1.status, 200)
+    assert.equal(pmr2.status, 200)
+    assert.equal(pluginCalls, 1)
+  } finally {
+    await svc.stop()
+  }
+})

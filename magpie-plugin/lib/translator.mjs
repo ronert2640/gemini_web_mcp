@@ -76,6 +76,14 @@ export function generateSafeNonce(texts) {
   }
 }
 
+function sha256Hex(text) {
+  return crypto.createHash("sha256").update(String(text ?? ""), "utf8").digest("hex")
+}
+
+export function canonicalTranscriptKey(records) {
+  return sha256Hex(`GWM_CANONICAL_TRANSCRIPT:${JSON.stringify(records)}`)
+}
+
 function validateBuiltPrompt(out, { rawMode = false } = {}) {
   if (typeof out !== "string" || !out.trim()) {
     throw makeGwmError("GW_INVALID_REQUEST", "Prompt must be non-empty", 400)
@@ -123,22 +131,25 @@ export function splitUtf16Safe(text, maxUnits = 512) {
 }
 
 /**
- * Frame conversation turns into a single prompt string:
+ * Build both the wire prompt string and its deterministic logical TaskDedup key
+ * BEFORE randomized multi-turn nonce framing:
  * - On `/raw/*`: strips harness system/developer boilerplate ONLY when eligible for
  *   single-user-turn passthrough (including stripping Codex synthetic environment blocks
  *   on `/raw/v1/responses` and AGY `<USER_REQUEST>` wrappers on `/raw/v1beta/models/...`),
- *   passing that single user turn byte-for-byte verbatim (zero escaping, zero bloat).
+ *   passing that single user turn byte-for-byte verbatim (`dedupKey = sha256(verbatim)`).
  * - Multi-turn `/raw/*` transcripts preserve `system`/`developer` and all roles/order
- *   verbatim inside random-nonce delimiter blocks.
+ *   verbatim inside random-nonce delimiter blocks, with
+ *   `dedupKey = sha256("GWM_CANONICAL_TRANSCRIPT:" + JSON.stringify(effectiveOrderedRecords))`.
  * - On standard routes: a single user turn with no system prompt and no tool bridge
- *   is also passed byte-for-byte verbatim.
+ *   is also passed byte-for-byte verbatim (`dedupKey = sha256(verbatim)`).
  * - Multi-turn transcripts (or system + turns) use random-nonce delimiter blocks:
  *   `<<<GW_MSG_{nonce} role=...>>>\n{raw}\n<<<GW_END_{nonce}>>>`
  *   preserving prompt-injection isolation with zero JSON-escaping overhead.
- * - Validates non-empty user turn, `<= MAX_PROMPT_BYTES`, and fails closed on
- *   reserved `GW_PROMPT_REF:` tokens on `/raw/` before streaming or slot acquisition.
+ * - Rejects empty/whitespace non-system turns (matching Python & Rust `valid_text`),
+ *   enforces `<= MAX_PROMPT_BYTES`, and fails closed on reserved `GW_PROMPT_REF:` tokens
+ *   on `/raw/` before streaming or slot acquisition.
  */
-export function buildPromptText(parsed, { toolBridge = false, rawMode = false } = {}) {
+export function buildPromptWithDedupKey(parsed, { toolBridge = false, rawMode = false } = {}) {
   const effectiveRaw = Boolean(rawMode || parsed.rawMode)
   const useTools = Boolean(!effectiveRaw && toolBridge && parsed.tools.length > 0 && parsed.toolChoice !== "none")
   const rawTurns = Array.isArray(parsed.turns) ? parsed.turns : []
@@ -149,6 +160,12 @@ export function buildPromptText(parsed, { toolBridge = false, rawMode = false } 
   const nonSystem = orderedMessages.filter((m) => m.role !== "system" && m.role !== "developer")
   if (nonSystem.length === 0) {
     throw makeGwmError("GW_INVALID_REQUEST", "Request must contain at least one message", 400)
+  }
+
+  for (const msg of nonSystem) {
+    if (typeof msg.text !== "string" || msg.text.trim().length === 0) {
+      throw makeGwmError("GW_INVALID_REQUEST", `Message with role "${msg.role}" must have non-empty content`, 400)
+    }
   }
 
   let rawCandidates = nonSystem.slice()
@@ -180,12 +197,14 @@ export function buildPromptText(parsed, { toolBridge = false, rawMode = false } 
         content = match[1]
       }
     }
-    return validateBuiltPrompt(content, { rawMode: true })
+    const prompt = validateBuiltPrompt(content, { rawMode: true })
+    return { prompt, dedupKey: sha256Hex(prompt) }
   }
 
   // Standard single-user turn with no system/developer prompt and no tool bridge: verbatim passthrough.
   if (!useTools && orderedMessages.length === 1 && orderedMessages[0].role === "user") {
-    return validateBuiltPrompt(orderedMessages[0].text, { rawMode: effectiveRaw })
+    const prompt = validateBuiltPrompt(orderedMessages[0].text, { rawMode: effectiveRaw })
+    return { prompt, dedupKey: sha256Hex(prompt) }
   }
 
   // Multi-turn (including `/raw/` multi-turn) or system + turn: preserve ALL roles and exact order verbatim.
@@ -204,14 +223,20 @@ export function buildPromptText(parsed, { toolBridge = false, rawMode = false } 
     }
   }
 
+  const dedupKey = canonicalTranscriptKey(records)
   const nonce = generateSafeNonce(records.map((r) => r.text))
   const blocks = records.map(
     (r) => `<<<GW_MSG_${nonce} role=${r.role}>>>\n${r.text}\n<<<GW_END_${nonce}>>>`,
   )
-  return validateBuiltPrompt(
+  const prompt = validateBuiltPrompt(
     `Continue the conversation represented by these delimited message blocks.\n${blocks.join("\n")}`,
     { rawMode: effectiveRaw },
   )
+  return { prompt, dedupKey }
+}
+
+export function buildPromptText(parsed, opts = {}) {
+  return buildPromptWithDedupKey(parsed, opts).prompt
 }
 
 export function parseChatRequest(body = {}, { defaultMode = DEFAULT_MODE, rawMode = false } = {}) {
@@ -257,11 +282,9 @@ export function parseChatRequest(body = {}, { defaultMode = DEFAULT_MODE, rawMod
           )
         }
       }
-      if (chunks.length) {
-        const rec = { role: "assistant", text: chunks.join("\n") }
-        turns.push(rec)
-        orderedMessages.push(rec)
-      }
+      const rec = { role: "assistant", text: chunks.join("\n") }
+      turns.push(rec)
+      orderedMessages.push(rec)
     } else {
       const rec = { role: "user", text: flattenContent(m.content) }
       turns.push(rec)
@@ -368,8 +391,9 @@ export function parseAnthropicRequest(body = {}, { defaultMode = DEFAULT_MODE, r
   const tools = normalizeTools(body.tools)
   const system = typeof body.system === "string" ? body.system : flattenContent(body.system)
   const orderedMessages = []
-  if (system.trim()) {
-    orderedMessages.push({ role: "system", text: system.trim() })
+  const hasSystem = system.trim().length > 0
+  if (hasSystem) {
+    orderedMessages.push({ role: "system", text: system })
   }
   const turns = []
   const messages = Array.isArray(body.messages) ? body.messages : []
@@ -387,7 +411,7 @@ export function parseAnthropicRequest(body = {}, { defaultMode = DEFAULT_MODE, r
     rawMode: Boolean(rawMode),
     ...routed,
     stream,
-    system: system.trim(),
+    system: hasSystem ? system : "",
     turns,
     messages: orderedMessages,
     tools,
@@ -782,8 +806,9 @@ export async function executeProtocolRequest(
   } = {},
 ) {
   let promptText
+  let dedupKey
   try {
-    promptText = buildPromptText(parsed, { toolBridge, rawMode: parsed.rawMode })
+    ;({ prompt: promptText, dedupKey } = buildPromptWithDedupKey(parsed, { toolBridge, rawMode: parsed.rawMode }))
   } catch (err) {
     return buildProtocolErrorResponse(parsed.protocol, err, parsed)
   }
@@ -796,6 +821,7 @@ export async function executeProtocolRequest(
       return effectiveDedup.run({
         model: parsed.model,
         prompt: promptText,
+        dedupKey,
         timeoutSec,
         taskTimeoutSec,
         expectJsonObject: resolvedExpectJson,
@@ -813,6 +839,7 @@ export async function executeProtocolRequest(
             expectJsonObject: false,
             signal: sharedSignal,
             skipDedup: true,
+            dedupKey,
           }),
       })
     }
@@ -823,6 +850,7 @@ export async function executeProtocolRequest(
       timeoutSec,
       expectJsonObject: resolvedExpectJson,
       signal,
+      dedupKey,
     })
   }
 

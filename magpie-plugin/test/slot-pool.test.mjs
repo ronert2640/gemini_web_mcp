@@ -635,3 +635,84 @@ test("withSlot records 60s GW_WEB_LIMIT cooldown on WorkerError('web_limit') and
   })
   assert.equal(health.freeSlots, 2)
 })
+
+test("R2-P1-01: TaskDedup and CooperativeSlotPool.runPrompt coalesce distinct nonce-framed prompts via explicit dedupKey", async () => {
+  const runtimeDir = path.join(tmpRoot, "task-dedup-logical-key")
+  fs.mkdirSync(runtimeDir, { recursive: true })
+
+  let fakeNow = 20_000
+  let workerCalls = 0
+  let releaseWorker = null
+  const seenPrompts = []
+
+  const pool = new CooperativeSlotPool({
+    slots: 2,
+    runtimeDir,
+    loginLeasePath: path.join(runtimeDir, "no-lease"),
+    paceSec: 0,
+    pollMs: 10,
+    clock: () => fakeNow,
+    taskDedupWindowSec: 30,
+    workerExecutor: async (req) => {
+      workerCalls += 1
+      seenPrompts.push(req.prompt)
+      if (workerCalls === 1) {
+        await new Promise((resolve) => {
+          releaseWorker = resolve
+        })
+      }
+      return {
+        status: "SUCCESS",
+        model: req.model,
+        effort: req.effort,
+        response: `exec#${workerCalls}`,
+        usage: null,
+      }
+    },
+  })
+
+  // Concurrent calls with DIFFERENT random nonce prompts but IDENTICAL dedupKey -> 1 execution
+  const p1 = pool.runPrompt("<<<GW_MSG_1111111111111111 role=user>>>\nhi\n<<<GW_END_1111111111111111>>>", {
+    model: "gemini-4-carbon",
+    mode: "task",
+    effort: "default",
+    timeoutSec: 5,
+    dedupKey: "canonical-key-alpha",
+  })
+  const p2 = pool.runPrompt("<<<GW_MSG_2222222222222222 role=user>>>\nhi\n<<<GW_END_2222222222222222>>>", {
+    model: "gemini-4-carbon",
+    mode: "task",
+    effort: "default",
+    timeoutSec: 5,
+    dedupKey: "canonical-key-alpha",
+  })
+  while (!releaseWorker) await new Promise((r) => setTimeout(r, 5))
+  releaseWorker()
+  const [r1, r2] = await Promise.all([p1, p2])
+  assert.equal(workerCalls, 1)
+  assert.equal(r1.text, "exec#1")
+  assert.equal(r2.text, "exec#1")
+  assert.ok(seenPrompts[0].includes("1111111111111111"))
+
+  // Immediate retry with a THIRD nonce and same dedupKey -> cache hit, still 1 execution
+  const r3 = await pool.runPrompt("<<<GW_MSG_3333333333333333 role=user>>>\nhi\n<<<GW_END_3333333333333333>>>", {
+    model: "gemini-4-carbon",
+    mode: "task",
+    effort: "default",
+    timeoutSec: 5,
+    dedupKey: "canonical-key-alpha",
+  })
+  assert.equal(workerCalls, 1)
+  assert.equal(r3.text, "exec#1")
+
+  // Different dedupKey -> fresh execution
+  const r4 = await pool.runPrompt("<<<GW_MSG_4444444444444444 role=user>>>\nhi2\n<<<GW_END_4444444444444444>>>", {
+    model: "gemini-4-carbon",
+    mode: "task",
+    effort: "default",
+    timeoutSec: 5,
+    dedupKey: "canonical-key-beta",
+  })
+  assert.equal(workerCalls, 2)
+  assert.equal(r4.text, "exec#2")
+})

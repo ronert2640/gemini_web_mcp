@@ -4,6 +4,8 @@ import { BASE_MODEL_IDS, DEFAULT_MODELS, MAX_PROMPT_BYTES, routeModel } from "..
 import {
   buildModelsListResponse,
   buildPromptText,
+  buildPromptWithDedupKey,
+  canonicalTranscriptKey,
   executeProtocolRequest,
   parseAnthropicRequest,
   parseChatRequest,
@@ -13,6 +15,7 @@ import {
   parseTimeoutHeader,
   splitUtf16Safe,
 } from "../lib/translator.mjs"
+import { TaskDedup } from "../lib/slot-pool.mjs"
 
 test("model catalog exposes all 21 models and routing parity matches every suffix and conflict rule", () => {
   assert.equal(DEFAULT_MODELS.length, 21)
@@ -740,4 +743,252 @@ test("P1-06 & P2-02: -chat rejects low/medium/default/empty effort with 400; emp
   for (const bad of ["0", "000", "-1", "1.5", "abc", "", "   ", "+5", "1e2", "10, 20", ["10", "20"]]) {
     assert.throws(() => parseTimeoutHeader(bad, 600), { tag: "GW_INVALID_REQUEST", httpStatus: 400 }, `expected 400 for ${JSON.stringify(bad)}`)
   }
+})
+
+test("R2-P1-01: buildPromptWithDedupKey computes stable canonical dedupKey BEFORE randomized nonce framing", async () => {
+  // 1. Multi-turn /raw/ transcript: fresh random nonces every call, IDENTICAL canonical dedupKey
+  const multiRaw = parseChatRequest(
+    {
+      model: "gemini-4-carbon-task",
+      messages: [
+        { role: "system", content: "KEEP" },
+        { role: "user", content: "a" },
+        { role: "assistant", content: "b" },
+        { role: "user", content: "c" },
+      ],
+    },
+    { rawMode: true },
+  )
+  const expectedKey = canonicalTranscriptKey([
+    { role: "system", text: "KEEP" },
+    { role: "user", text: "a" },
+    { role: "assistant", text: "b" },
+    { role: "user", text: "c" },
+  ])
+  const a = buildPromptWithDedupKey(multiRaw, { rawMode: true })
+  const b = buildPromptWithDedupKey(multiRaw, { rawMode: true })
+  assert.equal(a.dedupKey, expectedKey)
+  assert.equal(b.dedupKey, expectedKey)
+  assert.notEqual(a.prompt, b.prompt, "wire prompt MUST still carry fresh random nonces")
+  assert.match(a.prompt, /<<<GW_MSG_[0-9a-f]{16} role=system>>>\nKEEP\n<<<GW_END_[0-9a-f]{16}>>>/)
+
+  // 2. Single-user passthrough (standard and /raw/) produces sha256(verbatim)
+  const singleStd = parseChatRequest({
+    model: "gemini-4-carbon-task",
+    messages: [{ role: "user", content: "verbatim single" }],
+  })
+  const singleRaw = parseChatRequest(
+    {
+      model: "gemini-4-carbon-task",
+      messages: [
+        { role: "system", content: "HARNESS_BOILERPLATE" },
+        { role: "user", content: "verbatim single" },
+      ],
+    },
+    { rawMode: true },
+  )
+  const s1 = buildPromptWithDedupKey(singleStd)
+  const s2 = buildPromptWithDedupKey(singleRaw, { rawMode: true })
+  assert.equal(s1.prompt, "verbatim single")
+  assert.equal(s2.prompt, "verbatim single")
+  assert.equal(s1.dedupKey, s2.dedupKey)
+  assert.match(s1.dedupKey, /^[0-9a-f]{64}$/)
+
+  // 3. Property invariant: 30 randomized multi-turn transcripts produce identical dedupKey across
+  //    repeated builds despite random nonces, and distinct dedupKey on any content/role/whitespace mutation
+  for (let i = 0; i < 30; i++) {
+    const baseMsgs = [
+      { role: "system", content: `  SYS_${i}\n` },
+      { role: "user", content: `u1_${i}` },
+      { role: "assistant", content: `a1_${i}` },
+      { role: "user", content: `u2_${i}` },
+    ]
+    const p1 = buildPromptWithDedupKey(parseChatRequest({ model: "gemini-4-carbon-task", messages: baseMsgs }, { rawMode: i % 2 === 0 }))
+    const p2 = buildPromptWithDedupKey(parseChatRequest({ model: "gemini-4-carbon-task", messages: baseMsgs }, { rawMode: i % 2 === 0 }))
+    assert.equal(p1.dedupKey, p2.dedupKey)
+    assert.notEqual(p1.prompt, p2.prompt)
+
+    const mutatedText = buildPromptWithDedupKey(
+      parseChatRequest(
+        {
+          model: "gemini-4-carbon-task",
+          messages: [baseMsgs[0], baseMsgs[1], baseMsgs[2], { role: "user", content: `u2_${i}!` }],
+        },
+        { rawMode: i % 2 === 0 },
+      ),
+    )
+    assert.notEqual(mutatedText.dedupKey, p1.dedupKey)
+
+    const mutatedWhitespace = buildPromptWithDedupKey(
+      parseChatRequest(
+        {
+          model: "gemini-4-carbon-task",
+          messages: [{ role: "system", content: `SYS_${i}` }, baseMsgs[1], baseMsgs[2], baseMsgs[3]],
+        },
+        { rawMode: i % 2 === 0 },
+      ),
+    )
+    assert.notEqual(mutatedWhitespace.dedupKey, p1.dedupKey)
+  }
+
+  // 4. executeProtocolRequest coalesces concurrent + immediate retry on multi-turn task via dedupKey
+  const dedup = new TaskDedup({ windowSec: 30 })
+  let calls = 0
+  let release = null
+  const seenPrompts = []
+  const driver = {
+    async runPrompt(prompt, opts) {
+      calls += 1
+      seenPrompts.push(prompt)
+      await new Promise((resolve) => {
+        release = resolve
+      })
+      return { text: '{"ok":true}', model: opts.model, effort: opts.effort, mode: opts.mode, usage: null }
+    },
+  }
+  const reqA = executeProtocolRequest(multiRaw, driver, { taskDedup: dedup, expectJsonObject: false })
+  const reqB = executeProtocolRequest(multiRaw, driver, { taskDedup: dedup, expectJsonObject: true })
+  while (!release) await new Promise((r) => setTimeout(r, 5))
+  release()
+  const [resA, resB] = await Promise.all([reqA, reqB])
+  assert.equal(resA.status, 200)
+  assert.equal(resB.status, 200)
+  assert.equal(calls, 1)
+  // Immediate retry hits cache -> still 1 execution
+  const resC = await executeProtocolRequest(multiRaw, driver, { taskDedup: dedup, expectJsonObject: true })
+  assert.equal(resC.status, 200)
+  assert.equal(calls, 1)
+  assert.match(seenPrompts[0], /<<<GW_MSG_[0-9a-f]{16} role=system>>>\nKEEP\n<<<GW_END_[0-9a-f]{16}>>>/)
+})
+
+test("R2-P1-02: lossless multi-turn role & whitespace preservation (no silent empty assistant drop; Anthropic system verbatim)", async () => {
+  let driverCalled = false
+  const guardDriver = {
+    async runPrompt() {
+      driverCalled = true
+      throw new Error("driver must NOT be called for empty non-system turns")
+    },
+  }
+
+  // 1. Chat /raw/ with empty or whitespace assistant MUST NOT silently strip assistant and drop KEEP!
+  for (const emptyContent of ["", "   \n\t  ", null]) {
+    for (const rawMode of [true, false]) {
+      const parsed = parseChatRequest(
+        {
+          model: "gemini-4-carbon-task",
+          messages: [
+            { role: "system", content: "KEEP" },
+            { role: "user", content: "a" },
+            { role: "assistant", content: emptyContent },
+          ],
+        },
+        { rawMode },
+      )
+      assert.throws(() => buildPromptText(parsed, { rawMode }), { tag: "GW_INVALID_REQUEST", httpStatus: 400 })
+      const res = await executeProtocolRequest(parsed, guardDriver)
+      assert.equal(res.status, 400)
+      assert.equal(res.headers.get("X-GW-Error-Tag"), "GW_INVALID_REQUEST")
+    }
+  }
+
+  // 2. Responses, Anthropic, and Gemini /raw/ with empty assistant/model turns also fail closed 400
+  const crossProtocolEmptyCases = [
+    parseResponsesRequest(
+      {
+        model: "gemini-4-carbon-task",
+        instructions: "KEEP",
+        input: [
+          { role: "user", content: "a" },
+          { role: "assistant", content: "" },
+        ],
+      },
+      { rawMode: true },
+    ),
+    parseAnthropicRequest(
+      {
+        model: "gemini-4-carbon-task",
+        system: "KEEP",
+        messages: [
+          { role: "user", content: "a" },
+          { role: "assistant", content: "" },
+        ],
+      },
+      { rawMode: true },
+    ),
+    parseGeminiRequest(
+      {
+        systemInstruction: { parts: [{ text: "KEEP" }] },
+        contents: [
+          { role: "user", parts: [{ text: "a" }] },
+          { role: "model", parts: [{ text: "" }] },
+        ],
+      },
+      "gemini-4-carbon-task",
+      { rawMode: true, stream: false },
+    ),
+  ]
+  for (const parsed of crossProtocolEmptyCases) {
+    const res = await executeProtocolRequest(parsed, guardDriver)
+    assert.equal(res.status, 400, `expected 400 for empty assistant in ${parsed.protocol}`)
+    assert.equal(res.headers.get("X-GW-Error-Tag"), "GW_INVALID_REQUEST")
+  }
+  assert.equal(driverCalled, false)
+
+  // 3. Intentional tool-only assistant message (content: null + tool_calls) stays valid and preserves KEEP
+  const toolOnlyAssistant = parseChatRequest(
+    {
+      model: "gemini-4-carbon-task",
+      messages: [
+        { role: "system", content: "KEEP" },
+        { role: "user", content: "check file" },
+        {
+          role: "assistant",
+          content: null,
+          tool_calls: [{ id: "call_42", function: { name: "read_file", arguments: '{"path":"a.txt"}' } }],
+        },
+        { role: "tool", tool_call_id: "call_42", content: "contents" },
+      ],
+    },
+    { rawMode: true },
+  )
+  const toolFramed = buildPromptText(toolOnlyAssistant, { rawMode: true })
+  assert.ok(toolFramed.includes("role=system>>>\nKEEP\n"))
+  assert.ok(toolFramed.includes('<client_tool_call id="call_42" name="read_file">{"path":"a.txt"}</client_tool_call>'))
+  assert.ok(toolFramed.includes('<client_tool_result id="call_42">contents</client_tool_result>'))
+
+  // 4. Anthropic multi-turn preserves exact whitespace in `system: "  KEEP\n"` WITHOUT `.trim()`
+  const anthStr = parseAnthropicRequest(
+    {
+      model: "gemini-4-carbon-task",
+      system: "  KEEP\n",
+      messages: [
+        { role: "user", content: "a" },
+        { role: "assistant", content: "b" },
+        { role: "user", content: "c" },
+      ],
+    },
+    { rawMode: true },
+  )
+  assert.equal(anthStr.system, "  KEEP\n")
+  assert.equal(anthStr.messages[0].text, "  KEEP\n")
+  const anthStrFramed = buildPromptText(anthStr, { rawMode: true })
+  assert.match(anthStrFramed, /<<<GW_MSG_([0-9a-f]{16}) role=system>>>\n  KEEP\n\n<<<GW_END_\1>>>/)
+
+  // Content-block array form of Anthropic system also preserves exact `"  KEEP\n"`
+  const anthBlocks = parseAnthropicRequest(
+    {
+      model: "gemini-4-carbon-task",
+      system: [{ type: "text", text: "  KEEP\n" }],
+      messages: [
+        { role: "user", content: "a" },
+        { role: "assistant", content: "b" },
+        { role: "user", content: "c" },
+      ],
+    },
+    { rawMode: false },
+  )
+  assert.equal(anthBlocks.system, "  KEEP\n")
+  assert.equal(anthBlocks.messages[0].text, "  KEEP\n")
+  const anthBlocksFramed = buildPromptText(anthBlocks)
+  assert.match(anthBlocksFramed, /<<<GW_MSG_([0-9a-f]{16}) role=system>>>\n  KEEP\n\n<<<GW_END_\1>>>/)
 })
