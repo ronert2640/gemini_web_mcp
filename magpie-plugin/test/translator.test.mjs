@@ -10,6 +10,8 @@ import {
   parseExpectJsonHeader,
   parseGeminiRequest,
   parseResponsesRequest,
+  parseTimeoutHeader,
+  splitUtf16Safe,
 } from "../lib/translator.mjs"
 
 test("model catalog exposes all 21 models and routing parity matches every suffix and conflict rule", () => {
@@ -405,10 +407,337 @@ test("property test: random-nonce multi-turn framing isolates injected markers a
     assert.ok(m)
     const nonce = m[1]
     assert.notEqual(nonce, fakeNonce)
-    assert.equal(framed.includes("HARNESS_BOILERPLATE"), i % 2 !== 0)
-    // Exact open/close delimiter count matches number of records (no injected delimiter matches nonce)
-    const expectedBlocks = i % 2 === 0 ? 3 : 4
+    assert.equal(framed.includes("HARNESS_BOILERPLATE"), true)
+    // Exact open/close delimiter count matches number of records (both standard and /raw/ multi-turn preserve system)
+    const expectedBlocks = 4
     assert.equal(framed.split(`<<<GW_MSG_${nonce} `).length - 1, expectedBlocks)
     assert.equal(framed.split(`<<<GW_END_${nonce}>>>`).length - 1, expectedBlocks)
+  }
+})
+
+test("P1-04: /raw/ strips system/developer ONLY for single-user passthrough and preserves system + all roles/order verbatim on multi-turn", () => {
+  // Chat multi-turn on /raw/ preserves `system: KEEP`, `user: a`, `assistant: b`, `user: c` in exact order
+  const chatMultiRaw = parseChatRequest(
+    {
+      model: "gemini-4-carbon-task",
+      messages: [
+        { role: "system", content: "KEEP" },
+        { role: "user", content: "a" },
+        { role: "assistant", content: "b" },
+        { role: "user", content: "c" },
+      ],
+    },
+    { rawMode: true },
+  )
+  const chatFramed = buildPromptText(chatMultiRaw, { rawMode: true })
+  const m = /<<<GW_MSG_([0-9a-f]{16}) role=system>>>\nKEEP\n<<<GW_END_\1>>>/.exec(chatFramed)
+  assert.ok(m, `expected system: KEEP preserved verbatim in /raw/ multi-turn, got:\n${chatFramed}`)
+  const nonce = m[1]
+  const expectedOrder = [
+    `<<<GW_MSG_${nonce} role=system>>>\nKEEP\n<<<GW_END_${nonce}>>>`,
+    `<<<GW_MSG_${nonce} role=user>>>\na\n<<<GW_END_${nonce}>>>`,
+    `<<<GW_MSG_${nonce} role=assistant>>>\nb\n<<<GW_END_${nonce}>>>`,
+    `<<<GW_MSG_${nonce} role=user>>>\nc\n<<<GW_END_${nonce}>>>`,
+  ]
+  assert.ok(chatFramed.endsWith(expectedOrder.join("\n")))
+
+  // Chat multi-turn with interleaved developer role preserves role=developer and exact order
+  const devInterleaved = parseChatRequest(
+    {
+      model: "gemini-4-carbon-task",
+      messages: [
+        { role: "system", content: "SYS_TOP" },
+        { role: "user", content: "u1" },
+        { role: "developer", content: "DEV_MID" },
+        { role: "assistant", content: "a1" },
+        { role: "user", content: "u2" },
+      ],
+    },
+    { rawMode: true },
+  )
+  const devFramed = buildPromptText(devInterleaved, { rawMode: true })
+  const dm = /<<<GW_MSG_([0-9a-f]{16}) role=system>>>/.exec(devFramed)
+  assert.ok(dm)
+  const dn = dm[1]
+  const idxSys = devFramed.indexOf(`<<<GW_MSG_${dn} role=system>>>\nSYS_TOP`)
+  const idxU1 = devFramed.indexOf(`<<<GW_MSG_${dn} role=user>>>\nu1`)
+  const idxDev = devFramed.indexOf(`<<<GW_MSG_${dn} role=developer>>>\nDEV_MID`)
+  const idxA1 = devFramed.indexOf(`<<<GW_MSG_${dn} role=assistant>>>\na1`)
+  const idxU2 = devFramed.indexOf(`<<<GW_MSG_${dn} role=user>>>\nu2`)
+  assert.ok(idxSys >= 0 && idxSys < idxU1 && idxU1 < idxDev && idxDev < idxA1 && idxA1 < idxU2)
+
+  // Responses multi-turn on /raw/ preserves instructions + developer + user/assistant turns
+  const respMultiRaw = parseResponsesRequest(
+    {
+      model: "gemini-4-carbon-task",
+      instructions: "KEEP_INSTRUCTIONS",
+      input: [
+        { role: "user", content: "a" },
+        { role: "assistant", content: "b" },
+        { role: "user", content: "c" },
+      ],
+    },
+    { rawMode: true },
+  )
+  const respFramed = buildPromptText(respMultiRaw, { rawMode: true })
+  assert.ok(respFramed.includes("role=system>>>\nKEEP_INSTRUCTIONS\n"))
+  assert.ok(respFramed.includes("role=assistant>>>\nb\n"))
+
+  // Anthropic & Gemini multi-turn on /raw/ preserve system
+  const anthFramed = buildPromptText(
+    parseAnthropicRequest(
+      {
+        model: "gemini-4-carbon-task",
+        system: "KEEP_ANTH",
+        messages: [
+          { role: "user", content: "a" },
+          { role: "assistant", content: "b" },
+          { role: "user", content: "c" },
+        ],
+      },
+      { rawMode: true },
+    ),
+    { rawMode: true },
+  )
+  assert.ok(anthFramed.includes("role=system>>>\nKEEP_ANTH\n"))
+
+  const gemFramed = buildPromptText(
+    parseGeminiRequest(
+      {
+        systemInstruction: { parts: [{ text: "KEEP_GEM" }] },
+        contents: [
+          { role: "user", parts: [{ text: "a" }] },
+          { role: "model", parts: [{ text: "b" }] },
+          { role: "user", parts: [{ text: "c" }] },
+        ],
+      },
+      "gemini-4-carbon-task",
+      { rawMode: true, stream: false },
+    ),
+    { rawMode: true },
+  )
+  assert.ok(gemFramed.includes("role=system>>>\nKEEP_GEM\n"))
+
+  // Single-user /raw/ STILL strips system/developer boilerplate verbatim
+  const singleRaw = parseChatRequest(
+    {
+      model: "gemini-4-carbon-task",
+      messages: [
+        { role: "system", content: "DROP_SINGLE" },
+        { role: "developer", content: "DROP_DEV" },
+        { role: "user", content: "ONLY_USER" },
+      ],
+    },
+    { rawMode: true },
+  )
+  assert.equal(buildPromptText(singleRaw, { rawMode: true }), "ONLY_USER")
+})
+
+test("P1-03: /raw/ fails closed with 400 GW_INVALID_REQUEST on GW_PROMPT_REF: prefix before calling driver", async () => {
+  let driverCalled = false
+  const guardDriver = {
+    async runPrompt() {
+      driverCalled = true
+      throw new Error("driver must not be called")
+    },
+  }
+
+  const refToken = "GW_PROMPT_REF:12345678-1234-1234-1234-123456789abc:" + "a".repeat(64)
+  const cases = [
+    parseChatRequest(
+      { model: "gemini-4-carbon-task", stream: false, messages: [{ role: "user", content: refToken }] },
+      { rawMode: true },
+    ),
+    parseChatRequest(
+      { model: "gemini-4-carbon-task", stream: true, messages: [{ role: "user", content: `  ${refToken}` }] },
+      { rawMode: true },
+    ),
+    parseResponsesRequest(
+      {
+        model: "gemini-4-carbon-task",
+        stream: true,
+        input: [
+          { role: "user", content: "<environment_context><cwd>/tmp</cwd></environment_context>" },
+          { role: "user", content: "GW_PROMPT_REF:bad" },
+        ],
+      },
+      { rawMode: true },
+    ),
+    parseAnthropicRequest(
+      { model: "gemini-4-carbon-task", stream: false, messages: [{ role: "user", content: refToken }] },
+      { rawMode: true },
+    ),
+    parseGeminiRequest(
+      {
+        contents: [
+          { role: "user", parts: [{ text: `<USER_REQUEST>\n${refToken}\n</USER_REQUEST>` }] },
+        ],
+      },
+      "gemini-4-carbon-task",
+      { rawMode: true, stream: true },
+    ),
+  ]
+
+  for (const parsed of cases) {
+    const res = await executeProtocolRequest(parsed, guardDriver)
+    assert.equal(res.status, 400, `expected 400 for ${parsed.protocol}`)
+    assert.equal(res.headers.get("X-GW-Error-Tag"), "GW_INVALID_REQUEST")
+  }
+  assert.equal(driverCalled, false)
+})
+
+test('P1-05: surrogate-safe SSE chunking keeps "a".repeat(511) + "🙂" 100% isWellFormed() across Chat, Responses, and Anthropic', async () => {
+  const counterexample = "a".repeat(511) + "🙂"
+  const chunks = splitUtf16Safe(counterexample, 512)
+  assert.deepEqual(chunks, ["a".repeat(511), "🙂"])
+  assert.equal(chunks.join(""), counterexample)
+  assert.ok(chunks.every((c) => c.isWellFormed()))
+
+  const testPayloads = [
+    counterexample,
+    "a".repeat(511) + "🙂" + "b".repeat(510) + "🚀" + "c".repeat(511) + "𠀀",
+    "a" + "🙂".repeat(300),
+    "🙂".repeat(300),
+  ]
+
+  for (const textPayload of testPayloads) {
+    const driver = {
+      async runPrompt(_prompt, opts) {
+        return { text: textPayload, model: opts.model, effort: opts.effort, mode: opts.mode, slot: 1, usage: null }
+      },
+    }
+
+    // 1. Chat SSE
+    const chatRes = await executeProtocolRequest(
+      parseChatRequest({ model: "gemini-4-carbon-chat", stream: true, messages: [{ role: "user", content: "q" }] }),
+      driver,
+      { heartbeatMs: 0 },
+    )
+    const chatSse = await chatRes.text()
+    assert.equal(chatSse.isWellFormed(), true)
+    let chatJoined = ""
+    for (const block of chatSse.split("\n\n").filter(Boolean)) {
+      assert.equal(block.isWellFormed(), true)
+      if (!block.startsWith("data: ") || block === "data: [DONE]") continue
+      const obj = JSON.parse(block.slice("data: ".length))
+      const c = obj.choices?.[0]?.delta?.content
+      if (typeof c === "string") {
+        assert.equal(c.isWellFormed(), true)
+        chatJoined += c
+      }
+    }
+    assert.equal(chatJoined, textPayload)
+
+    // 2. Responses SSE
+    const respRes = await executeProtocolRequest(
+      parseResponsesRequest({ model: "gemini-4-carbon-chat", stream: true, input: "q" }),
+      driver,
+      { heartbeatMs: 0 },
+    )
+    const respSse = await respRes.text()
+    assert.equal(respSse.isWellFormed(), true)
+    let respJoined = ""
+    for (const block of respSse.split("\n\n").filter(Boolean)) {
+      assert.equal(block.isWellFormed(), true)
+      const dataLine = block.split("\n").find((l) => l.startsWith("data: "))
+      if (!dataLine) continue
+      const obj = JSON.parse(dataLine.slice("data: ".length))
+      if (obj.type === "response.output_text.delta") {
+        assert.equal(obj.delta.isWellFormed(), true)
+        respJoined += obj.delta
+      }
+    }
+    assert.equal(respJoined, textPayload)
+
+    // 3. Anthropic SSE
+    const anthRes = await executeProtocolRequest(
+      parseAnthropicRequest({ model: "gemini-4-carbon-chat", stream: true, messages: [{ role: "user", content: "q" }] }),
+      driver,
+      { heartbeatMs: 0 },
+    )
+    const anthSse = await anthRes.text()
+    assert.equal(anthSse.isWellFormed(), true)
+    let anthJoined = ""
+    for (const block of anthSse.split("\n\n").filter(Boolean)) {
+      assert.equal(block.isWellFormed(), true)
+      const dataLine = block.split("\n").find((l) => l.startsWith("data: "))
+      if (!dataLine) continue
+      const obj = JSON.parse(dataLine.slice("data: ".length))
+      if (obj.type === "content_block_delta" && obj.delta?.type === "text_delta") {
+        assert.equal(obj.delta.text.isWellFormed(), true)
+        anthJoined += obj.delta.text
+      }
+    }
+    assert.equal(anthJoined, textPayload)
+  }
+})
+
+test("P1-06 & P2-02: -chat rejects low/medium/default/empty effort with 400; empty effort rejected; X-GW-Timeout-Sec strictly validated and clamped", () => {
+  for (const base of BASE_MODEL_IDS) {
+    // -chat defaults to high and accepts explicit high, rejects low/medium/default/empty
+    assert.deepEqual(routeModel(`${base}-chat`), {
+      model: base,
+      mode: "chat",
+      effort: "high",
+      requestedModel: `${base}-chat`,
+    })
+    assert.deepEqual(routeModel(`${base}-chat`, { effort: "high" }), {
+      model: base,
+      mode: "chat",
+      effort: "high",
+      requestedModel: `${base}-chat`,
+    })
+    assert.throws(() => routeModel(`${base}-chat`, { effort: "low" }), { tag: "GW_INVALID_REQUEST", httpStatus: 400 })
+    assert.throws(() => routeModel(`${base}-chat`, { effort: "medium" }), { tag: "GW_INVALID_REQUEST", httpStatus: 400 })
+    assert.throws(() => routeModel(`${base}-chat`, { effort: "default" }), { tag: "GW_INVALID_REQUEST", httpStatus: 400 })
+    assert.throws(() => routeModel(`${base}-chat`, { effort: "" }), { tag: "GW_INVALID_REQUEST", httpStatus: 400 })
+    assert.throws(() => routeModel(base, { effort: "" }), { tag: "GW_INVALID_REQUEST", httpStatus: 400 })
+    assert.throws(() => routeModel(base, { effort: "   " }), { tag: "GW_INVALID_REQUEST", httpStatus: 400 })
+    assert.throws(() => routeModel(base, { mode: "" }), { tag: "GW_INVALID_REQUEST", httpStatus: 400 })
+  }
+
+  // Request parsers also reject explicit empty effort ""
+  assert.throws(
+    () =>
+      parseChatRequest({
+        model: "gemini-4-carbon",
+        reasoning_effort: "",
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    { tag: "GW_INVALID_REQUEST", httpStatus: 400 },
+  )
+  assert.throws(
+    () =>
+      parseResponsesRequest({
+        model: "gemini-4-carbon-chat",
+        reasoning: { effort: "low" },
+        input: "hi",
+      }),
+    { tag: "GW_INVALID_REQUEST", httpStatus: 400 },
+  )
+  assert.throws(
+    () =>
+      parseGeminiRequest(
+        {
+          generationConfig: { thinkingConfig: { thinkingLevel: "" } },
+          contents: [{ role: "user", parts: [{ text: "hi" }] }],
+        },
+        "gemini-4-carbon",
+      ),
+    { tag: "GW_INVALID_REQUEST", httpStatus: 400 },
+  )
+
+  // P2-02: X-GW-Timeout-Sec strict validation and ceiling clamp
+  assert.equal(parseTimeoutHeader(undefined, 600), 600)
+  assert.equal(parseTimeoutHeader(null, 300), 300)
+  assert.equal(parseTimeoutHeader("1", 600), 1)
+  assert.equal(parseTimeoutHeader("42", 600), 42)
+  assert.equal(parseTimeoutHeader(" 120 ", 600), 120)
+  assert.equal(parseTimeoutHeader("9999", 600), 600)
+  assert.equal(parseTimeoutHeader("500", 120, 120), 120)
+  assert.equal(parseTimeoutHeader("99999999999999999999999999", 600), 600)
+
+  for (const bad of ["0", "000", "-1", "1.5", "abc", "", "   ", "+5", "1e2", "10, 20", ["10", "20"]]) {
+    assert.throws(() => parseTimeoutHeader(bad, 600), { tag: "GW_INVALID_REQUEST", httpStatus: 400 }, `expected 400 for ${JSON.stringify(bad)}`)
   }
 })

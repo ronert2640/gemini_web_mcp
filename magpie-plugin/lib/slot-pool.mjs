@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process"
+import crypto from "node:crypto"
 import fs from "node:fs"
 import { open, readFile, stat } from "node:fs/promises"
 import path from "node:path"
@@ -9,11 +10,18 @@ import {
   DEFAULT_LOGIN_LEASE_PATH,
   DEFAULT_PACE_SEC,
   DEFAULT_SLOTS,
+  DEFAULT_TASK_DEDUP_SEC,
   MAX_SLOTS,
+  TASK_DEDUP_MAX_ENTRIES,
   makeGwmError,
   workerErrorTag,
 } from "./constants.mjs"
-import { executeRequest, resolveCdpEndpoints } from "./worker.mjs"
+import {
+  JSON_OBJECT_SENTINEL,
+  executeRequest,
+  isValidJsonObjectText,
+  resolveCdpEndpoints,
+} from "./worker.mjs"
 
 export const COOLDOWN_SEC = Object.freeze({
   GW_WEB_LIMIT: 60,
@@ -152,12 +160,224 @@ async function sleepAbortable(ms, signal) {
   }
 }
 
+function shouldCheckJsonObject(prompt, expectJsonObject) {
+  return (
+    expectJsonObject === true ||
+    (expectJsonObject !== false && String(prompt || "").endsWith(JSON_OBJECT_SENTINEL))
+  )
+}
+
+/**
+ * Short-window `mode === "task"` duplicate-retry idempotency guard keyed by `(model, sha256(prompt))`.
+ *
+ * - Coalesces concurrent identical native Task calls onto a single shared execution with waiter refcounting:
+ *   cancelling/timing out one waiter NEVER aborts the shared task while other waiters remain; the shared
+ *   task is aborted only when `waiters` drops to 0.
+ * - Enforces each waiter's own `timeoutSec` and `AbortSignal`.
+ * - Performs `expect_json_object` post-validation per waiter without spawning duplicate persistent tasks.
+ * - Bounds completed cache entries to `maxEntries` (default 256) with TTL eviction (default 30s).
+ */
+export class TaskDedup {
+  constructor({
+    windowSec = DEFAULT_TASK_DEDUP_SEC,
+    maxEntries = TASK_DEDUP_MAX_ENTRIES,
+    clock = monotonicNowMs,
+  } = {}) {
+    const w = Number(windowSec)
+    this.windowMs = Number.isFinite(w) && w > 0 ? Math.round(w * 1000) : 0
+    this.maxEntries = Math.max(1, Math.floor(Number(maxEntries) || TASK_DEDUP_MAX_ENTRIES))
+    this.clock = clock
+    this._inflight = new Map()
+    this._recent = new Map()
+  }
+
+  isEnabled() {
+    return this.windowMs > 0
+  }
+
+  cachedLen() {
+    this._prune(this.clock())
+    return this._recent.size
+  }
+
+  inflightLen() {
+    return this._inflight.size
+  }
+
+  cancelAll() {
+    for (const [key, entry] of this._inflight.entries()) {
+      this._inflight.delete(key)
+      entry.settled = true
+      entry.abortController.abort(makeGwmError("GW_CANCELLED", "Task cancelled on shutdown", 499))
+    }
+  }
+
+  _key(model, prompt) {
+    const hash = crypto.createHash("sha256").update(String(prompt || ""), "utf8").digest("hex")
+    return `${model}\0${hash}`
+  }
+
+  _prune(now) {
+    if (this.windowMs <= 0) {
+      this._recent.clear()
+      return
+    }
+    for (const [k, entry] of this._recent.entries()) {
+      if (now >= entry.expiresAtMs) {
+        this._recent.delete(k)
+      }
+    }
+  }
+
+  _storeCompleted(key, result, now) {
+    this._prune(now)
+    if (this.windowMs <= 0) return
+    this._recent.delete(key)
+    this._recent.set(key, {
+      result: { ...result },
+      expiresAtMs: now + this.windowMs,
+      validatedJson: isValidJsonObjectText(result?.text),
+    })
+    while (this._recent.size > this.maxEntries) {
+      const oldestKey = this._recent.keys().next().value
+      this._recent.delete(oldestKey)
+    }
+  }
+
+  async run({
+    model,
+    prompt,
+    timeoutSec = null,
+    taskTimeoutSec = undefined,
+    expectJsonObject = undefined,
+    signal = null,
+    onTimeout = null,
+    execute,
+  }) {
+    if (signal?.aborted) {
+      throw makeGwmError("GW_CANCELLED", "Task request cancelled", 499)
+    }
+    const requireJson = shouldCheckJsonObject(prompt, expectJsonObject)
+
+    if (!this.isEnabled()) {
+      const res = await execute(signal, timeoutSec)
+      if (requireJson && !isValidJsonObjectText(res?.text)) {
+        throw makeGwmError("GW_RESPONSE_INCOMPLETE", "Task response is not a valid JSON object", 502)
+      }
+      return res
+    }
+
+    const key = this._key(model, prompt)
+    const now = this.clock()
+    this._prune(now)
+
+    const cached = this._recent.get(key)
+    if (cached && now < cached.expiresAtMs) {
+      if (requireJson && !cached.validatedJson && !isValidJsonObjectText(cached.result?.text)) {
+        throw makeGwmError("GW_RESPONSE_INCOMPLETE", "Task response is not a valid JSON object", 502)
+      }
+      return { ...cached.result }
+    }
+
+    let entry = this._inflight.get(key)
+    if (!entry) {
+      const abortController = new AbortController()
+      const sharedTimeoutSec =
+        taskTimeoutSec !== undefined && taskTimeoutSec !== null
+          ? Math.max(Number(timeoutSec) || 0, Number(taskTimeoutSec) || 0)
+          : timeoutSec
+      entry = {
+        waiters: 0,
+        abortController,
+        settled: false,
+        promise: null,
+      }
+      this._inflight.set(key, entry)
+      const currentEntry = entry
+      currentEntry.promise = (async () => {
+        try {
+          const result = await execute(abortController.signal, sharedTimeoutSec)
+          const finishedAt = this.clock()
+          this._storeCompleted(key, result, finishedAt)
+          return result
+        } finally {
+          currentEntry.settled = true
+          if (this._inflight.get(key) === currentEntry) {
+            this._inflight.delete(key)
+          }
+        }
+      })()
+      // Prevent unhandled rejection when all waiters have already aborted/timed out.
+      currentEntry.promise.catch(() => {})
+    }
+
+    entry.waiters += 1
+    let released = false
+    const release = () => {
+      if (released) return
+      released = true
+      entry.waiters = Math.max(0, entry.waiters - 1)
+      if (entry.waiters === 0 && !entry.settled) {
+        if (this._inflight.get(key) === entry) {
+          this._inflight.delete(key)
+        }
+        entry.settled = true
+        entry.abortController.abort(makeGwmError("GW_CANCELLED", "All task dedup waiters cancelled", 499))
+      }
+    }
+
+    let waiterTimer = null
+    let onAbort = null
+    try {
+      const result = await new Promise((resolve, reject) => {
+        let done = false
+        const settle = (fn, val) => {
+          if (done) return
+          done = true
+          fn(val)
+        }
+        if (signal) {
+          onAbort = () => settle(reject, makeGwmError("GW_CANCELLED", "Task request cancelled", 499))
+          if (signal.aborted) {
+            onAbort()
+            return
+          }
+          signal.addEventListener("abort", onAbort, { once: true })
+        }
+        if (timeoutSec !== null && timeoutSec !== undefined && Number.isFinite(Number(timeoutSec))) {
+          const ms = Math.max(1, Math.round(Number(timeoutSec) * 1000))
+          waiterTimer = setTimeout(() => {
+            const timeoutErr =
+              typeof onTimeout === "function"
+                ? onTimeout()
+                : makeGwmError("GW_TIMEOUT", "Timed out waiting for deduplicated task", 504)
+            settle(reject, timeoutErr)
+          }, ms)
+        }
+        entry.promise.then(
+          (val) => settle(resolve, val),
+          (err) => settle(reject, err),
+        )
+      })
+      if (requireJson && !isValidJsonObjectText(result?.text)) {
+        throw makeGwmError("GW_RESPONSE_INCOMPLETE", "Task response is not a valid JSON object", 502)
+      }
+      return { ...result }
+    } finally {
+      if (waiterTimer) clearTimeout(waiterTimer)
+      if (signal && onAbort) signal.removeEventListener("abort", onAbort)
+      release()
+    }
+  }
+}
+
 export class CooperativeSlotPool {
   constructor({
     slots = DEFAULT_SLOTS,
     runtimeDir = null,
     lockPrefix = DEFAULT_LOCK_PREFIX,
-    loginLeasePath = DEFAULT_LOGIN_LEASE_PATH,
+    loginLeasePath = undefined,
+    loginLeaseFile = undefined,
     paceFile = null,
     paceSec = DEFAULT_PACE_SEC,
     pollMs = DEFAULT_POLL_MS,
@@ -170,6 +390,9 @@ export class CooperativeSlotPool {
     geminiUrl = null,
     selectors = null,
     workerExecutor = executeRequest,
+    taskDedup = null,
+    taskDedupWindowSec = DEFAULT_TASK_DEDUP_SEC,
+    taskDedupMaxEntries = TASK_DEDUP_MAX_ENTRIES,
   } = {}) {
     const n = Number(slots)
     if (!Number.isInteger(n) || n < 1 || n > MAX_SLOTS) {
@@ -178,7 +401,13 @@ export class CooperativeSlotPool {
     this.slots = n
     this.runtimeDir = resolveRuntimeDir(runtimeDir)
     this.lockPrefix = String(lockPrefix || DEFAULT_LOCK_PREFIX)
-    this.loginLeasePath = loginLeasePath === null ? null : String(loginLeasePath)
+    const rawLeasePath =
+      loginLeasePath !== undefined
+        ? loginLeasePath
+        : loginLeaseFile !== undefined
+          ? loginLeaseFile
+          : DEFAULT_LOGIN_LEASE_PATH
+    this.loginLeasePath = rawLeasePath === null ? null : String(rawLeasePath)
     this.paceFile =
       paceFile !== null && paceFile !== undefined
         ? String(paceFile).trim() || null
@@ -193,6 +422,13 @@ export class CooperativeSlotPool {
     this.geminiUrl = geminiUrl
     this.selectors = selectors
     this.workerExecutor = workerExecutor
+    this.taskDedup =
+      taskDedup ||
+      new TaskDedup({
+        windowSec: taskDedupWindowSec,
+        maxEntries: taskDedupMaxEntries,
+        clock: () => this.clock(),
+      })
     this._cursor = 0
     this._inProcessNextAllowedMs = 0
   }
@@ -278,18 +514,39 @@ export class CooperativeSlotPool {
 
     while (true) {
       if (signal?.aborted) throw makeGwmError("GW_CANCELLED", "Slot acquisition cancelled", 499)
+
+      // 0. Check interactive desktop login lease marker UNCONDITIONALLY before slot admission
+      //    (matching run-next.sh.example: marker alone blocks admission even without an exclusive flock).
+      if (this.isLoginLeaseActive()) {
+        const now = this.clock()
+        const limit = Math.min(deadline, leaseDeadline)
+        if (now >= limit) {
+          throw makeGwmError(
+            "GW_BROWSER_UNAVAILABLE",
+            "Browser unavailable: interactive desktop login lease is active",
+            503,
+          )
+        }
+        await sleepAbortable(Math.min(this.pollMs, Math.max(1, limit - now)), signal)
+        continue
+      }
+
       if (this.clock() >= deadline) throw makeGwmError("GW_TIMEOUT", "Timed out waiting for a free browser slot", 504)
 
       // 1. Acquire shared lock on alpha-mcp.lock.
       // If a human desktop login lease holds an exclusive lock on alpha-mcp.lock,
-      // wait patiently while /run/gemini-console/approved is active (or until timeout/abort).
+      // wait patiently until it clears (or until timeout/abort).
       const globalFh = await tryAcquireFileLock(this.globalLockPath(), {
         shared: true,
         flockBin: this.flockBin,
       })
       if (!globalFh) {
-        if (this.isLoginLeaseActive() && this.clock() >= leaseDeadline) {
-          throw makeGwmError("GW_BUSY", "Timed out waiting for exclusive desktop login lease", 429)
+        if (this.isLoginLeaseActive() && (this.clock() >= deadline || this.clock() >= leaseDeadline)) {
+          throw makeGwmError(
+            "GW_BROWSER_UNAVAILABLE",
+            "Browser unavailable: interactive desktop login lease is active",
+            503,
+          )
         }
         await sleepAbortable(this.pollMs, signal)
         continue
@@ -300,6 +557,19 @@ export class CooperativeSlotPool {
       let chosenSlot = null
       const start = this._cursor % this.slots
       try {
+        if (this.isLoginLeaseActive()) {
+          await globalFh.close().catch(() => {})
+          if (this.clock() >= deadline || this.clock() >= leaseDeadline) {
+            throw makeGwmError(
+              "GW_BROWSER_UNAVAILABLE",
+              "Browser unavailable: interactive desktop login lease is active",
+              503,
+            )
+          }
+          await sleepAbortable(this.pollMs, signal)
+          continue
+        }
+
         for (let i = 0; i < this.slots; i++) {
           const slot = ((start + i) % this.slots) + 1
           const candidate = await tryAcquireFileLock(this.slotLockPath(slot), {
@@ -329,6 +599,21 @@ export class CooperativeSlotPool {
             await sleepAbortable(this.pollMs, signal)
             continue
           }
+        }
+
+        // Final TOCTOU re-check on login lease marker before handing out slot.
+        if (this.isLoginLeaseActive()) {
+          await slotFh.close().catch(() => {})
+          await globalFh.close().catch(() => {})
+          if (this.clock() >= deadline || this.clock() >= leaseDeadline) {
+            throw makeGwmError(
+              "GW_BROWSER_UNAVAILABLE",
+              "Browser unavailable: interactive desktop login lease is active",
+              503,
+            )
+          }
+          await sleepAbortable(this.pollMs, signal)
+          continue
         }
       } catch (err) {
         await slotFh?.close().catch(() => {})
@@ -369,9 +654,65 @@ export class CooperativeSlotPool {
 
   /**
    * Execute a Gemini Web prompt through an acquired cooperative slot, enforcing
-   * a single wall-clock deadline across slot wait + worker execution.
+   * a single wall-clock deadline across slot wait + worker execution, and
+   * short-window TaskDedup coalescing for `mode === "task"`.
    */
   async runPrompt(
+    promptText,
+    {
+      model,
+      mode = "task",
+      effort = mode === "task" ? "default" : "high",
+      timeoutSec = 600,
+      taskTimeoutSec = undefined,
+      expectJsonObject = undefined,
+      signal = null,
+      skipDedup = false,
+      cdpUrl = this.cdpUrl,
+      geminiUrl = this.geminiUrl,
+      selectors = this.selectors,
+    } = {},
+  ) {
+    if (mode === "task" && !skipDedup && this.taskDedup?.isEnabled()) {
+      return this.taskDedup.run({
+        model,
+        prompt: promptText,
+        timeoutSec,
+        taskTimeoutSec,
+        expectJsonObject,
+        signal,
+        onTimeout: () =>
+          this.isLoginLeaseActive()
+            ? makeGwmError("GW_BROWSER_UNAVAILABLE", "Browser unavailable: interactive desktop login lease is active", 503)
+            : makeGwmError("GW_TIMEOUT", "Timed out waiting for deduplicated task", 504),
+        execute: (sharedSignal, sharedTimeoutSec) =>
+          this._runPromptDirect(promptText, {
+            model,
+            mode,
+            effort,
+            timeoutSec: sharedTimeoutSec,
+            expectJsonObject: false,
+            signal: sharedSignal,
+            cdpUrl,
+            geminiUrl,
+            selectors,
+          }),
+      })
+    }
+    return this._runPromptDirect(promptText, {
+      model,
+      mode,
+      effort,
+      timeoutSec,
+      expectJsonObject,
+      signal,
+      cdpUrl,
+      geminiUrl,
+      selectors,
+    })
+  }
+
+  async _runPromptDirect(
     promptText,
     {
       model,
@@ -561,7 +902,7 @@ export class CooperativeSlotPool {
       }
     }
 
-    const freeSlots = globalExclusiveLocked ? 0 : slotStatuses.filter((s) => !s.busy).length
+    const freeSlots = globalExclusiveLocked || loginLeaseActive ? 0 : slotStatuses.filter((s) => !s.busy).length
 
     return {
       cdpUrl: httpBase,

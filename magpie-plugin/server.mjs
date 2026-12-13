@@ -14,7 +14,7 @@ import {
   PROVIDER_NAME,
   makeGwmError,
 } from "./lib/constants.mjs"
-import { CooperativeSlotPool } from "./lib/slot-pool.mjs"
+import { CooperativeSlotPool, TaskDedup } from "./lib/slot-pool.mjs"
 import { StateStore, maskSecret } from "./lib/store.mjs"
 import {
   buildModelsListResponse,
@@ -174,6 +174,7 @@ export async function startServer({
   loginLeasePath = undefined,
   dataDir = null,
   driver = null,
+  taskDedupWindowSec = undefined,
   fetchImpl = globalThis.fetch,
   heartbeatMs = undefined,
   silentOnBusy = false,
@@ -206,7 +207,13 @@ export async function startServer({
       runtimeDir,
       paceFile,
       ...(loginLeasePath !== undefined ? { loginLeasePath } : {}),
+      ...(taskDedupWindowSec !== undefined ? { taskDedupWindowSec } : {}),
     })
+
+  const taskDedup =
+    activePool?.taskDedup instanceof TaskDedup
+      ? activePool.taskDedup
+      : new TaskDedup(taskDedupWindowSec !== undefined ? { windowSec: taskDedupWindowSec } : {})
 
   const syncPoolSettings = (state) => {
     if (driver) return
@@ -539,6 +546,7 @@ export async function startServer({
       const state = store.get()
       let parsed
       let hdrExpectJson
+      let reqTimeoutSec
       try {
         if (route.protocol === "anthropic") {
           parsed = parseAnthropicRequest(body, { defaultMode: state.defaultMode, rawMode: route.rawMode })
@@ -554,6 +562,7 @@ export async function startServer({
           parsed = parseChatRequest(body, { defaultMode: state.defaultMode, rawMode: route.rawMode })
         }
         hdrExpectJson = parseExpectJsonHeader(req.headers["x-gw-expect-json"])
+        reqTimeoutSec = parseTimeoutHeader(req.headers["x-gw-timeout-sec"], state.timeoutSec, state.timeoutSec)
       } catch (err) {
         const errRes = buildProtocolErrorResponse(route.protocol, err, parsed)
         await pipeWebResponse(res, errRes, cors)
@@ -566,13 +575,14 @@ export async function startServer({
       })
 
       const expectJsonObject = hdrExpectJson !== undefined ? hdrExpectJson : parsed.expectJsonObject
-      const reqTimeoutSec = parseTimeoutHeader(req.headers["x-gw-timeout-sec"], state.timeoutSec)
 
       const started = Date.now()
       try {
         const webRes = await executeProtocolRequest(parsed, activePool, {
           toolBridge: state.toolBridge,
           timeoutSec: reqTimeoutSec,
+          taskTimeoutSec: state.timeoutSec,
+          taskDedup,
           expectJsonObject,
           heartbeatMs,
           signal: ac.signal,
@@ -648,6 +658,7 @@ export async function startServer({
   }
 
   const stop = async () => {
+    taskDedup.cancelAll()
     if (listening) {
       listening = false
       server.closeIdleConnections?.()

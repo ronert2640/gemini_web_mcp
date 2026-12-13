@@ -5,6 +5,7 @@ import {
   DEFAULT_TIMEOUT_SEC,
   MAX_PROMPT_BYTES,
   MAX_TIMEOUT_SEC,
+  PROMPT_REF_PREFIX,
   SSE_HEARTBEAT_MS,
   httpStatusForTag,
   makeGwmError,
@@ -75,76 +76,132 @@ export function generateSafeNonce(texts) {
   }
 }
 
-function validateBuiltPrompt(out) {
+function validateBuiltPrompt(out, { rawMode = false } = {}) {
   if (typeof out !== "string" || !out.trim()) {
     throw makeGwmError("GW_INVALID_REQUEST", "Prompt must be non-empty", 400)
   }
   if (Buffer.byteLength(out, "utf8") > MAX_PROMPT_BYTES) {
     throw makeGwmError("GW_LIMIT", `Prompt exceeded ${MAX_PROMPT_BYTES} bytes`, 413)
   }
+  if (rawMode && out.trimStart().startsWith(PROMPT_REF_PREFIX)) {
+    throw makeGwmError(
+      "GW_INVALID_REQUEST",
+      `${PROMPT_REF_PREFIX} sidecar prompt references are not enabled on this gateway`,
+      400,
+    )
+  }
   return out
 }
 
 /**
+ * Split a string into UTF-16 chunks of at most `maxUnits` code units without
+ * ever bisecting a UTF-16 surrogate pair (high surrogate 0xD800..0xDBFF +
+ * low surrogate 0xDC00..0xDFFF). Every chunk preserves `isWellFormed()`.
+ */
+export function splitUtf16Safe(text, maxUnits = 512) {
+  const s = String(text ?? "")
+  if (!s) return []
+  const limit = Math.max(2, Math.floor(Number(maxUnits) || 512))
+  const chunks = []
+  let offset = 0
+  while (offset < s.length) {
+    let end = Math.min(offset + limit, s.length)
+    if (end < s.length) {
+      const lastCode = s.charCodeAt(end - 1)
+      const nextCode = s.charCodeAt(end)
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+        end -= 1
+      }
+    }
+    if (end <= offset) {
+      end = Math.min(offset + 2, s.length)
+    }
+    chunks.push(s.slice(offset, end))
+    offset = end
+  }
+  return chunks
+}
+
+/**
  * Frame conversation turns into a single prompt string:
- * - On `/raw/*`: strips harness system boilerplate, Codex synthetic environment blocks
- *   (on `/raw/v1/responses`), and AGY `<USER_REQUEST>` wrappers (on `/raw/v1beta/models/...`),
- *   passing a single user turn byte-for-byte verbatim (zero escaping, zero bloat).
+ * - On `/raw/*`: strips harness system/developer boilerplate ONLY when eligible for
+ *   single-user-turn passthrough (including stripping Codex synthetic environment blocks
+ *   on `/raw/v1/responses` and AGY `<USER_REQUEST>` wrappers on `/raw/v1beta/models/...`),
+ *   passing that single user turn byte-for-byte verbatim (zero escaping, zero bloat).
+ * - Multi-turn `/raw/*` transcripts preserve `system`/`developer` and all roles/order
+ *   verbatim inside random-nonce delimiter blocks.
  * - On standard routes: a single user turn with no system prompt and no tool bridge
  *   is also passed byte-for-byte verbatim.
  * - Multi-turn transcripts (or system + turns) use random-nonce delimiter blocks:
  *   `<<<GW_MSG_{nonce} role=...>>>\n{raw}\n<<<GW_END_{nonce}>>>`
  *   preserving prompt-injection isolation with zero JSON-escaping overhead.
- * - Validates non-empty user turn and `<= MAX_PROMPT_BYTES` before streaming or slot acquisition.
+ * - Validates non-empty user turn, `<= MAX_PROMPT_BYTES`, and fails closed on
+ *   reserved `GW_PROMPT_REF:` tokens on `/raw/` before streaming or slot acquisition.
  */
 export function buildPromptText(parsed, { toolBridge = false, rawMode = false } = {}) {
   const effectiveRaw = Boolean(rawMode || parsed.rawMode)
   const useTools = Boolean(!effectiveRaw && toolBridge && parsed.tools.length > 0 && parsed.toolChoice !== "none")
   const rawTurns = Array.isArray(parsed.turns) ? parsed.turns : []
+  const orderedMessages = Array.isArray(parsed.messages)
+    ? parsed.messages.slice()
+    : [...(parsed.system ? [{ role: "system", text: parsed.system }] : []), ...rawTurns]
 
-  if (rawTurns.length === 0) {
+  const nonSystem = orderedMessages.filter((m) => m.role !== "system" && m.role !== "developer")
+  if (nonSystem.length === 0) {
     throw makeGwmError("GW_INVALID_REQUEST", "Request must contain at least one message", 400)
   }
 
-  let turns = rawTurns.slice()
-  if (effectiveRaw && parsed.protocol === "responses" && turns.length >= 2 && turns.every((t) => t.role === "user")) {
-    while (turns.length > 1 && CODEX_ENV_BLOCK_RE.test(turns[0].text)) {
-      turns.shift()
+  let rawCandidates = nonSystem.slice()
+  if (
+    effectiveRaw &&
+    parsed.protocol === "responses" &&
+    rawCandidates.length >= 2 &&
+    rawCandidates.every((t) => t.role === "user")
+  ) {
+    while (rawCandidates.length > 1 && CODEX_ENV_BLOCK_RE.test(rawCandidates[0].text)) {
+      rawCandidates.shift()
     }
   }
 
-  const hasNonEmptyUserTurn = turns.some((t) => t.role === "user" && String(t.text ?? "").trim().length > 0)
+  const hasNonEmptyUserTurn = rawCandidates.some(
+    (t) => t.role === "user" && String(t.text ?? "").trim().length > 0,
+  )
   if (!hasNonEmptyUserTurn) {
     throw makeGwmError("GW_INVALID_REQUEST", "Request must contain a non-empty user message", 400)
   }
 
-  // `/raw/` single-user passthrough: strip harness system boilerplate and forward verbatim.
-  if (effectiveRaw && turns.length === 1 && turns[0].role === "user") {
-    let content = turns[0].text
+  // `/raw/` single-user passthrough: strip harness system/developer boilerplate ONLY when
+  // the request resolves to a single user turn, and forward that user turn verbatim.
+  if (effectiveRaw && rawCandidates.length === 1 && rawCandidates[0].role === "user") {
+    let content = rawCandidates[0].text
     if (parsed.protocol === "gemini") {
       const match = AGY_USER_WRAPPER_RE.exec(content)
       if (match && match[1].trim()) {
         content = match[1]
       }
     }
-    return validateBuiltPrompt(content)
+    return validateBuiltPrompt(content, { rawMode: true })
   }
 
-  // Standard single-user turn with no system prompt and no tool bridge: verbatim passthrough.
-  if (!parsed.system && !useTools && turns.length === 1 && turns[0].role === "user") {
-    return validateBuiltPrompt(turns[0].text)
+  // Standard single-user turn with no system/developer prompt and no tool bridge: verbatim passthrough.
+  if (!useTools && orderedMessages.length === 1 && orderedMessages[0].role === "user") {
+    return validateBuiltPrompt(orderedMessages[0].text, { rawMode: effectiveRaw })
   }
 
-  const records = []
-  if (parsed.system && !effectiveRaw) {
-    records.push({ role: "system", text: parsed.system })
-  }
+  // Multi-turn (including `/raw/` multi-turn) or system + turn: preserve ALL roles and exact order verbatim.
+  const records = orderedMessages.map((m) => ({ role: m.role, text: m.text }))
   if (useTools) {
     const toolDoc = buildToolBridgeInstruction(parsed.tools, parsed.toolChoice)
-    if (toolDoc) records.push({ role: "system", text: toolDoc })
-  }
-  for (const t of turns) {
-    records.push({ role: t.role, text: t.text })
+    if (toolDoc) {
+      let insertAt = 0
+      while (
+        insertAt < records.length &&
+        (records[insertAt].role === "system" || records[insertAt].role === "developer")
+      ) {
+        insertAt += 1
+      }
+      records.splice(insertAt, 0, { role: "system", text: toolDoc })
+    }
   }
 
   const nonce = generateSafeNonce(records.map((r) => r.text))
@@ -153,6 +210,7 @@ export function buildPromptText(parsed, { toolBridge = false, rawMode = false } 
   )
   return validateBuiltPrompt(
     `Continue the conversation represented by these delimited message blocks.\n${blocks.join("\n")}`,
+    { rawMode: effectiveRaw },
   )
 }
 
@@ -170,17 +228,23 @@ export function parseChatRequest(body = {}, { defaultMode = DEFAULT_MODE, rawMod
   const messages = Array.isArray(body.messages) ? body.messages : []
   const systemParts = []
   const turns = []
+  const orderedMessages = []
 
   for (const m of messages) {
     if (!m || typeof m !== "object") continue
     const role = String(m.role || "user").toLowerCase()
     if (role === "system" || role === "developer") {
       const txt = flattenContent(m.content)
-      if (txt.trim()) systemParts.push(txt)
+      if (txt.trim()) {
+        systemParts.push(txt)
+        orderedMessages.push({ role, text: txt })
+      }
     } else if (role === "tool") {
       const id = m.tool_call_id || "call_1"
       const txt = flattenContent(m.content)
-      turns.push({ role: "tool", text: `<client_tool_result id="${id}">${txt}</client_tool_result>` })
+      const rec = { role: "tool", text: `<client_tool_result id="${id}">${txt}</client_tool_result>` }
+      turns.push(rec)
+      orderedMessages.push(rec)
     } else if (role === "assistant") {
       const chunks = []
       const txt = flattenContent(m.content)
@@ -193,9 +257,15 @@ export function parseChatRequest(body = {}, { defaultMode = DEFAULT_MODE, rawMod
           )
         }
       }
-      if (chunks.length) turns.push({ role: "assistant", text: chunks.join("\n") })
+      if (chunks.length) {
+        const rec = { role: "assistant", text: chunks.join("\n") }
+        turns.push(rec)
+        orderedMessages.push(rec)
+      }
     } else {
-      turns.push({ role: "user", text: flattenContent(m.content) })
+      const rec = { role: "user", text: flattenContent(m.content) }
+      turns.push(rec)
+      orderedMessages.push(rec)
     }
   }
 
@@ -206,6 +276,7 @@ export function parseChatRequest(body = {}, { defaultMode = DEFAULT_MODE, rawMod
     stream,
     system: systemParts.join("\n\n"),
     turns,
+    messages: orderedMessages,
     tools,
     toolChoice: body.tool_choice ?? null,
     expectJsonObject: parseBodyExpectJson(body.expect_json_object),
@@ -225,33 +296,46 @@ export function parseResponsesRequest(body = {}, { defaultMode = DEFAULT_MODE, r
   const stream = Boolean(body.stream)
   const tools = normalizeTools(body.tools)
   const systemParts = []
+  const orderedMessages = []
   if (typeof body.instructions === "string" && body.instructions.trim()) {
     systemParts.push(body.instructions)
+    orderedMessages.push({ role: "system", text: body.instructions })
   }
   const turns = []
 
   if (typeof body.input === "string") {
-    turns.push({ role: "user", text: body.input })
+    const rec = { role: "user", text: body.input }
+    turns.push(rec)
+    orderedMessages.push(rec)
   } else if (Array.isArray(body.input)) {
     for (const item of body.input) {
       if (!item || typeof item !== "object") continue
       if (item.type === "function_call_output") {
-        turns.push({
+        const rec = {
           role: "tool",
           text: `<client_tool_result id="${item.call_id || "call_1"}">${String(item.output ?? "")}</client_tool_result>`,
-        })
+        }
+        turns.push(rec)
+        orderedMessages.push(rec)
       } else if (item.type === "function_call") {
-        turns.push({
+        const rec = {
           role: "assistant",
           text: `<client_tool_call id="${item.call_id || "call_1"}" name="${item.name || "tool"}">${String(item.arguments || "{}")}</client_tool_call>`,
-        })
+        }
+        turns.push(rec)
+        orderedMessages.push(rec)
       } else {
         const role = String(item.role || "user").toLowerCase()
         const txt = flattenContent(item.content)
         if (role === "system" || role === "developer") {
-          if (txt.trim()) systemParts.push(txt)
+          if (txt.trim()) {
+            systemParts.push(txt)
+            orderedMessages.push({ role, text: txt })
+          }
         } else {
-          turns.push({ role, text: txt })
+          const rec = { role, text: txt }
+          turns.push(rec)
+          orderedMessages.push(rec)
         }
       }
     }
@@ -264,6 +348,7 @@ export function parseResponsesRequest(body = {}, { defaultMode = DEFAULT_MODE, r
     stream,
     system: systemParts.join("\n\n"),
     turns,
+    messages: orderedMessages,
     tools,
     toolChoice: body.tool_choice ?? null,
     expectJsonObject: parseBodyExpectJson(body.expect_json_object),
@@ -282,13 +367,19 @@ export function parseAnthropicRequest(body = {}, { defaultMode = DEFAULT_MODE, r
   const stream = Boolean(body.stream)
   const tools = normalizeTools(body.tools)
   const system = typeof body.system === "string" ? body.system : flattenContent(body.system)
+  const orderedMessages = []
+  if (system.trim()) {
+    orderedMessages.push({ role: "system", text: system.trim() })
+  }
   const turns = []
   const messages = Array.isArray(body.messages) ? body.messages : []
 
   for (const m of messages) {
     if (!m || typeof m !== "object") continue
     const role = String(m.role || "user").toLowerCase()
-    turns.push({ role, text: flattenContent(m.content) })
+    const rec = { role, text: flattenContent(m.content) }
+    turns.push(rec)
+    orderedMessages.push(rec)
   }
 
   return {
@@ -298,6 +389,7 @@ export function parseAnthropicRequest(body = {}, { defaultMode = DEFAULT_MODE, r
     stream,
     system: system.trim(),
     turns,
+    messages: orderedMessages,
     tools,
     toolChoice: body.tool_choice ?? null,
     expectJsonObject: parseBodyExpectJson(body.expect_json_object),
@@ -320,9 +412,13 @@ export function parseGeminiRequest(
     defaultMode,
   })
   const systemParts = []
+  const orderedMessages = []
   if (body.systemInstruction && typeof body.systemInstruction === "object") {
     const sysText = flattenContent(body.systemInstruction.parts)
-    if (sysText.trim()) systemParts.push(sysText)
+    if (sysText.trim()) {
+      systemParts.push(sysText)
+      orderedMessages.push({ role: "system", text: sysText })
+    }
   }
   const turns = []
   const contents = Array.isArray(body.contents) ? body.contents : []
@@ -330,7 +426,9 @@ export function parseGeminiRequest(
     if (!item || typeof item !== "object") continue
     const rawRole = String(item.role || "user").toLowerCase()
     const role = rawRole === "model" ? "assistant" : "user"
-    turns.push({ role, text: flattenContent(item.parts) })
+    const rec = { role, text: flattenContent(item.parts) }
+    turns.push(rec)
+    orderedMessages.push(rec)
   }
 
   return {
@@ -340,19 +438,40 @@ export function parseGeminiRequest(
     stream: Boolean(stream),
     system: systemParts.join("\n\n"),
     turns,
+    messages: orderedMessages,
     tools: [],
     toolChoice: null,
     expectJsonObject: parseBodyExpectJson(body.expect_json_object),
   }
 }
 
-export function parseTimeoutHeader(rawHeader, defaultTimeoutSec = DEFAULT_TIMEOUT_SEC, maxTimeoutSec = MAX_TIMEOUT_SEC) {
-  if (rawHeader === undefined || rawHeader === null || String(rawHeader).trim() === "") {
-    return defaultTimeoutSec
+export function parseTimeoutHeader(
+  rawHeader,
+  defaultTimeoutSec = DEFAULT_TIMEOUT_SEC,
+  maxTimeoutSec = defaultTimeoutSec,
+) {
+  const ceiling = Math.max(1, Math.min(Number(maxTimeoutSec) || DEFAULT_TIMEOUT_SEC, MAX_TIMEOUT_SEC))
+  const fallback = Math.max(1, Math.min(Number(defaultTimeoutSec) || DEFAULT_TIMEOUT_SEC, ceiling))
+  if (rawHeader === undefined || rawHeader === null) {
+    return fallback
   }
-  const n = Number(rawHeader)
-  if (!Number.isFinite(n) || n <= 0) return defaultTimeoutSec
-  return Math.max(1, Math.min(Math.floor(n), maxTimeoutSec))
+  let valueStr = rawHeader
+  if (Array.isArray(valueStr)) {
+    if (valueStr.length === 0) return fallback
+    if (valueStr.length > 1) {
+      throw makeGwmError("GW_INVALID_REQUEST", "Duplicate X-GW-Timeout-Sec header", 400)
+    }
+    valueStr = valueStr[0]
+  }
+  const raw = String(valueStr).trim()
+  if (!/^\d+$/.test(raw)) {
+    throw makeGwmError("GW_INVALID_REQUEST", `Invalid X-GW-Timeout-Sec header: ${rawHeader}`, 400)
+  }
+  const big = BigInt(raw)
+  if (big < 1n) {
+    throw makeGwmError("GW_INVALID_REQUEST", `Invalid X-GW-Timeout-Sec header: ${rawHeader}`, 400)
+  }
+  return big >= BigInt(ceiling) ? ceiling : Number(big)
 }
 
 export function buildModelsListResponse() {
@@ -535,8 +654,8 @@ function buildVerifiedSseFrames(parsed, payload) {
 
     frames.push(chunk({ role: "assistant" }))
     if (typeof message.content === "string" && message.content.length > 0) {
-      for (let i = 0; i < message.content.length; i += 512) {
-        frames.push(chunk({ content: message.content.slice(i, i + 512) }))
+      for (const piece of splitUtf16Safe(message.content, 512)) {
+        frames.push(chunk({ content: piece }))
       }
     }
     if (Array.isArray(message.tool_calls)) {
@@ -579,8 +698,8 @@ function buildVerifiedSseFrames(parsed, payload) {
         const part = item.content[0] || { type: "output_text", text: "", annotations: [] }
         const ref = { output_index: outputIndex, item_id: item.id, content_index: 0 }
         emit("response.content_part.added", { ...ref, part: { ...part, text: "" } })
-        for (let i = 0; i < part.text.length; i += 512) {
-          emit("response.output_text.delta", { ...ref, delta: part.text.slice(i, i + 512) })
+        for (const piece of splitUtf16Safe(part.text, 512)) {
+          emit("response.output_text.delta", { ...ref, delta: piece })
         }
         emit("response.output_text.done", { ...ref, text: part.text })
         emit("response.content_part.done", { ...ref, part })
@@ -629,11 +748,11 @@ function buildVerifiedSseFrames(parsed, payload) {
         content_block: { type: "text", text: "" },
       })
       const txt = String(block.text || "")
-      for (let i = 0; i < txt.length; i += 512) {
+      for (const piece of splitUtf16Safe(txt, 512)) {
         emit("content_block_delta", {
           type: "content_block_delta",
           index: idx,
-          delta: { type: "text_delta", text: txt.slice(i, i + 512) },
+          delta: { type: "text_delta", text: piece },
         })
       }
       emit("content_block_stop", { type: "content_block_stop", index: idx })
@@ -654,6 +773,8 @@ export async function executeProtocolRequest(
   {
     toolBridge = false,
     timeoutSec = DEFAULT_TIMEOUT_SEC,
+    taskTimeoutSec = undefined,
+    taskDedup = null,
     expectJsonObject = undefined,
     heartbeatMs = SSE_HEARTBEAT_MS,
     signal = null,
@@ -668,21 +789,48 @@ export async function executeProtocolRequest(
   }
 
   const resolvedExpectJson = expectJsonObject !== undefined ? expectJsonObject : parsed.expectJsonObject
+  const effectiveDedup = taskDedup || (parsed.mode === "task" && driver?.taskDedup ? driver.taskDedup : null)
 
-  const runOpts = {
-    model: parsed.model,
-    mode: parsed.mode,
-    effort: parsed.effort,
-    timeoutSec,
-    expectJsonObject: resolvedExpectJson,
-    signal,
+  const runDriver = () => {
+    if (parsed.mode === "task" && effectiveDedup && typeof effectiveDedup.run === "function" && effectiveDedup.isEnabled?.()) {
+      return effectiveDedup.run({
+        model: parsed.model,
+        prompt: promptText,
+        timeoutSec,
+        taskTimeoutSec,
+        expectJsonObject: resolvedExpectJson,
+        signal,
+        onTimeout: () =>
+          driver?.isLoginLeaseActive?.()
+            ? makeGwmError("GW_BROWSER_UNAVAILABLE", "Browser unavailable: interactive desktop login lease is active", 503)
+            : makeGwmError("GW_TIMEOUT", "Timed out waiting for deduplicated task", 504),
+        execute: (sharedSignal, sharedTimeoutSec) =>
+          driver.runPrompt(promptText, {
+            model: parsed.model,
+            mode: parsed.mode,
+            effort: parsed.effort,
+            timeoutSec: sharedTimeoutSec,
+            expectJsonObject: false,
+            signal: sharedSignal,
+            skipDedup: true,
+          }),
+      })
+    }
+    return driver.runPrompt(promptText, {
+      model: parsed.model,
+      mode: parsed.mode,
+      effort: parsed.effort,
+      timeoutSec,
+      expectJsonObject: resolvedExpectJson,
+      signal,
+    })
   }
 
   const headersBase = gwHeaders(parsed)
 
   if (!parsed.stream) {
     try {
-      const result = await driver.runPrompt(promptText, runOpts)
+      const result = await runDriver()
       const rawText = String(result?.text ?? "")
       const payload = buildNonStreamPayload(parsed, rawText, { toolBridge })
       onComplete?.({
@@ -724,7 +872,7 @@ export async function executeProtocolRequest(
       }
 
       try {
-        const result = await driver.runPrompt(promptText, runOpts)
+        const result = await runDriver()
         const rawText = String(result?.text ?? "")
         const payload = buildNonStreamPayload(parsed, rawText, { toolBridge })
         onComplete?.({

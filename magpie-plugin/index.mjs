@@ -23,7 +23,7 @@ import {
   stopLocalService,
   unpackFetchArgs,
 } from "./lib/auth.mjs"
-import { CooperativeSlotPool } from "./lib/slot-pool.mjs"
+import { CooperativeSlotPool, TaskDedup } from "./lib/slot-pool.mjs"
 import { defaultDataDir, readStoredApiKey } from "./lib/store.mjs"
 import {
   buildModelsListResponse,
@@ -163,6 +163,9 @@ function protocolForPathname(pathname) {
 export const GwmPlugin = async (input = {}, options = {}) => {
   const magpie = input?.magpie
   const fetchImpl = options.fetchImpl || globalThis.fetch
+  const pluginTaskDedup =
+    options.taskDedup ||
+    new TaskDedup(options.taskDedupWindowSec !== undefined ? { windowSec: options.taskDedupWindowSec } : {})
   watchLocalService(magpie, options)
 
   return {
@@ -394,19 +397,23 @@ export const GwmPlugin = async (input = {}, options = {}) => {
 
             let parsed
             let hdrExpectJson
+            let reqTimeoutSec
             try {
               parsed = parseRouteAndBody(pathname, body, { defaultMode })
               hdrExpectJson = parseExpectJsonHeader(headers.get("x-gw-expect-json"))
+              reqTimeoutSec = parseTimeoutHeader(headers.get("x-gw-timeout-sec"), timeoutSec, timeoutSec)
             } catch (err) {
               return buildProtocolErrorResponse(protocolForPathname(pathname), err)
             }
 
             const expectJsonObject = hdrExpectJson !== undefined ? hdrExpectJson : parsed.expectJsonObject
-            const reqTimeoutSec = parseTimeoutHeader(headers.get("x-gw-timeout-sec"), timeoutSec)
+            const activeTaskDedup = activeDriver?.taskDedup instanceof TaskDedup ? activeDriver.taskDedup : pluginTaskDedup
 
             return executeProtocolRequest(parsed, activeDriver, {
               toolBridge,
               timeoutSec: reqTimeoutSec,
+              taskTimeoutSec: timeoutSec,
+              taskDedup: activeTaskDedup,
               expectJsonObject,
               heartbeatMs: options.heartbeatMs,
               signal,

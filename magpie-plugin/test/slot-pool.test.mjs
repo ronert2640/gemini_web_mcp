@@ -5,7 +5,7 @@ import { once } from "node:events"
 import fs from "node:fs"
 import os from "node:os"
 import path from "node:path"
-import { CooperativeSlotPool, monotonicNowMs } from "../lib/slot-pool.mjs"
+import { CooperativeSlotPool, TaskDedup, monotonicNowMs } from "../lib/slot-pool.mjs"
 import { WorkerError } from "../lib/worker.mjs"
 
 const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "gwm-slot-pool-test-"))
@@ -200,11 +200,268 @@ test("respects /run/gemini-console/approved exclusive login lease on alpha-mcp.l
   await new Promise((r) => setTimeout(r, 60))
   assert.equal(acquired, false, "must wait while desktop holds exclusive alpha-mcp.lock")
 
-  // Release desktop login lock -> waiter immediately succeeds!
+  // Releasing ONLY exclusive lock while login lease marker still exists MUST keep blocking!
   await exclusive.release()
+  await new Promise((r) => setTimeout(r, 45))
+  assert.equal(acquired, false, "must keep waiting while /run/gemini-console/approved marker still exists")
+
+  // Removing the login lease marker -> waiter immediately succeeds!
+  fs.unlinkSync(leaseFlag)
   const lease = await waiter
   assert.equal(acquired, true)
   await lease.release()
+})
+
+test("P1-02: login lease marker ALONE (without exclusive flock) blocks admission, reports 0 freeSlots, and rejects with GW_BROWSER_UNAVAILABLE", async () => {
+  const runtimeDir = path.join(tmpRoot, "lease-marker-only")
+  fs.mkdirSync(runtimeDir, { recursive: true })
+  const leaseFlag = path.join(runtimeDir, "approved")
+  fs.writeFileSync(leaseFlag, "1\n")
+
+  let workerCalled = false
+  const pool = new CooperativeSlotPool({
+    slots: 3,
+    runtimeDir,
+    loginLeasePath: leaseFlag,
+    paceSec: 0,
+    pollMs: 10,
+    loginLeaseWaitMs: 100,
+    workerExecutor: async () => {
+      workerCalled = true
+      return { status: "SUCCESS", model: "gemini-4-carbon", effort: "default", response: "ok", usage: null }
+    },
+  })
+
+  // No exclusive flock is held on alpha-mcp.lock, ONLY the marker file exists.
+  const health = await pool.probeHealth({
+    fetchImpl: async () => new Response(JSON.stringify({ Browser: "Chrome" }), { status: 200 }),
+  })
+  assert.equal(health.loginLeaseActive, true)
+  assert.equal(health.globalExclusiveLocked, false)
+  assert.equal(health.freeSlots, 0)
+  assert.equal(health.busySlots, 3)
+
+  // Caller timeout while marker exists -> rejects with GW_BROWSER_UNAVAILABLE (503), never invokes worker.
+  await assert.rejects(pool.acquireSlot({ timeoutMs: 45, skipPace: true }), {
+    tag: "GW_BROWSER_UNAVAILABLE",
+    httpStatus: 503,
+  })
+  await assert.rejects(
+    pool.runPrompt("hello", { model: "gemini-4-carbon", mode: "task", effort: "default", timeoutSec: 0.045 }),
+    { tag: "GW_BROWSER_UNAVAILABLE", httpStatus: 503 },
+  )
+  assert.equal(workerCalled, false)
+
+  // Even without caller timeoutMs, hitting loginLeaseWaitMs rejects with GW_BROWSER_UNAVAILABLE (503).
+  await assert.rejects(pool.acquireSlot({ skipPace: true }), {
+    tag: "GW_BROWSER_UNAVAILABLE",
+    httpStatus: 503,
+  })
+
+  // Waiter blocks while marker exists alone, then acquires immediately once marker is removed.
+  let acquired = false
+  const waiter = pool.acquireSlot({ skipPace: true, timeoutMs: 1000 }).then((lease) => {
+    acquired = true
+    return lease
+  })
+  await new Promise((r) => setTimeout(r, 40))
+  assert.equal(acquired, false)
+  fs.unlinkSync(leaseFlag)
+  const lease = await waiter
+  assert.equal(acquired, true)
+  await lease.release()
+})
+
+test("P1-03: TaskDedup coalesces concurrent identical mode=task calls, refcounts waiters, isolates timeouts/cancel, validates expect_json_object without duplicates, and bounds cache", async () => {
+  const runtimeDir = path.join(tmpRoot, "task-dedup")
+  fs.mkdirSync(runtimeDir, { recursive: true })
+
+  let fakeNow = 10_000
+  let workerCalls = 0
+  let lastSignalAborted = false
+  let releaseDriver = null
+
+  const pool = new CooperativeSlotPool({
+    slots: 3,
+    runtimeDir,
+    loginLeasePath: path.join(runtimeDir, "no-lease"),
+    paceSec: 0,
+    pollMs: 10,
+    clock: () => fakeNow,
+    taskDedupWindowSec: 30,
+    workerExecutor: async (req, signal) => {
+      workerCalls += 1
+      const callNum = workerCalls
+      if (req.prompt === "WAIT_BARRIER") {
+        await new Promise((resolve, reject) => {
+          releaseDriver = () => resolve()
+          signal.addEventListener("abort", () => {
+            lastSignalAborted = true
+            reject(signal.reason || new Error("aborted"))
+          })
+        })
+      }
+      if (req.prompt === "PROSE_THEN_JSON_CHECK") {
+        return { status: "SUCCESS", model: req.model, effort: req.effort, response: "just plain prose", usage: null }
+      }
+      if (req.prompt === "VALID_JSON_PROMPT") {
+        return { status: "SUCCESS", model: req.model, effort: req.effort, response: '{"ok":true}', usage: null }
+      }
+      return {
+        status: "SUCCESS",
+        model: req.model,
+        effort: req.effort,
+        response: `resp#${callNum}:${req.prompt}`,
+        usage: null,
+      }
+    },
+  })
+
+  // 1. Concurrent identical mode="task" calls invoke the driver ONCE!
+  const p1 = pool.runPrompt("WAIT_BARRIER", { model: "gemini-4-carbon", mode: "task", effort: "default", timeoutSec: 5 })
+  const p2 = pool.runPrompt("WAIT_BARRIER", { model: "gemini-4-carbon", mode: "task", effort: "default", timeoutSec: 5 })
+  const p3 = pool.runPrompt("WAIT_BARRIER", { model: "gemini-4-carbon", mode: "task", effort: "default", timeoutSec: 5 })
+  // Wait for worker to start
+  while (!releaseDriver) await new Promise((r) => setTimeout(r, 5))
+  assert.equal(workerCalls, 1)
+  releaseDriver()
+  releaseDriver = null
+  const [r1, r2, r3] = await Promise.all([p1, p2, p3])
+  assert.equal(workerCalls, 1)
+  assert.equal(r1.text, "resp#1:WAIT_BARRIER")
+  assert.equal(r2.text, "resp#1:WAIT_BARRIER")
+  assert.equal(r3.text, "resp#1:WAIT_BARRIER")
+
+  // 2. Subsequent identical call within 30s hits cache; after 30s window expires, invokes driver again.
+  fakeNow += 29_000
+  const cached = await pool.runPrompt("WAIT_BARRIER", { model: "gemini-4-carbon", mode: "task", effort: "default", timeoutSec: 5 })
+  assert.equal(workerCalls, 1)
+  assert.equal(cached.text, "resp#1:WAIT_BARRIER")
+
+  fakeNow += 2_000 // total 31s > 30s
+  const pFresh = pool.runPrompt("WAIT_BARRIER", { model: "gemini-4-carbon", mode: "task", effort: "default", timeoutSec: 5 })
+  while (!releaseDriver) await new Promise((r) => setTimeout(r, 5))
+  releaseDriver()
+  releaseDriver = null
+  const fresh = await pFresh
+  assert.equal(workerCalls, 2)
+  assert.equal(fresh.text, "resp#2:WAIT_BARRIER")
+
+  // 3. Per-waiter timeout & cancellation with waiter refcounting:
+  //    Waiter A aborts, Waiter B times out, Waiter C still succeeds!
+  fakeNow += 35_000
+  lastSignalAborted = false
+  const acA = new AbortController()
+  const wA = pool.runPrompt("WAIT_BARRIER", {
+    model: "gemini-4-carbon",
+    mode: "task",
+    effort: "default",
+    timeoutSec: 5,
+    taskTimeoutSec: 5,
+    signal: acA.signal,
+  })
+  const wB = pool.runPrompt("WAIT_BARRIER", {
+    model: "gemini-4-carbon",
+    mode: "task",
+    effort: "default",
+    timeoutSec: 0.03,
+    taskTimeoutSec: 5,
+  })
+  const wC = pool.runPrompt("WAIT_BARRIER", {
+    model: "gemini-4-carbon",
+    mode: "task",
+    effort: "default",
+    timeoutSec: 5,
+    taskTimeoutSec: 5,
+  })
+  while (!releaseDriver) await new Promise((r) => setTimeout(r, 5))
+  acA.abort()
+  await assert.rejects(wA, { tag: "GW_CANCELLED" })
+  await assert.rejects(wB, { tag: "GW_TIMEOUT" })
+  assert.equal(lastSignalAborted, false, "shared task MUST stay alive while waiter C remains")
+  releaseDriver()
+  releaseDriver = null
+  const resC = await wC
+  assert.equal(resC.text, "resp#3:WAIT_BARRIER")
+  assert.equal(workerCalls, 3)
+
+  // 4. When ALL waiters cancel (refcount drops to 0), shared task IS aborted cleanly.
+  fakeNow += 35_000
+  lastSignalAborted = false
+  const acOnly = new AbortController()
+  const wOnly = pool.runPrompt("WAIT_BARRIER", {
+    model: "gemini-4-carbon",
+    mode: "task",
+    effort: "default",
+    timeoutSec: 5,
+    signal: acOnly.signal,
+  })
+  while (!releaseDriver) await new Promise((r) => setTimeout(r, 5))
+  acOnly.abort()
+  await assert.rejects(wOnly, { tag: "GW_CANCELLED" })
+  await new Promise((r) => setTimeout(r, 20))
+  assert.equal(lastSignalAborted, true, "shared task MUST abort once last waiter leaves")
+  releaseDriver = null
+  assert.equal(workerCalls, 4)
+
+  // 5. expect_json_object post-validation without spawning duplicate persistent tasks!
+  const proseRes = await pool.runPrompt("PROSE_THEN_JSON_CHECK", {
+    model: "gemini-4-carbon",
+    mode: "task",
+    effort: "default",
+    timeoutSec: 5,
+    expectJsonObject: false,
+  })
+  assert.equal(proseRes.text, "just plain prose")
+  assert.equal(workerCalls, 5)
+  await assert.rejects(
+    pool.runPrompt("PROSE_THEN_JSON_CHECK", {
+      model: "gemini-4-carbon",
+      mode: "task",
+      effort: "default",
+      timeoutSec: 5,
+      expectJsonObject: true,
+    }),
+    { tag: "GW_RESPONSE_INCOMPLETE", httpStatus: 502 },
+  )
+  assert.equal(workerCalls, 5, "expect_json_object post-validation MUST NOT spawn a duplicate task")
+
+  const jsonRes1 = await pool.runPrompt("VALID_JSON_PROMPT", {
+    model: "gemini-4-carbon",
+    mode: "task",
+    effort: "default",
+    timeoutSec: 5,
+    expectJsonObject: false,
+  })
+  assert.equal(jsonRes1.text, '{"ok":true}')
+  assert.equal(workerCalls, 6)
+  const jsonRes2 = await pool.runPrompt("VALID_JSON_PROMPT", {
+    model: "gemini-4-carbon",
+    mode: "task",
+    effort: "default",
+    timeoutSec: 5,
+    expectJsonObject: true,
+  })
+  assert.equal(jsonRes2.text, '{"ok":true}')
+  assert.equal(workerCalls, 6, "valid JSON cached task reused for expect_json_object=true")
+
+  // 6. mode="chat" is NEVER deduplicated.
+  const chatBefore = workerCalls
+  await pool.runPrompt("same-chat", { model: "gemini-4-carbon", mode: "chat", effort: "high", timeoutSec: 5 })
+  await pool.runPrompt("same-chat", { model: "gemini-4-carbon", mode: "chat", effort: "high", timeoutSec: 5 })
+  assert.equal(workerCalls, chatBefore + 2)
+
+  // 7. Bounded cache strictly capped at maxEntries (default 256).
+  const dedup = new TaskDedup({ windowSec: 30, clock: () => fakeNow })
+  for (let i = 0; i < 270; i++) {
+    await dedup.run({
+      model: "gemini-4-carbon",
+      prompt: `bounded-${i}`,
+      timeoutSec: 5,
+      execute: async () => ({ text: `v${i}`, model: "gemini-4-carbon", effort: "default", mode: "task", usage: null }),
+    })
+  }
+  assert.equal(dedup.cachedLen(), 256)
 })
 
 test("GW_PACE_FILE enforces monotonic spacing, 429 cooldown, P2-3 dynamic stale-stamp window, and private mode", async () => {

@@ -596,3 +596,222 @@ test("server.mjs enforces loopback security, P1-1 DoS resilience, P1-3 CORS, P2-
     await new Promise((r) => fakeCdp.close(r))
   }
 })
+
+test("E2E P1-03/P1-04/P1-05/P1-06/P2-02: server.mjs & GwmPlugin enforce TaskDedup, GW_PROMPT_REF 400, /raw/ multi-turn system preservation, surrogate-safe SSE, -chat effort rejection, and X-GW-Timeout-Sec validation", async () => {
+  const dataDir = path.join(tmpDir, "e2e-audit-data")
+  const runtimeDir = path.join(tmpDir, "e2e-audit-runtime")
+  fs.mkdirSync(runtimeDir, { recursive: true })
+
+  let serverDriverCalls = 0
+  let lastServerReq = null
+  let releaseServerTask = null
+
+  const svc = await startServer({
+    port: 0,
+    dataDir,
+    runtimeDir,
+    paceSec: 0,
+    loginLeasePath: path.join(runtimeDir, "no-lease"),
+    heartbeatMs: 0,
+  })
+  svc.driver.workerExecutor = async (req) => {
+    serverDriverCalls += 1
+    lastServerReq = req
+    if (req.prompt === "DEDUP_CONCURRENT_SERVER") {
+      await new Promise((resolve) => {
+        releaseServerTask = resolve
+      })
+    }
+    if (req.prompt === "EMOJI_SSE") {
+      return {
+        status: "SUCCESS",
+        model: req.model,
+        effort: req.effort,
+        response: "a".repeat(511) + "🙂",
+        usage: null,
+      }
+    }
+    return {
+      status: "SUCCESS",
+      model: req.model,
+      effort: req.effort,
+      response: `ok:${req.prompt}`,
+      usage: null,
+    }
+  }
+
+  const base = `http://127.0.0.1:${svc.port}`
+  const apiKey = svc.store.get().apiKey
+  const authHdrs = { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" }
+
+  try {
+    // 1. P1-03: Concurrent identical mode="task" calls on server.mjs execute driver ONCE!
+    const reqInit = {
+      method: "POST",
+      headers: authHdrs,
+      body: JSON.stringify({
+        model: "gemini-4-carbon-task",
+        stream: false,
+        messages: [{ role: "user", content: "DEDUP_CONCURRENT_SERVER" }],
+      }),
+    }
+    const f1 = fetch(`${base}/v1/chat/completions`, reqInit)
+    const f2 = fetch(`${base}/v1/chat/completions`, reqInit)
+    while (!releaseServerTask) await new Promise((r) => setTimeout(r, 5))
+    releaseServerTask()
+    const [r1, r2] = await Promise.all([f1, f2])
+    assert.equal(r1.status, 200)
+    assert.equal(r2.status, 200)
+    assert.equal(serverDriverCalls, 1, "concurrent identical native task calls MUST invoke driver ONCE")
+
+    // 2. P1-03: GW_PROMPT_REF: on /raw/ fails closed with 400 (driver not called)
+    const callsBeforeRef = serverDriverCalls
+    const refRes = await fetch(`${base}/raw/v1/chat/completions`, {
+      method: "POST",
+      headers: authHdrs,
+      body: JSON.stringify({
+        model: "gemini-4-carbon-task",
+        stream: false,
+        messages: [{ role: "user", content: "GW_PROMPT_REF:abc:def" }],
+      }),
+    })
+    assert.equal(refRes.status, 400)
+    assert.equal(refRes.headers.get("X-GW-Error-Tag"), "GW_INVALID_REQUEST")
+    assert.equal(serverDriverCalls, callsBeforeRef)
+
+    // 3. P1-04: Multi-turn /raw/ preserves `system: KEEP` and all roles verbatim
+    const multiRawRes = await fetch(`${base}/raw/v1/chat/completions`, {
+      method: "POST",
+      headers: authHdrs,
+      body: JSON.stringify({
+        model: "gemini-4-carbon-chat",
+        stream: false,
+        messages: [
+          { role: "system", content: "KEEP" },
+          { role: "user", content: "a" },
+          { role: "assistant", content: "b" },
+          { role: "user", content: "c" },
+        ],
+      }),
+    })
+    assert.equal(multiRawRes.status, 200)
+    assert.ok(lastServerReq.prompt.includes("role=system>>>\nKEEP\n"))
+    assert.ok(lastServerReq.prompt.includes("role=assistant>>>\nb\n"))
+
+    // 4. P1-05: Surrogate-safe SSE over HTTP for "a".repeat(511) + "🙂"
+    const emojiRes = await fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: authHdrs,
+      body: JSON.stringify({
+        model: "gemini-4-carbon-chat",
+        stream: true,
+        messages: [{ role: "user", content: "EMOJI_SSE" }],
+      }),
+    })
+    assert.equal(emojiRes.status, 200)
+    const emojiSse = await emojiRes.text()
+    assert.equal(emojiSse.isWellFormed(), true)
+    let assembled = ""
+    for (const frame of emojiSse.split("\n\n").filter(Boolean)) {
+      if (!frame.startsWith("data: ") || frame === "data: [DONE]") continue
+      const parsed = JSON.parse(frame.slice("data: ".length))
+      const c = parsed.choices?.[0]?.delta?.content
+      if (typeof c === "string") {
+        assert.equal(c.isWellFormed(), true)
+        assembled += c
+      }
+    }
+    assert.equal(assembled, "a".repeat(511) + "🙂")
+
+    // 5. P1-06: -chat + low/medium & empty effort "" rejected 400
+    for (const payload of [
+      { model: "gemini-4-carbon-chat", reasoning_effort: "low", messages: [{ role: "user", content: "x" }] },
+      { model: "gemini-4-carbon-chat", reasoning_effort: "medium", messages: [{ role: "user", content: "x" }] },
+      { model: "gemini-4-carbon", reasoning_effort: "", messages: [{ role: "user", content: "x" }] },
+    ]) {
+      const badEffort = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: authHdrs,
+        body: JSON.stringify(payload),
+      })
+      assert.equal(badEffort.status, 400)
+      assert.equal(badEffort.headers.get("X-GW-Error-Tag"), "GW_INVALID_REQUEST")
+    }
+
+    // 6. P2-02: Invalid X-GW-Timeout-Sec rejected 400 across protocols; oversized clamped to server ceiling
+    for (const badTimeout of ["0", "-1", "1.5", "abc", ""]) {
+      const badChat = await fetch(`${base}/v1/chat/completions`, {
+        method: "POST",
+        headers: { ...authHdrs, "X-GW-Timeout-Sec": badTimeout },
+        body: JSON.stringify({ model: "gemini-4-carbon-chat", messages: [{ role: "user", content: "x" }] }),
+      })
+      assert.equal(badChat.status, 400, `expected 400 for X-GW-Timeout-Sec=${JSON.stringify(badTimeout)}`)
+      assert.equal(badChat.headers.get("X-GW-Error-Tag"), "GW_INVALID_REQUEST")
+
+      const badAnth = await fetch(`${base}/v1/messages`, {
+        method: "POST",
+        headers: { "x-api-key": apiKey, "Content-Type": "application/json", "X-GW-Timeout-Sec": badTimeout },
+        body: JSON.stringify({ model: "gemini-4-carbon-chat", messages: [{ role: "user", content: "x" }] }),
+      })
+      assert.equal(badAnth.status, 400)
+      const anthErr = await badAnth.json()
+      assert.equal(anthErr.type, "error")
+      assert.equal(anthErr.error.type, "GW_INVALID_REQUEST")
+    }
+
+    // Valid oversized timeout clamps to server ceiling (state.timeoutSec === 600)
+    const clampedRes = await fetch(`${base}/v1/chat/completions`, {
+      method: "POST",
+      headers: { ...authHdrs, "X-GW-Timeout-Sec": "99999" },
+      body: JSON.stringify({ model: "gemini-4-carbon-chat", stream: false, messages: [{ role: "user", content: "clamp-check" }] }),
+    })
+    assert.equal(clampedRes.status, 200)
+    assert.equal(lastServerReq.timeout_sec, svc.store.get().timeoutSec)
+
+    // 7. GwmPlugin direct fetch: concurrent identical task calls coalesce via TaskDedup, and invalid X-GW-Timeout-Sec returns 400!
+    let pluginCalls = 0
+    let releasePlugin = null
+    const plugin = await GwmPlugin(
+      { magpie: { option: (_id, key) => ({ local_proxy: false, default_mode: "task" })[key] } },
+      {
+        disableWatch: true,
+        driver: {
+          async runPrompt(prompt, opts) {
+            pluginCalls += 1
+            await new Promise((resolve) => {
+              releasePlugin = resolve
+            })
+            return { text: `plugin:${prompt}`, model: opts.model, effort: opts.effort, mode: opts.mode, usage: null }
+          },
+        },
+      },
+    )
+    const loaded = await plugin.auth.loader(() => ({ key: "local" }))
+    const pf1 = loaded.fetch(`${VIRTUAL_BASE_URL}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gemini-4-carbon-task", stream: false, messages: [{ role: "user", content: "PLUGIN_DEDUP" }] }),
+    })
+    const pf2 = loaded.fetch(`${VIRTUAL_BASE_URL}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gemini-4-carbon-task", stream: false, messages: [{ role: "user", content: "PLUGIN_DEDUP" }] }),
+    })
+    while (!releasePlugin) await new Promise((r) => setTimeout(r, 5))
+    releasePlugin()
+    const [pr1, pr2] = await Promise.all([pf1, pf2])
+    assert.equal(pr1.status, 200)
+    assert.equal(pr2.status, 200)
+    assert.equal(pluginCalls, 1)
+
+    const pluginBadTimeout = await loaded.fetch(`${VIRTUAL_BASE_URL}/chat/completions`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-gw-timeout-sec": "1.5" },
+      body: JSON.stringify({ model: "gemini-4-carbon-chat", stream: false, messages: [{ role: "user", content: "hi" }] }),
+    })
+    assert.equal(pluginBadTimeout.status, 400)
+    assert.equal(pluginBadTimeout.headers.get("X-GW-Error-Tag"), "GW_INVALID_REQUEST")
+  } finally {
+    await svc.stop()
+  }
+})

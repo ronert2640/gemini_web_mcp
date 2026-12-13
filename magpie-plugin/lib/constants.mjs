@@ -23,6 +23,9 @@ export const DEFAULT_TOOL_BRIDGE = false
 export const DEFAULT_TIMEOUT_SEC = 600
 export const MAX_TIMEOUT_SEC = 7200
 export const DEFAULT_TIMEOUT_MS = DEFAULT_TIMEOUT_SEC * 1000
+export const DEFAULT_TASK_DEDUP_SEC = 30
+export const TASK_DEDUP_MAX_ENTRIES = 256
+export const PROMPT_REF_PREFIX = "GW_PROMPT_REF:"
 export const MAX_PROMPT_BYTES = 2 ** 21
 export const SSE_HEARTBEAT_MS = 10_000
 
@@ -229,16 +232,25 @@ export function stripProviderPrefix(modelId) {
 }
 
 function normalizeEffort(value) {
-  if (value === undefined || value === null || value === "") return undefined
-  const s = String(value).trim().toLowerCase()
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== "string") {
+    throw makeGwmError("GW_INVALID_REQUEST", `Unsupported reasoning effort: ${value}`, 400)
+  }
+  const s = value.trim().toLowerCase()
+  if (!s) {
+    throw makeGwmError("GW_INVALID_REQUEST", "Reasoning effort must not be empty", 400)
+  }
   if (s === "med") return "medium"
   if (s === "low" || s === "medium" || s === "high" || s === "default") return s
   throw makeGwmError("GW_INVALID_REQUEST", `Unsupported reasoning effort: ${value}`, 400)
 }
 
 function normalizeMode(value) {
-  if (value === undefined || value === null || value === "") return undefined
-  const s = String(value).trim().toLowerCase()
+  if (value === undefined || value === null) return undefined
+  if (typeof value !== "string") {
+    throw makeGwmError("GW_INVALID_REQUEST", `Unsupported mode: ${value}`, 400)
+  }
+  const s = value.trim().toLowerCase()
   if (s === "task" || s === "chat") return s
   throw makeGwmError("GW_INVALID_REQUEST", `Unsupported mode: ${value}`, 400)
 }
@@ -306,12 +318,12 @@ export function routeModel(rawModel, { mode, effort, defaultMode = DEFAULT_MODE 
     resolvedEffort = "high"
   } else if (base.endsWith("-chat")) {
     if (resolvedMode === "task") throw makeGwmError("GW_INVALID_REQUEST", "Conflicting mode=task with -chat", 400)
-    if (resolvedEffort === "default") {
-      throw makeGwmError("GW_INVALID_REQUEST", "Conflicting effort=default with -chat", 400)
+    if (resolvedEffort !== undefined && resolvedEffort !== "high") {
+      throw makeGwmError("GW_INVALID_REQUEST", `Conflicting effort=${resolvedEffort} with -chat`, 400)
     }
     base = base.slice(0, -"-chat".length)
     resolvedMode = "chat"
-    if (resolvedEffort === undefined) resolvedEffort = "high"
+    resolvedEffort = "high"
   }
 
   if (!BASE_MODEL_IDS.includes(base)) {
