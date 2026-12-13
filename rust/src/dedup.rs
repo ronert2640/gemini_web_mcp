@@ -73,6 +73,11 @@ impl DedupState {
 
     fn insert_completed(&mut self, key: DedupKey, entry: CompletedEntry, now: Instant) {
         self.prune(now);
+        if let Some(existing) = self.completed.get(&key) {
+            if existing.expires_at > now && existing.validated_json && !entry.validated_json {
+                return;
+            }
+        }
         if !self.completed.contains_key(&key) {
             while self.completed.len() >= MAX_CACHE_ENTRIES {
                 if let Some(evict_key) = self
@@ -277,12 +282,51 @@ impl TaskDedupGuard {
         }
     }
 
-    /// Execute `work` with short-window deduplication keyed by `(model, sha256(prompt))`.
+    /// Compute the canonical single-user / verbatim deduplication key `(model, sha256(identity))`.
+    /// Keeps exact SHA-256 parity with `/raw/` `GW_PROMPT_REF` sidecars.
+    pub fn key(model: &str, dedup_identity: &str) -> (String, String) {
+        (model.to_string(), sha256_hex(dedup_identity.as_bytes()))
+    }
+
+    /// Compute a domain-separated deduplication key for canonical multi-turn transcripts.
+    /// Prefixed with `"transcript:"` so it is formally disjoint from any 64-hex single-user
+    /// verbatim or `GW_PROMPT_REF` digest, even if a single-user prompt literally begins with
+    /// `GWM_CANONICAL_TRANSCRIPT:`.
+    pub fn transcript_key(model: &str, canonical_transcript: &str) -> (String, String) {
+        (
+            model.to_string(),
+            format!("transcript:{}", sha256_hex(canonical_transcript.as_bytes())),
+        )
+    }
+
+    /// Execute `work` with short-window deduplication keyed by `(model, sha256(dedup_identity))`.
     /// Returns `(result, was_dedup_hit)`.
     pub async fn execute<F, Fut>(
         &self,
         model: &str,
-        prompt: &str,
+        dedup_identity: &str,
+        req_timeout: Duration,
+        expect_json: bool,
+        work: F,
+    ) -> (SharedResult, bool)
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = SharedResult> + Send + 'static,
+    {
+        self.execute_with_key(
+            Self::key(model, dedup_identity),
+            req_timeout,
+            expect_json,
+            work,
+        )
+        .await
+    }
+
+    /// Execute `work` with short-window deduplication under an explicit precomputed `key`.
+    /// Returns `(result, was_dedup_hit)`.
+    pub async fn execute_with_key<F, Fut>(
+        &self,
+        key: (String, String),
         req_timeout: Duration,
         expect_json: bool,
         work: F,
@@ -299,7 +343,6 @@ impl TaskDedupGuard {
         }
 
         let start = Instant::now();
-        let key = (model.to_string(), sha256_hex(prompt.as_bytes()));
         let mut work_opt = Some(work);
 
         // Phase 1: check completed cache or coalesce onto an existing in-flight task.

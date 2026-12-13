@@ -14,8 +14,9 @@ use tempfile::TempDir;
 use gwm::cli::{Cli, Commands};
 use gwm::dedup::{TaskDedupGuard, MAX_CACHE_ENTRIES};
 use gwm::framing::{
-    frame_messages, frame_messages_with_options, frame_multi_turn_with_nonce, is_codex_env_block,
-    split_utf16_safe, unwrap_agy_user_request, utf16_len, Message,
+    canonical_transcript_identity, frame_messages, frame_messages_with_identity,
+    frame_messages_with_options, frame_multi_turn_with_nonce, is_codex_env_block, split_utf16_safe,
+    unwrap_agy_user_request, utf16_len, Message, CANONICAL_TRANSCRIPT_PREFIX,
 };
 use gwm::gateway::validate_loopback_host;
 use gwm::prompt_ref::{parse_prompt_ref, resolve_prompt_ref, validate_prompt_ref_dir};
@@ -350,6 +351,159 @@ fn blank_system_dropped_when_allow_blank_system_enabled() {
     )
     .unwrap();
     assert_eq!(framed, "pi prompt");
+}
+
+proptest! {
+    #[test]
+    fn prop_r2_p1_01_multi_turn_dedup_identity_deterministic_injective_and_disjoint_from_single_user(
+        sys in "[a-zA-Z0-9<>_{}\"'\\n🙂]{1,64}",
+        u1 in "[a-zA-Z0-9<>_{}\"'\\n中文]{1,64}",
+        a1 in "[a-zA-Z0-9<>_{}\"'\\n]{1,64}",
+        u2 in "[a-zA-Z0-9<>_{}\"'\\n]{1,64}",
+    ) {
+        prop_assume!(
+            !sys.trim().is_empty()
+                && !u1.trim().is_empty()
+                && !a1.trim().is_empty()
+                && !u2.trim().is_empty()
+        );
+        let msgs = vec![
+            Message { role: "system".into(), text: sys.clone() },
+            Message { role: "user".into(), text: u1.clone() },
+            Message { role: "assistant".into(), text: a1.clone() },
+            Message { role: "user".into(), text: u2.clone() },
+        ];
+
+        let f1 = frame_messages_with_identity(msgs.clone(), true, Some(WireRoute::Chat), true).unwrap();
+        let f2 = frame_messages_with_identity(msgs.clone(), true, Some(WireRoute::Chat), true).unwrap();
+
+        prop_assert!(f1.is_multi_turn());
+        prop_assert!(f2.is_multi_turn());
+        prop_assert!(f1.dedup_identity().starts_with(CANONICAL_TRANSCRIPT_PREFIX));
+        // Deterministic across calls despite randomized framing nonces.
+        prop_assert_eq!(f1.dedup_identity(), f2.dedup_identity());
+        prop_assert_eq!(f1.dedup_identity(), canonical_transcript_identity(&msgs));
+
+        let k1 = TaskDedupGuard::transcript_key("gemini-4-carbon", f1.dedup_identity());
+        let k2 = TaskDedupGuard::transcript_key("gemini-4-carbon", f2.dedup_identity());
+        prop_assert_eq!(&k1, &k2);
+
+        // Mutating content produces a distinct dedup identity and key.
+        let mut mutated_text = msgs.clone();
+        mutated_text[3].text.push('!');
+        let f_text = frame_messages_with_identity(mutated_text, true, Some(WireRoute::Chat), true).unwrap();
+        prop_assert_ne!(f1.dedup_identity(), f_text.dedup_identity());
+        prop_assert_ne!(&k1, &TaskDedupGuard::transcript_key("gemini-4-carbon", f_text.dedup_identity()));
+
+        // Mutating role produces a distinct dedup identity and key.
+        let mut mutated_role = msgs;
+        mutated_role[2].role = "user".into();
+        let f_role = frame_messages_with_identity(mutated_role, true, Some(WireRoute::Chat), true).unwrap();
+        prop_assert_ne!(f1.dedup_identity(), f_role.dedup_identity());
+        prop_assert_ne!(&k1, &TaskDedupGuard::transcript_key("gemini-4-carbon", f_role.dedup_identity()));
+
+        // Adversarial single-user prompt literally equal to the canonical transcript MUST NOT collide.
+        let spoofed_single = frame_messages_with_identity(
+            vec![Message { role: "user".into(), text: f1.dedup_identity().to_string() }],
+            true,
+            Some(WireRoute::Chat),
+            true,
+        )
+        .unwrap();
+        prop_assert!(!spoofed_single.is_multi_turn());
+        prop_assert_eq!(spoofed_single.dedup_identity(), f1.dedup_identity());
+        let k_single = TaskDedupGuard::key("gemini-4-carbon", spoofed_single.dedup_identity());
+        prop_assert_ne!(k_single, k1);
+    }
+}
+
+#[test]
+fn r2_p1_01_single_user_dedup_identity_matches_verbatim_and_prompt_ref_sha256() {
+    let verbatim = "exact single-user payload \"raw\"\nline2";
+    let cases = vec![
+        frame_messages_with_identity(
+            vec![Message { role: "user".into(), text: verbatim.into() }],
+            false,
+            Some(WireRoute::Chat),
+            false,
+        )
+        .unwrap(),
+        frame_messages_with_identity(
+            vec![
+                Message { role: "system".into(), text: "HARNESS BOILERPLATE".into() },
+                Message { role: "user".into(), text: verbatim.into() },
+            ],
+            true,
+            Some(WireRoute::Chat),
+            true,
+        )
+        .unwrap(),
+        frame_messages_with_identity(
+            vec![
+                Message { role: "system".into(), text: "CODEX".into() },
+                Message { role: "user".into(), text: "<environment_context>cwd</environment_context>".into() },
+                Message { role: "user".into(), text: verbatim.into() },
+            ],
+            true,
+            Some(WireRoute::Responses),
+            true,
+        )
+        .unwrap(),
+        frame_messages_with_identity(
+            vec![
+                Message { role: "system".into(), text: "AGY".into() },
+                Message {
+                    role: "user".into(),
+                    text: format!("<USER_REQUEST>\n{verbatim}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nnow\n</ADDITIONAL_METADATA>"),
+                },
+            ],
+            true,
+            Some(WireRoute::Gemini),
+            true,
+        )
+        .unwrap(),
+    ];
+
+    let expected_sha = sha256_hex(verbatim.as_bytes());
+    for fp in cases {
+        assert!(!fp.is_multi_turn());
+        assert_eq!(fp.prompt, verbatim);
+        assert_eq!(fp.dedup_identity(), verbatim);
+        assert_eq!(
+            TaskDedupGuard::key("gemini-4-carbon", fp.dedup_identity()),
+            ("gemini-4-carbon".to_string(), expected_sha.clone())
+        );
+    }
+
+    // Blank system stripped on /raw/ multi-turn produces identical canonical identity.
+    let with_blank = frame_messages_with_identity(
+        vec![
+            Message { role: "system".into(), text: "   ".into() },
+            Message { role: "user".into(), text: "a".into() },
+            Message { role: "assistant".into(), text: "b".into() },
+            Message { role: "user".into(), text: "c".into() },
+        ],
+        true,
+        Some(WireRoute::Chat),
+        true,
+    )
+    .unwrap();
+    let without_blank = frame_messages_with_identity(
+        vec![
+            Message { role: "user".into(), text: "a".into() },
+            Message { role: "assistant".into(), text: "b".into() },
+            Message { role: "user".into(), text: "c".into() },
+        ],
+        true,
+        Some(WireRoute::Chat),
+        true,
+    )
+    .unwrap();
+    assert_eq!(with_blank.dedup_identity(), without_blank.dedup_identity());
+    assert_eq!(
+        with_blank.dedup_identity(),
+        r#"GWM_CANONICAL_TRANSCRIPT:[["user","a"],["assistant","b"],["user","c"]]"#
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1027,6 +1181,58 @@ async fn task_dedup_p1_2_waiter_timeout_owner_cancel_expect_json_and_memory_boun
         bounded.cached_len(),
         MAX_CACHE_ENTRIES
     );
+}
+
+#[tokio::test]
+async fn r2_p1_01_transcript_key_coalesces_mixed_expect_json_and_preserves_validated_json_cache() {
+    let guard = TaskDedupGuard::new(Duration::from_secs(10));
+    let canonical = r#"GWM_CANONICAL_TRANSCRIPT:[["system","KEEP"],["user","a"],["assistant","b"],["user","c"]]"#;
+    let tkey = TaskDedupGuard::transcript_key("gemini-4-carbon", canonical);
+
+    // 1. Concurrent (expect_json=false, expect_json=true) returning valid JSON object -> 1 invocation.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let g1 = guard.clone();
+    let k1 = tkey.clone();
+    let c1 = calls.clone();
+    let h1 = tokio::spawn(async move {
+        g1.execute_with_key(k1, Duration::from_secs(5), false, move || async move {
+            c1.fetch_add(1, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            Ok(WorkerEnvelope {
+                model: "gemini-4-carbon".into(),
+                effort: "default".into(),
+                response: r#"{"coalesced":true}"#.into(),
+            })
+        })
+        .await
+    });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let (r2, hit2) = guard
+        .execute_with_key(tkey.clone(), Duration::from_secs(5), true, || async {
+            unreachable!("expect_json=true must coalesce onto valid JSON reply")
+        })
+        .await;
+    let (r1, hit1) = h1.await.unwrap();
+    assert!(!hit1);
+    assert!(hit2);
+    assert_eq!(r1.unwrap().response, r#"{"coalesced":true}"#);
+    assert_eq!(r2.unwrap().response, r#"{"coalesced":true}"#);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // 2. Single-user literal canonical text uses verbatim key and does NOT hit transcript cache.
+    let vkey = TaskDedupGuard::key("gemini-4-carbon", canonical);
+    assert_ne!(vkey, tkey);
+    let (r_single, hit_single) = guard
+        .execute_with_key(vkey, Duration::from_secs(5), false, || async {
+            Ok(WorkerEnvelope {
+                model: "gemini-4-carbon".into(),
+                effort: "default".into(),
+                response: "verbatim-only".into(),
+            })
+        })
+        .await;
+    assert!(!hit_single);
+    assert_eq!(r_single.unwrap().response, "verbatim-only");
 }
 
 #[tokio::test]

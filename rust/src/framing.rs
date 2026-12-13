@@ -5,10 +5,59 @@
 use crate::protocol::{random_hex_8, valid_text, GwError, PROMPT_BYTES};
 use crate::sse::WireRoute;
 
+/// Prefix for canonical deterministic multi-turn deduplication identities.
+pub const CANONICAL_TRANSCRIPT_PREFIX: &str = "GWM_CANONICAL_TRANSCRIPT:";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Message {
     pub role: String,
     pub text: String,
+}
+
+/// Result of framing conversation messages:
+/// - `prompt`: exact payload sent to the worker (verbatim single-user text, or random-nonce
+///   delimited blocks for multi-turn transcripts).
+/// - `canonical_transcript`: `None` for single-user verbatim passthrough (preserving exact
+///   `GW_PROMPT_REF` SHA-256 with zero extra allocation), or `Some("GWM_CANONICAL_TRANSCRIPT:[...]")`
+///   for multi-turn framed transcripts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FramedPrompt {
+    pub prompt: String,
+    pub canonical_transcript: Option<String>,
+}
+
+impl FramedPrompt {
+    /// Deterministic deduplication identity:
+    /// - exact verbatim text for single-user passthrough;
+    /// - canonical `GWM_CANONICAL_TRANSCRIPT:<json>` array of ordered `(role, text)` records
+    ///   for multi-turn framed prompts.
+    pub fn dedup_identity(&self) -> &str {
+        self.canonical_transcript.as_deref().unwrap_or(&self.prompt)
+    }
+
+    /// Returns true when the conversation was framed as a multi-turn transcript rather than
+    /// single-user verbatim passthrough.
+    pub fn is_multi_turn(&self) -> bool {
+        self.canonical_transcript.is_some()
+    }
+}
+
+/// Deterministic canonical identity for an effective multi-turn message sequence.
+///
+/// Serializes the ordered `(role, text)` records as a compact JSON array prefixed with
+/// [`CANONICAL_TRANSCRIPT_PREFIX`]. Injective on ordered `(role, text)` sequences and
+/// independent of the per-call random framing nonce.
+pub fn canonical_transcript_identity(messages: &[Message]) -> String {
+    let pairs: Vec<(&str, &str)> = messages
+        .iter()
+        .map(|m| (m.role.as_str(), m.text.as_str()))
+        .collect();
+    let serialized =
+        serde_json::to_string(&pairs).expect("string tuple JSON serialization is infallible");
+    let mut out = String::with_capacity(CANONICAL_TRANSCRIPT_PREFIX.len() + serialized.len());
+    out.push_str(CANONICAL_TRANSCRIPT_PREFIX);
+    out.push_str(&serialized);
+    out
 }
 
 /// Returns true if `text` is a leading Codex harness environment/permissions user block.
@@ -54,13 +103,13 @@ pub fn unwrap_agy_user_request(text: &str) -> Option<&str> {
     None
 }
 
-/// Zero-copy owned framing for normalized conversation messages with route/profile awareness.
-pub fn frame_messages_with_options(
+fn frame_messages_inner(
     mut messages: Vec<Message>,
     raw_profile: bool,
     route: Option<WireRoute>,
     allow_blank_system: bool,
-) -> Result<String, GwError> {
+    compute_identity: bool,
+) -> Result<FramedPrompt, GwError> {
     if messages.is_empty() {
         return Err(GwError::bad_request());
     }
@@ -99,7 +148,10 @@ pub fn frame_messages_with_options(
             if !valid_text(&text, PROMPT_BYTES) {
                 return Err(GwError::bad_request());
             }
-            return Ok(text);
+            return Ok(FramedPrompt {
+                prompt: text,
+                canonical_transcript: None,
+            });
         }
     }
 
@@ -117,7 +169,10 @@ pub fn frame_messages_with_options(
         if !valid_text(&text, PROMPT_BYTES) {
             return Err(GwError::bad_request());
         }
-        return Ok(text);
+        return Ok(FramedPrompt {
+            prompt: text,
+            canonical_transcript: None,
+        });
     }
 
     // Generate a collision-free 16-hex cryptographic nonce (matches Python `secrets.token_hex(8)`).
@@ -130,7 +185,38 @@ pub fn frame_messages_with_options(
     if !valid_text(&framed, PROMPT_BYTES) {
         return Err(GwError::bad_request());
     }
-    Ok(framed)
+    let canonical_transcript = if compute_identity {
+        Some(canonical_transcript_identity(&messages))
+    } else {
+        None
+    };
+    Ok(FramedPrompt {
+        prompt: framed,
+        canonical_transcript,
+    })
+}
+
+/// Zero-copy owned framing returning BOTH the worker prompt (randomized nonce for multi-turn)
+/// and a deterministic deduplication identity (verbatim for single-user; canonical transcript
+/// JSON for multi-turn).
+pub fn frame_messages_with_identity(
+    messages: Vec<Message>,
+    raw_profile: bool,
+    route: Option<WireRoute>,
+    allow_blank_system: bool,
+) -> Result<FramedPrompt, GwError> {
+    frame_messages_inner(messages, raw_profile, route, allow_blank_system, true)
+}
+
+/// Zero-copy owned framing for normalized conversation messages with route/profile awareness.
+pub fn frame_messages_with_options(
+    messages: Vec<Message>,
+    raw_profile: bool,
+    route: Option<WireRoute>,
+    allow_blank_system: bool,
+) -> Result<String, GwError> {
+    frame_messages_inner(messages, raw_profile, route, allow_blank_system, false)
+        .map(|fp| fp.prompt)
 }
 
 /// Zero-copy owned framing for normalized conversation messages.

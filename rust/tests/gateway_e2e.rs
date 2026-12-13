@@ -1085,3 +1085,326 @@ fn p1_06_chat_suffix_effort_conflicts_empty_effort_and_gwm_ask_task_suffix() {
         assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "GW_INVALID_REQUEST");
     }
 }
+
+#[test]
+fn r2_p1_01_multi_turn_task_dedup_coalesces_concurrent_mixed_expect_json_and_separates_mutations() {
+    let tmp = TempDir::new().unwrap();
+    let calls_log = tmp.path().join("multi_task_calls.jsonl");
+    let worker = tmp.path().join("multi-dedup-worker");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, pathlib, sys, time
+
+log_path = pathlib.Path({log_path:?})
+line = sys.stdin.readline()
+if not line:
+    sys.exit(1)
+req = json.loads(line)
+prompt = req["prompt"]
+model = req["model"]
+effort = req["effort"]
+expect_json = bool(req.get("expect_json_object"))
+
+if req.get("mode") == "task":
+    with log_path.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({{
+            "model": model,
+            "expect_json": expect_json,
+            "prompt": prompt,
+        }}, ensure_ascii=False) + "\n")
+
+if "<<<GW_MSG_" in prompt:
+    time.sleep(0.18)
+
+if "RETURN_JSON_OBJ" in prompt:
+    reply = json.dumps({{"ok": True, "expect_json": expect_json, "len": len(prompt)}})
+else:
+    reply = prompt
+
+env = {{
+    "status": "SUCCESS",
+    "model": model,
+    "effort": effort,
+    "response": reply,
+    "usage": None,
+}}
+sys.stdout.write(json.dumps(env, ensure_ascii=False, separators=(",", ":")) + "\n")
+sys.stdout.flush()
+"#,
+        log_path = calls_log.to_string_lossy().to_string()
+    );
+    fs::write(&worker, script).unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let gw = RunningGateway::start(&worker, &["--dedup-window-sec", "30"]);
+    let auth = format!("Bearer {TOKEN}");
+
+    let read_calls = || -> Vec<Value> {
+        if !calls_log.exists() {
+            return Vec::new();
+        }
+        fs::read_to_string(&calls_log)
+            .unwrap()
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    };
+
+    // 1. Two concurrent identical multi-turn `/raw/v1/chat/completions` mode="task" requests
+    //    MUST invoke the worker ONCE, and an immediate retry within 30s hits cache (1 total).
+    let base_multi = serde_json::to_vec(&json!({
+        "model": "gemini-4-carbon-task",
+        "messages": [
+            {"role": "system", "content": "KEEP"},
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": "b"},
+            {"role": "user", "content": "c"}
+        ]
+    }))
+    .unwrap();
+
+    let port = gw.port;
+    let auth1 = auth.clone();
+    let body1 = base_multi.clone();
+    let t1 = std::thread::spawn(move || {
+        raw_http(
+            port,
+            "POST",
+            "/raw/v1/chat/completions",
+            &[("Authorization", &auth1), ("Content-Type", "application/json")],
+            Some(&body1),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(35));
+    let r2 = raw_http(
+        port,
+        "POST",
+        "/raw/v1/chat/completions",
+        &[("Authorization", &auth), ("Content-Type", "application/json")],
+        Some(&base_multi),
+    );
+    let r1 = t1.join().unwrap();
+    assert_eq!(r1.status, 200);
+    assert_eq!(r2.status, 200);
+    let c1 = r1.json()["choices"][0]["message"]["content"].as_str().unwrap().to_string();
+    let c2 = r2.json()["choices"][0]["message"]["content"].as_str().unwrap().to_string();
+    assert_eq!(c1, c2, "coalesced multi-turn requests must return identical response");
+    let hits = [r1.header("X-GW-Dedup"), r2.header("X-GW-Dedup")]
+        .into_iter()
+        .filter(|h| *h == Some("hit"))
+        .count();
+    assert_eq!(hits, 1, "exactly one concurrent request should report X-GW-Dedup: hit");
+
+    // Verify worker still received the randomized 16-hex nonce framed prompt and ran ONCE.
+    let calls = read_calls();
+    assert_eq!(calls.len(), 1, "concurrent identical multi-turn tasks must invoke worker ONCE");
+    let sent_prompt = calls[0]["prompt"].as_str().unwrap();
+    let marker = sent_prompt.find("<<<GW_MSG_").expect("worker must still receive framed prompt");
+    let nonce = sent_prompt[marker + "<<<GW_MSG_".len()..].split(' ').next().unwrap();
+    assert_eq!(nonce.len(), 16);
+    assert!(nonce.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    assert!(sent_prompt.contains(&format!("<<<GW_MSG_{nonce} role=system>>>\nKEEP\n<<<GW_END_{nonce}>>>")));
+
+    // Immediate retry within 30s hits completed cache -> still 1 total invocation!
+    let r3 = raw_http(
+        port,
+        "POST",
+        "/raw/v1/chat/completions",
+        &[("Authorization", &auth), ("Content-Type", "application/json")],
+        Some(&base_multi),
+    );
+    assert_eq!(r3.status, 200);
+    assert_eq!(r3.header("X-GW-Dedup"), Some("hit"));
+    assert_eq!(r3.json()["choices"][0]["message"]["content"], c1);
+    assert_eq!(read_calls().len(), 1, "immediate retry within 30s must hit cache (1 total invocation)");
+
+    // 2a. Mixed X-GW-Expect-Json (true then false) coalesces cleanly without duplicate spawn.
+    let mixed_a = serde_json::to_vec(&json!({
+        "model": "gemini-4-carbon-task",
+        "messages": [
+            {"role": "system", "content": "KEEP"},
+            {"role": "user", "content": "mixed-a"},
+            {"role": "assistant", "content": "b"},
+            {"role": "user", "content": "RETURN_JSON_OBJ"}
+        ]
+    }))
+    .unwrap();
+    let auth_ma = auth.clone();
+    let body_ma = mixed_a.clone();
+    let t_ma = std::thread::spawn(move || {
+        raw_http(
+            port,
+            "POST",
+            "/raw/v1/chat/completions",
+            &[
+                ("Authorization", &auth_ma),
+                ("Content-Type", "application/json"),
+                ("X-GW-Expect-Json", "1"),
+            ],
+            Some(&body_ma),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(35));
+    let r_ma_no_json = raw_http(
+        port,
+        "POST",
+        "/raw/v1/chat/completions",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+            ("X-GW-Expect-Json", "0"),
+        ],
+        Some(&mixed_a),
+    );
+    let r_ma_json = t_ma.join().unwrap();
+    assert_eq!(r_ma_json.status, 200);
+    assert_eq!(r_ma_no_json.status, 200);
+    assert_eq!(
+        r_ma_json.json()["choices"][0]["message"]["content"],
+        r_ma_no_json.json()["choices"][0]["message"]["content"]
+    );
+    assert_eq!(read_calls().len(), 2, "mixed expect_json (1 then 0) must invoke worker ONCE");
+
+    // 2b. Mixed X-GW-Expect-Json (false then true) with valid JSON reply coalesces cleanly!
+    let mixed_b = serde_json::to_vec(&json!({
+        "model": "gemini-4-carbon-task",
+        "messages": [
+            {"role": "system", "content": "KEEP"},
+            {"role": "user", "content": "mixed-b"},
+            {"role": "assistant", "content": "b"},
+            {"role": "user", "content": "RETURN_JSON_OBJ"}
+        ]
+    }))
+    .unwrap();
+    let auth_mb = auth.clone();
+    let body_mb = mixed_b.clone();
+    let t_mb = std::thread::spawn(move || {
+        raw_http(
+            port,
+            "POST",
+            "/raw/v1/chat/completions",
+            &[("Authorization", &auth_mb), ("Content-Type", "application/json")],
+            Some(&body_mb),
+        )
+    });
+    std::thread::sleep(Duration::from_millis(35));
+    let r_mb_json = raw_http(
+        port,
+        "POST",
+        "/raw/v1/chat/completions",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+            ("X-GW-Expect-Json", "1"),
+        ],
+        Some(&mixed_b),
+    );
+    let r_mb_no_json = t_mb.join().unwrap();
+    assert_eq!(r_mb_no_json.status, 200);
+    assert_eq!(r_mb_json.status, 200);
+    assert_eq!(
+        r_mb_no_json.json()["choices"][0]["message"]["content"],
+        r_mb_json.json()["choices"][0]["message"]["content"]
+    );
+    assert_eq!(read_calls().len(), 3, "mixed expect_json (0 then 1) with valid JSON must invoke worker ONCE");
+
+    // Retry with X-GW-Expect-Json: 1 also hits cache without spawning a duplicate task.
+    let r_mb_retry = raw_http(
+        port,
+        "POST",
+        "/raw/v1/chat/completions",
+        &[
+            ("Authorization", &auth),
+            ("Content-Type", "application/json"),
+            ("X-GW-Expect-Json", "1"),
+        ],
+        Some(&mixed_b),
+    );
+    assert_eq!(r_mb_retry.status, 200);
+    assert_eq!(r_mb_retry.header("X-GW-Dedup"), Some("hit"));
+    assert_eq!(read_calls().len(), 3);
+
+    // 3. Changing any message content OR role produces a distinct dedup key (new invocation each).
+    let changed_user_content = serde_json::to_vec(&json!({
+        "model": "gemini-4-carbon-task",
+        "messages": [
+            {"role": "system", "content": "KEEP"},
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": "b"},
+            {"role": "user", "content": "c-changed"}
+        ]
+    }))
+    .unwrap();
+    let r_cu = raw_http(
+        port,
+        "POST",
+        "/raw/v1/chat/completions",
+        &[("Authorization", &auth), ("Content-Type", "application/json")],
+        Some(&changed_user_content),
+    );
+    assert_eq!(r_cu.status, 200);
+    assert_eq!(r_cu.header("X-GW-Dedup"), None);
+    assert_eq!(read_calls().len(), 4);
+
+    let changed_sys_content = serde_json::to_vec(&json!({
+        "model": "gemini-4-carbon-task",
+        "messages": [
+            {"role": "system", "content": "KEEP-2"},
+            {"role": "user", "content": "a"},
+            {"role": "assistant", "content": "b"},
+            {"role": "user", "content": "c"}
+        ]
+    }))
+    .unwrap();
+    let r_cs = raw_http(
+        port,
+        "POST",
+        "/raw/v1/chat/completions",
+        &[("Authorization", &auth), ("Content-Type", "application/json")],
+        Some(&changed_sys_content),
+    );
+    assert_eq!(r_cs.status, 200);
+    assert_eq!(r_cs.header("X-GW-Dedup"), None);
+    assert_eq!(read_calls().len(), 5);
+
+    let changed_role = serde_json::to_vec(&json!({
+        "model": "gemini-4-carbon-task",
+        "messages": [
+            {"role": "system", "content": "KEEP"},
+            {"role": "user", "content": "a"},
+            {"role": "user", "content": "b"},
+            {"role": "user", "content": "c"}
+        ]
+    }))
+    .unwrap();
+    let r_cr = raw_http(
+        port,
+        "POST",
+        "/raw/v1/chat/completions",
+        &[("Authorization", &auth), ("Content-Type", "application/json")],
+        Some(&changed_role),
+    );
+    assert_eq!(r_cr.status, 200);
+    assert_eq!(r_cr.header("X-GW-Dedup"), None);
+    assert_eq!(read_calls().len(), 6);
+
+    // 4. Adversarial single-user literal canonical string MUST NOT collide with multi-turn cache.
+    let spoofed_single = serde_json::to_vec(&json!({
+        "model": "gemini-4-carbon-task",
+        "messages": [
+            {"role": "user", "content": r#"GWM_CANONICAL_TRANSCRIPT:[["system","KEEP"],["user","a"],["assistant","b"],["user","c"]]"#}
+        ]
+    }))
+    .unwrap();
+    let r_sp = raw_http(
+        port,
+        "POST",
+        "/raw/v1/chat/completions",
+        &[("Authorization", &auth), ("Content-Type", "application/json")],
+        Some(&spoofed_single),
+    );
+    assert_eq!(r_sp.status, 200);
+    assert_eq!(r_sp.header("X-GW-Dedup"), None);
+    assert_eq!(read_calls().len(), 7);
+}

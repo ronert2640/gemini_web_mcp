@@ -24,7 +24,7 @@ use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::dedup::TaskDedupGuard;
-use crate::framing::{frame_messages_with_options, Message};
+use crate::framing::{frame_messages_with_identity, FramedPrompt, Message};
 use crate::prompt_ref::{
     parse_prompt_ref, resolve_prompt_ref_parsed, validate_prompt_ref_dir, PROMPT_REF_PREFIX,
 };
@@ -811,7 +811,7 @@ fn parse_openai_request(
     obj: &mut Map<String, Value>,
     responses: bool,
     profile: Profile,
-) -> Result<(String, Option<String>, String, bool), GwError> {
+) -> Result<(String, Option<String>, FramedPrompt, bool), GwError> {
     let raw_profile = profile == Profile::Raw;
     let allow_blank_system = profile != Profile::Standard;
     let route = if responses {
@@ -887,9 +887,9 @@ fn parse_openai_request(
                 role: "user".into(),
                 text: s,
             });
-            let prompt =
-                frame_messages_with_options(messages, raw_profile, Some(route), allow_blank_system)?;
-            return Ok((model, effort, prompt, stream));
+            let framed =
+                frame_messages_with_identity(messages, raw_profile, Some(route), allow_blank_system)?;
+            return Ok((model, effort, framed, stream));
         }
     }
 
@@ -918,16 +918,16 @@ fn parse_openai_request(
         messages.push(Message { role, text });
     }
 
-    let prompt =
-        frame_messages_with_options(messages, raw_profile, Some(route), allow_blank_system)?;
-    Ok((model, effort, prompt, stream))
+    let framed =
+        frame_messages_with_identity(messages, raw_profile, Some(route), allow_blank_system)?;
+    Ok((model, effort, framed, stream))
 }
 
 fn parse_vertex_request(
     obj: &mut Map<String, Value>,
     model: String,
     profile: Profile,
-) -> Result<(String, String), GwError> {
+) -> Result<(String, FramedPrompt), GwError> {
     let raw_profile = profile == Profile::Raw;
     let allow_blank_system = profile != Profile::Standard;
     check_allowed_fields(obj, &["contents", "systemInstruction"])?;
@@ -966,13 +966,13 @@ fn parse_vertex_request(
             text: extract_text_parts_owned(parts, None, false)?,
         });
     }
-    let prompt = frame_messages_with_options(
+    let framed = frame_messages_with_identity(
         messages,
         raw_profile,
         Some(WireRoute::Gemini),
         allow_blank_system,
     )?;
-    Ok((model, prompt))
+    Ok((model, framed))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1003,7 +1003,7 @@ async fn handle_inference(
     };
 
     let raw_profile = profile == Profile::Raw;
-    let (raw_model, effort, mut prompt, is_stream) = match route {
+    let (raw_model, effort, mut framed, is_stream) = match route {
         WireRoute::Vertex | WireRoute::Gemini => {
             let m = match path_model {
                 Some(m) => m,
@@ -1037,9 +1037,9 @@ async fn handle_inference(
     // Opt-in `--allow-prompt-ref <dir>` sidecar resolution (ONLY on /raw/ routes).
     // Fail closed with 400 if a `/raw/` prompt carries `GW_PROMPT_REF:` while `--allow-prompt-ref` is unset.
     let mut existing_ref_sha: Option<String> = None;
-    if raw_profile {
+    if raw_profile && !framed.is_multi_turn() {
         if let Some(ref allowed_dir) = state.allow_prompt_ref {
-            let parsed_ref = match parse_prompt_ref(&prompt) {
+            let parsed_ref = match parse_prompt_ref(&framed.prompt) {
                 Ok(p) => p.map(|r| (r.id.to_string(), r.sha256.to_string())),
                 Err(e) => return error_response(&e),
             };
@@ -1059,19 +1059,20 @@ async fn handle_inference(
                                     .dedup
                                     .remember_ref(&decision.model, &ref_id, &ref_sha);
                             }
-                            prompt = resolved;
+                            framed.prompt = resolved;
                         }
                         Err(e) => return error_response(&e),
                     }
                 }
             }
-        } else if prompt.trim().starts_with(PROMPT_REF_PREFIX) {
+        } else if framed.prompt.trim().starts_with(PROMPT_REF_PREFIX) {
             return error_response(&GwError::bad_request());
         }
     }
 
+    let canonical_transcript = framed.canonical_transcript;
     let worker_req = match validate_worker_request(
-        prompt,
+        framed.prompt,
         &decision.model,
         decision.effort,
         decision.mode,
@@ -1089,6 +1090,7 @@ async fn handle_inference(
             route,
             decision,
             worker_req,
+            canonical_transcript,
             existing_ref_sha,
             timeout,
             expect_json,
@@ -1100,6 +1102,7 @@ async fn handle_inference(
         &state,
         &decision,
         &worker_req,
+        canonical_transcript.as_deref(),
         existing_ref_sha.as_deref(),
         timeout,
         expect_json,
@@ -1129,6 +1132,7 @@ async fn execute_with_dedup(
     state: &GatewayState,
     decision: &RouteDecision,
     worker_req: &WorkerRequest,
+    canonical_transcript: Option<&str>,
     existing_ref_sha: Option<&str>,
     req_timeout: Duration,
     expect_json: bool,
@@ -1146,11 +1150,14 @@ async fn execute_with_dedup(
         let mut shared_req = worker_req.clone();
         shared_req.timeout_sec = state.timeout_sec;
         let worker_budget = Duration::from_secs(state.timeout_sec);
+        let dedup_key = match canonical_transcript {
+            Some(canonical) => TaskDedupGuard::transcript_key(&decision.model, canonical),
+            None => TaskDedupGuard::key(&decision.model, &worker_req.prompt),
+        };
         state
             .dedup
-            .execute(
-                &decision.model,
-                &worker_req.prompt,
+            .execute_with_key(
+                dedup_key,
                 req_timeout,
                 expect_json,
                 move || async move { run_worker_call(&pool, &shared_req, worker_budget).await },
@@ -1183,6 +1190,7 @@ fn stream_inference(
     route: WireRoute,
     decision: RouteDecision,
     worker_req: WorkerRequest,
+    canonical_transcript: Option<String>,
     existing_ref_sha: Option<String>,
     timeout: Duration,
     expect_json: bool,
@@ -1208,6 +1216,7 @@ fn stream_inference(
             &state,
             &decision,
             &worker_req,
+            canonical_transcript.as_deref(),
             existing_ref_sha.as_deref(),
             timeout,
             expect_json,
@@ -1455,6 +1464,7 @@ async fn handle_mcp(
                 &state,
                 &decision,
                 &worker_req,
+                None,
                 None,
                 Duration::from_secs(budget),
                 expect_json,
