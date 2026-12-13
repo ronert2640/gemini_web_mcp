@@ -901,6 +901,7 @@ def application(
                     if effort is _UNSET and requested_effort is not _UNSET:
                         effort = requested_effort
                 routed = route_model(model, mode, effort)
+                check(routed["model"] in b.MODELS and routed["effort"] in b.EFFORTS)
                 gw_headers = {
                     "X-GW-Model": routed["model"],
                     "X-GW-Mode": routed["mode"],

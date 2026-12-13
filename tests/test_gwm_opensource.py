@@ -410,6 +410,30 @@ def test_gateway_raw_text_harness_parity_and_models(tmp_path: Path):
             )
             assert r_dup_to.status == 400
 
+            # R2 P1-1: CR/LF + Unicode invalid models/efforts return 400 cleanly (never crash headers)
+            for bad_payload in (
+                {"model": "bad\r\nInjected: 1", "messages": [{"role": "user", "content": "hi"}]},
+                {"model": "中文模型", "messages": [{"role": "user", "content": "hi"}]},
+                {"model": "gemini-4-carbon", "reasoning_effort": "bad\r\nInjected: 1", "messages": [{"role": "user", "content": "hi"}]},
+            ):
+                r_bad = await client.post("/raw/v1/chat/completions", headers=headers, data=json.dumps(bad_payload))
+                assert r_bad.status == 400
+                assert r_bad.headers["X-GW-Error-Tag"] == "GW_INVALID_REQUEST"
+                assert "Injected" not in r_bad.headers
+                assert "X-GW-Model" not in r_bad.headers
+
+            # R2 P1-1: Unknown model MUST NOT unlink GW_PROMPT_REF sidecar file before rejecting
+            keep_tok = check_clients.write_prompt_ref(ref_dir, "preserve sidecar on unknown model")
+            keep_id = keep_tok.split(":")[1]
+            r_unk_ref = await client.post(
+                "/raw/v1/chat/completions",
+                headers=headers,
+                data=json.dumps({"model": "unknown-model-task", "messages": [{"role": "user", "content": keep_tok}]}),
+            )
+            assert r_unk_ref.status == 400
+            assert r_unk_ref.headers["X-GW-Error-Tag"] == "GW_INVALID_REQUEST"
+            assert (ref_dir / keep_id).is_file()
+
     asyncio.run(scenario())
 
 
