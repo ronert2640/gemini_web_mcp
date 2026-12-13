@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import hashlib
 import importlib
 import json
@@ -229,6 +230,7 @@ def test_init_workspace_shell_quoting_prevents_injection(tmp_path: Path):
         port=8765,
         cdp_url="http://127.0.0.1:29229",
         node_bin=str(fake_node),
+        selectors_file=tmp_path / f"sel space $HOME;touch {sentinel}",
     )
     env_file = tricky_cfg / "gateway.env"
     worker1 = tricky_state / "workers" / "worker-1"
@@ -246,6 +248,136 @@ def test_init_workspace_shell_quoting_prevents_injection(tmp_path: Path):
     assert src_check.returncode == 0, src_check.stderr
     assert src_check.stdout == str(tricky_state.resolve())
     assert not sentinel.exists()
+
+
+def test_init_workspace_local_worker_cooperative_flock_and_login_lease(tmp_path: Path):
+    """P1-02: generated local worker-{slot} enforces login lease, shared alpha-mcp.lock, exclusive slot lock, and env preservation."""
+    state_dir = tmp_path / "state"
+    config_dir = tmp_path / "config"
+    lock_dir = tmp_path / "locks"
+    lease_file = tmp_path / "approved"
+    marker_file = tmp_path / "executed.log"
+    default_selectors = tmp_path / "default selectors.json"
+    default_selectors.write_text("{}", encoding="utf-8")
+
+    fake_node = tmp_path / "fake-node"
+    fake_node.write_text(
+        "#!/usr/bin/env bash\n"
+        f'printf "RAN slot=%s cdp=%s sel=%s\\n" "${{GWM_SLOT:-}}" "${{GWM_CDP_URL:-}}" "${{GWM_SELECTORS_FILE:-}}" >> {str(marker_file)!r}\n'
+        'printf "slot=%s cdp=%s sel=%s\\n" "${GWM_SLOT:-}" "${GWM_CDP_URL:-}" "${GWM_SELECTORS_FILE:-}"\n'
+        'if [[ -n "${TEST_HOLD_SEC:-}" ]]; then sleep "$TEST_HOLD_SEC"; fi\n',
+        encoding="utf-8",
+    )
+    os.chmod(fake_node, 0o700)
+
+    cli.init_workspace(
+        state_dir=state_dir,
+        config_dir=config_dir,
+        slots=12,
+        port=8765,
+        cdp_url="http://127.0.0.1:29444",
+        node_bin=str(fake_node),
+        selectors_file=default_selectors,
+    )
+    # verify_slots MUST succeed across all 1..12 slots (no digit/FD token collision!)
+    check_clients.verify_slots(state_dir / "workers", slots=12)
+
+    worker1 = state_dir / "workers" / "worker-1"
+    worker2 = state_dir / "workers" / "worker-2"
+    base_env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "GWM_LOCK_DIR": str(lock_dir),
+        "GWM_LOGIN_LEASE_FILE": str(lease_file),
+    }
+
+    # 1. Normal execution creates locks and preserves GWM_SLOT, GWM_CDP_URL, and GWM_SELECTORS_FILE
+    ok = subprocess.run([str(worker1)], env=base_env, capture_output=True, text=True)
+    assert ok.returncode == 0, ok.stderr
+    assert f"slot=1 cdp=http://127.0.0.1:29444 sel={default_selectors}" in ok.stdout
+    assert (lock_dir / "alpha-mcp.lock").is_file()
+    assert (lock_dir / "alpha-mcp-1.lock").is_file()
+
+    # Runtime override of GWM_CDP_URL and GWM_SELECTORS_FILE is preserved
+    override_env = {
+        **base_env,
+        "GWM_CDP_URL": "http://127.0.0.1:29555",
+        "GWM_SELECTORS_FILE": "/tmp/override selectors.json",
+    }
+    ok_ov = subprocess.run([str(worker1)], env=override_env, capture_output=True, text=True)
+    assert ok_ov.returncode == 0, ok_ov.stderr
+    assert "slot=1 cdp=http://127.0.0.1:29555 sel=/tmp/override selectors.json" in ok_ov.stdout
+
+    # 2. Active exclusive alpha-mcp.lock causes worker-1 to yield with exit 75 without invoking node
+    marker_file.unlink(missing_ok=True)
+    global_lock = lock_dir / "alpha-mcp.lock"
+    with open(global_lock, "r+b") as gfh:
+        fcntl.flock(gfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            res_global = subprocess.run([str(worker1)], env=base_env, capture_output=True, text=True, timeout=5)
+            assert res_global.returncode == 75
+            assert not marker_file.exists()
+        finally:
+            fcntl.flock(gfh.fileno(), fcntl.LOCK_UN)
+
+    # 3. Active exclusive alpha-mcp-1.lock causes worker-1 to exit 75, while worker-2 STILL succeeds concurrently
+    slot1_lock = lock_dir / "alpha-mcp-1.lock"
+    with open(slot1_lock, "r+b") as sfh:
+        fcntl.flock(sfh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        try:
+            res_slot1 = subprocess.run([str(worker1)], env=base_env, capture_output=True, text=True, timeout=5)
+            assert res_slot1.returncode == 75
+            assert not marker_file.exists()
+
+            res_slot2 = subprocess.run([str(worker2)], env=base_env, capture_output=True, text=True, timeout=5)
+            assert res_slot2.returncode == 0, res_slot2.stderr
+            assert "slot=2 " in res_slot2.stdout
+        finally:
+            fcntl.flock(sfh.fileno(), fcntl.LOCK_UN)
+
+    # 4. Cross-process live contention: while worker-1 is actively running, a second worker-1 exits 75
+    #    and an external exclusive probe on alpha-mcp.lock fails with BlockingIOError (shared lock held!)
+    proc = subprocess.Popen(
+        [str(worker1)],
+        env={**base_env, "TEST_HOLD_SEC": "1.5"},
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        # Wait briefly until worker-1 holds its slot lock
+        import time
+        deadline = time.monotonic() + 3.0
+        acquired = False
+        while time.monotonic() < deadline:
+            with open(slot1_lock, "r+b") as probe:
+                try:
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(probe.fileno(), fcntl.LOCK_UN)
+                except BlockingIOError:
+                    acquired = True
+                    break
+            time.sleep(0.02)
+        assert acquired, "running worker-1 did not hold exclusive alpha-mcp-1.lock"
+
+        # Global lock must also be held shared (so exclusive LOCK_EX | LOCK_NB fails)
+        with open(global_lock, "r+b") as gprobe:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(gprobe.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        # Second worker-1 must immediately exit 75
+        res_dup = subprocess.run([str(worker1)], env=base_env, capture_output=True, text=True, timeout=5)
+        assert res_dup.returncode == 75
+    finally:
+        out, err = proc.communicate(timeout=5)
+        assert proc.returncode == 0, err
+
+    # 5. Active login lease marker causes worker-1 to exit 75 without invoking node
+    marker_file.unlink(missing_ok=True)
+    lease_file.write_text("approved\n", encoding="utf-8")
+    res_lease = subprocess.run([str(worker1)], env=base_env, capture_output=True, text=True, timeout=5)
+    assert res_lease.returncode == 75
+    assert "browser_unavailable" in res_lease.stderr
+    assert not marker_file.exists()
 
 
 def test_check_node_requires_v22_and_help_survives_bad_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
@@ -642,11 +774,64 @@ def test_check_clients_unlinks_sidecar_on_failure(tmp_path: Path, monkeypatch: p
     ref_dir = tmp_path / "refs"
     ref_dir.mkdir(mode=0o700)
     os.chmod(ref_dir, 0o700)
-    monkeypatch.setattr(check_clients, "AGY_INLINE_LIMIT", 10)
+    monkeypatch.setattr(check_clients, "AGY_INLINE_BYTE_LIMIT", 10)
     monkeypatch.setattr(check_clients.subprocess, "run", lambda *a, **kw: (_ for _ in ()).throw(OSError("no agy")))
     ok = check_clients.check("agy", 8765, "T" * 40, "gemini-4-carbon-chat-high", "a" * 50, prompt_ref_dir=ref_dir)
     assert ok is False
     assert list(ref_dir.iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "label,prompt,expect_sidecar",
+    [
+        ("exact_boundary_inline", "a" * (check_clients.AGY_INLINE_BYTE_LIMIT - 2), False),
+        ("exact_boundary_over_by_1", "a" * (check_clients.AGY_INLINE_BYTE_LIMIT - 1), True),
+        ("cjk_100k_300kb_utf8", "中" * 100_000, True),
+        ("cjk_40k_120kb_inline", "中" * 40_000, False),
+        ("emoji_50k_200kb_utf8", "🙂" * 50_000, True),
+        ("quotes_95k_190kb_escaped", '"' * 95_000, True),
+        ("backslashes_95k_190kb_escaped", "\\" * 95_000, True),
+    ],
+)
+def test_check_clients_agy_wire_byte_sidecar_threshold(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+    prompt: str,
+    expect_sidecar: bool,
+):
+    """P1-07: AGY sidecar switch uses serialized UTF-8/JSON wire bytes, not Python character count."""
+    ref_dir = tmp_path / "refs"
+    ref_dir.mkdir(mode=0o700)
+    os.chmod(ref_dir, 0o700)
+    captured: dict = {}
+
+    def fake_run(cmd, **kw):
+        raw_input = kw["input"]
+        captured["wire_bytes"] = len(raw_input)
+        event = json.loads(raw_input.decode("utf-8"))
+        content = event["message"]["content"]
+        captured["content"] = content
+        if content.startswith("GW_PROMPT_REF:"):
+            _, ref_id, digest = content.split(":")
+            sidecar_bytes = (ref_dir / ref_id).read_bytes()
+            assert hashlib.sha256(sidecar_bytes).hexdigest() == digest
+            captured["sidecar_text"] = sidecar_bytes.decode("utf-8")
+        stdout = json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}) + "\n"
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout.encode("utf-8"), stderr=b"")
+
+    monkeypatch.setattr(check_clients.subprocess, "run", fake_run)
+    ok = check_clients.check("agy", 8765, "T" * 40, "gemini-4-carbon-chat-high", prompt, prompt_ref_dir=ref_dir)
+    assert ok is True, label
+    if expect_sidecar:
+        assert captured["content"].startswith("GW_PROMPT_REF:"), label
+        assert captured["sidecar_text"] == prompt, label
+        assert captured["wire_bytes"] < 256, label
+    else:
+        assert captured["content"] == prompt, label
+        # Inline UTF-8 wire payload must stay strictly under AGY's 191,985-byte cap (no \uXXXX bloat)
+        assert captured["wire_bytes"] < 191_985, label
+    assert list(ref_dir.iterdir()) == [], f"sidecar leaked for {label}"
 
 
 def test_harness_configs_and_agents_no_hardcoded_paths(tmp_path: Path):
@@ -883,29 +1068,30 @@ def test_zero_secrets_private_ips_or_repo_hardcoding_in_gwm():
     assert not violations, "\n".join(violations)
 
 
-def test_zero_leftover_legacy_prefix_references_in_gwm_python_docs_templates():
-    """Assert zero leftover old package identifiers across gwm/ (excluding rust/ & magpie-plugin/)."""
+def test_zero_leftover_legacy_prefix_references_across_gwm():
+    """Assert zero leftover old package identifiers across all source/doc files under gwm/ (incl. rust/, magpie-plugin/, docs/)."""
     old_short = "a" + "gm"
     old_long = "anti" + "gravity-" + "gemini-web"
     pattern = re.compile(rf"\b{old_short}\b|{old_short}_|{old_short}-|{old_short}config|{old_short}plugin|{old_long}", re.IGNORECASE)
-    skip_dirs = {".git", "__pycache__", "node_modules", "target", ".pytest_cache", "rust", "magpie-plugin"}
+    skip_dirs = {".git", "__pycache__", "node_modules", "target", ".pytest_cache"}
     violations = []
-    scanned = 0
+    scanned_paths: set[str] = set()
     for path in GWM_ROOT.rglob("*"):
         rel = path.relative_to(GWM_ROOT)
         if any(part in skip_dirs for part in rel.parts) or not path.is_file():
-            continue
-        if rel == Path("docs/BENCHMARK_RUST.md"):
             continue
         try:
             content = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:
             continue
-        scanned += 1
+        scanned_paths.add(rel.as_posix())
         for lineno, line in enumerate(content.splitlines(), 1):
             if pattern.search(line):
                 violations.append(f"{rel}:{lineno}: {line.strip()}")
-    assert scanned >= 15
+    assert len(scanned_paths) >= 30
+    assert "rust/Cargo.toml" in scanned_paths
+    assert "magpie-plugin/package.json" in scanned_paths
+    assert "docs/BENCHMARK_RUST.md" in scanned_paths
     assert not violations, "\n".join(violations)
 
 

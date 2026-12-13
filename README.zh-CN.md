@@ -13,7 +13,7 @@
 | 组件 | 路径 | 语言 | 核心职责 |
 | :--- | :--- | :--- | :--- |
 | **Python MCP 与无损网关** | `gwm/src/gwm/` | Python 3.11+ & Node 22 ESM | `gwm-mcp`（`gemini_ask`、`gemini_task_*` 持久化异步任务）、`gwm-agents`（`gemini_delegate` 最多 `1..12` 角色并行代理）、`gwm-gateway`（`/v1/*`、`/text/*`、`/raw/*`、`--allow-prompt-ref`）、`gwm-py`（`init` / `doctor`）。 |
-| **Rust 高性能核心** | `gwm/rust/` | Rust（异步回环） | 高吞吐、低内存占用的 `gwm gateway`（支持 `GWM_STATE_DIR`/`GWM_SLOTS` 自动发现与 `127.0.0.1`/`localhost`/`::1` 回环绑定）与零冷启动 `gwm ask` CLI，与 Python 网关语义等价，在宿主机代理与帧处理路径上提供 10x–100x+ 提速。 |
+| **Rust 高性能核心** | `gwm/rust/` | Rust（异步回环） | 高吞吐、低内存占用的 `gwm gateway`（支持 `GWM_STATE_DIR`/`GWM_SLOTS` 自动发现与 `127.0.0.1`/`localhost`/`::1` 回环绑定）与零冷启动 `gwm ask` CLI，与 Python 网关语义等价，可复现基准最高实现 44.4× CLI 调度提速、5.77× 大载荷 HTTP 解析吞吐提升与 9.98× 更低空闲 RSS 内存占用。 |
 | **原生 Magpie 插件（Option A）** | `gwm/magpie-plugin/` | Node.js 22 ESM | 原生 Magpie Provider（`GwmPlugin`，默认本地侧车端口 `14330`，支持 `local` 直连 CDP 与 `remote` 远程网关转发）、协作式 `flock` 槽位池、Console 控制台以及 `GW-MCP-03` 标签页隔离不变量。 |
 | **脱敏模板与 systemd 单元** | `gwm/templates/` | Bash / systemd | 无私有 IP/密钥硬编码的本地 Xvfb Chromium 启动脚本、远程 SSH 槽位脚本、`run-next.sh` 协作锁包装器与安全加固 systemd 服务模板。 |
 

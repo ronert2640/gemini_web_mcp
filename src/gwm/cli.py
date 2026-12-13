@@ -88,6 +88,7 @@ def init_workspace(
     cdp_url: str = "http://127.0.0.1:29229",
     proxy_url: str = "",
     node_bin: str = "node",
+    selectors_file: Path | str | None = None,
     force: bool = False,
 ) -> dict:
     """Initialize private 0700 state/config dirs, 0600 gateway token, and executable slot launchers."""
@@ -98,6 +99,11 @@ def init_workspace(
     cdp_url = validate_cdp_url(cdp_url)
     proxy_url = validate_proxy_url(proxy_url)
     node_bin = _validate_single_line_path(node_bin.strip(), "node_bin")
+    selectors_str = ""
+    if selectors_file is not None:
+        raw_selectors = str(selectors_file).strip()
+        if raw_selectors:
+            selectors_str = _validate_single_line_path(raw_selectors, "selectors_file")
 
     state_dir = _ensure_private_dir(state_dir.expanduser().resolve())
     config_dir = _ensure_private_dir(config_dir.expanduser().resolve())
@@ -139,6 +145,7 @@ def init_workspace(
         f"GW_PACE_FILE={_quote_env_value(str(pace_file), 'GW_PACE_FILE')}",
         f"GWM_PROXY_URL={_quote_env_value(proxy_url, 'GWM_PROXY_URL')}",
         f"GWM_PROMPT_REF_DIR={_quote_env_value(str(prompt_ref_dir), 'GWM_PROMPT_REF_DIR')}",
+        f"GWM_SELECTORS_FILE={_quote_env_value(selectors_str, 'GWM_SELECTORS_FILE')}",
         f"GWM_NODE_BIN={_quote_env_value(node_bin, 'GWM_NODE_BIN')}",
         "",
     ])
@@ -149,16 +156,50 @@ def init_workspace(
     quoted_cdp = shlex.quote(cdp_url)
     quoted_node = shlex.quote(node_bin)
     quoted_worker = shlex.quote(worker_mjs)
+    quoted_selectors = shlex.quote(selectors_str) if selectors_str else "''"
     created_workers: list[str] = []
     for slot in range(1, slots + 1):
         worker_path = workers_dir / f"worker-{slot}"
         script = "\n".join([
             "#!/usr/bin/env bash",
             "set -euo pipefail",
+            "umask 077",
             f"export GWM_SLOT={slot}",
             f"export GW_SLOT={slot}",
+            'GWM_LOCK_DIR="${GWM_LOCK_DIR:-${GWM_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}}}"',
+            'GWM_LOCK_PREFIX="${GWM_LOCK_PREFIX:-alpha-mcp}"',
+            'GWM_LOGIN_LEASE_FILE="${GWM_LOGIN_LEASE_FILE:-/run/gemini-console/approved}"',
+            'if [[ -e "$GWM_LOGIN_LEASE_FILE" ]]; then',
+            '  echo "browser_unavailable" >&2',
+            "  exit 75",
+            "fi",
+            "if ! command -v flock >/dev/null 2>&1; then",
+            '  echo "browser_unavailable" >&2',
+            "  exit 69",
+            "fi",
+            'if [[ ! -d "$GWM_LOCK_DIR" ]]; then',
+            '  mkdir -p -m 0700 "$GWM_LOCK_DIR"',
+            "fi",
+            'GWM_GLOBAL_LOCK="${GWM_LOCK_DIR}/${GWM_LOCK_PREFIX}.lock"',
+            'GWM_SLOT_LOCK="${GWM_LOCK_DIR}/${GWM_LOCK_PREFIX}-${GWM_SLOT}.lock"',
+            'if [[ -L "$GWM_GLOBAL_LOCK" || -L "$GWM_SLOT_LOCK" ]]; then',
+            '  echo "invalid_request" >&2',
+            "  exit 64",
+            "fi",
+            'exec 3>>"$GWM_GLOBAL_LOCK"',
+            "if ! flock -s -n -E 75 3; then",
+            "  exit 75",
+            "fi",
+            'exec 4>>"$GWM_SLOT_LOCK"',
+            "if ! flock -x -n -E 75 4; then",
+            "  exit 75",
+            "fi",
             f"GWM_DEFAULT_CDP_URL={quoted_cdp}",
             'export GWM_CDP_URL="${GWM_CDP_URL:-$GWM_DEFAULT_CDP_URL}"',
+            f"GWM_DEFAULT_SELECTORS_FILE={quoted_selectors}",
+            'if [[ -n "${GWM_SELECTORS_FILE:-$GWM_DEFAULT_SELECTORS_FILE}" ]]; then',
+            '  export GWM_SELECTORS_FILE="${GWM_SELECTORS_FILE:-$GWM_DEFAULT_SELECTORS_FILE}"',
+            "fi",
             f"exec {quoted_node} --no-warnings {quoted_worker}",
             "",
         ])
@@ -392,6 +433,7 @@ def main(argv=None) -> int:
                 cdp_url=args.cdp_url or cfg.cdp_url,
                 proxy_url=args.proxy_url if args.proxy_url is not None else cfg.proxy_url,
                 node_bin=args.node_bin or cfg.node_bin,
+                selectors_file=cfg.selectors_file,
                 force=args.force,
             )
             print(json.dumps(summary, indent=2))

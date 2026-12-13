@@ -13,7 +13,7 @@
 | Component | Path | Language | Purpose |
 | :--- | :--- | :--- | :--- |
 | **Python MCP & Lossless Gateway** | `gwm/src/gwm/` | Python 3.11+ & Node 22 ESM | `gwm-mcp` (`gemini_ask`, `gemini_task_*`), `gwm-agents` (`gemini_delegate` `1..12`-role parallel), `gwm-gateway` (`/v1/*`, `/text/*`, `/raw/*`, `--allow-prompt-ref`), `gwm-py` (`init` / `doctor`). |
-| **Rust Performance Core** | `gwm/rust/` | Rust (async loopback) | Drop-in high-throughput `gwm gateway` (`GWM_STATE_DIR`/`GWM_SLOTS` env fallback + `127.0.0.1`/`localhost`/`::1` loopback) & zero-cold-start `gwm ask` CLI matching Python gateway semantics with 10x–100x+ host-side speedup and minimal RSS. |
+| **Rust Performance Core** | `gwm/rust/` | Rust (async loopback) | Drop-in high-throughput `gwm gateway` (`GWM_STATE_DIR`/`GWM_SLOTS` env fallback + `127.0.0.1`/`localhost`/`::1` loopback) & zero-cold-start `gwm ask` CLI matching Python gateway semantics with reproduced benchmarks up to 44.4× CLI dispatch, 5.77× large-payload HTTP parsing, and 9.98× lower idle RSS. |
 | **Native Magpie Plugin (Option A)** | `gwm/magpie-plugin/` | Node.js 22 ESM | First-class Magpie provider (`GwmPlugin`, default sidecar port `14330`, `local` direct CDP or `remote` gateway forwarding), cooperative `flock` slot pool, Console UI, and `GW-MCP-03` tab isolation. |
 | **Templates & Systemd Units** | `gwm/templates/` | Bash / systemd | Hardened, sanitized templates for local Xvfb Chromium, remote SSH slot workers, cooperative `run-next.sh`, and user/system systemd units. |
 

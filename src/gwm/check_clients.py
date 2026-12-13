@@ -29,7 +29,12 @@ GW_ERROR_TAGS = frozenset(_bridge.TOOL_ERRORS | {
     "GW_TASK_REMOTE_UNKNOWN",
 })
 GW_TAG_RE = re.compile(r"\b(GW_[A-Z0-9_]+)\b")
-AGY_INLINE_LIMIT = 180_000
+AGY_INLINE_BYTE_LIMIT = 180_000
+
+
+def agy_inline_wire_bytes(prompt: str) -> int:
+    """Return serialized UTF-8 JSON wire byte length for an AGY inline prompt string."""
+    return len(json.dumps(prompt, ensure_ascii=False).encode("utf-8"))
 
 
 def _normalize_slot_token(word: str, slot_str: str) -> str:
@@ -261,9 +266,13 @@ def check(
                     "--input-format", "stream-json", "--print-timeout", "7250s", "--disable-slash-commands",
                 ]
                 payload = prompt
-                if prompt_ref_dir is not None and profile == "raw" and len(prompt) > AGY_INLINE_LIMIT:
+                if (
+                    prompt_ref_dir is not None
+                    and profile == "raw"
+                    and agy_inline_wire_bytes(prompt) > AGY_INLINE_BYTE_LIMIT
+                ):
                     ref_dir_fd, ref_id, payload = _write_prompt_ref_fd(prompt_ref_dir, prompt)
-                wire_prompt = json.dumps({"event": "user", "message": {"content": payload}}) + "\n"
+                wire_prompt = json.dumps({"event": "user", "message": {"content": payload}}, ensure_ascii=False) + "\n"
 
             start = time.monotonic()
             stdout_raw = ""
