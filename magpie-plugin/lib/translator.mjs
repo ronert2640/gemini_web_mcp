@@ -81,7 +81,7 @@ function sha256Hex(text) {
 }
 
 export function canonicalTranscriptKey(records) {
-  return sha256Hex(`GWM_CANONICAL_TRANSCRIPT:${JSON.stringify(records)}`)
+  return `framed:${sha256Hex(JSON.stringify(records))}`
 }
 
 function validateBuiltPrompt(out, { rawMode = false } = {}) {

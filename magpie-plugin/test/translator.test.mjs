@@ -992,3 +992,87 @@ test("R2-P1-02: lossless multi-turn role & whitespace preservation (no silent em
   const anthBlocksFramed = buildPromptText(anthBlocks)
   assert.match(anthBlocksFramed, /<<<GW_MSG_([0-9a-f]{16}) role=system>>>\n  KEEP\n\n<<<GW_END_\1>>>/)
 })
+
+test("R3-P1-01: bidirectional domain separation prevents multi-turn <-> literal single-user TaskDedup collisions", async () => {
+  const { TaskDedup } = await import("../lib/slot-pool.mjs")
+  const multiParsed = parseChatRequest(
+    {
+      model: "gemini-4-carbon-task",
+      messages: [
+        { role: "system", content: "KEEP" },
+        { role: "user", content: "a" },
+        { role: "assistant", content: "b" },
+        { role: "user", content: "c" },
+      ],
+    },
+    { rawMode: true },
+  )
+  const records = [
+    { role: "system", text: "KEEP" },
+    { role: "user", text: "a" },
+    { role: "assistant", text: "b" },
+    { role: "user", text: "c" },
+  ]
+  const multiBuilt = buildPromptWithDedupKey(multiParsed, { rawMode: true })
+  assert.match(multiBuilt.dedupKey, /^framed:[0-9a-f]{64}$/)
+
+  for (const literalText of [
+    `GWM_CANONICAL_TRANSCRIPT:${JSON.stringify(records)}`,
+    JSON.stringify(records),
+    multiBuilt.dedupKey,
+  ]) {
+    const singleParsed = parseChatRequest(
+      { model: "gemini-4-carbon-task", messages: [{ role: "user", content: literalText }] },
+      { rawMode: true },
+    )
+    const singleBuilt = buildPromptWithDedupKey(singleParsed, { rawMode: true })
+    assert.match(singleBuilt.dedupKey, /^[0-9a-f]{64}$/)
+    assert.notEqual(multiBuilt.dedupKey, singleBuilt.dedupKey)
+
+    // Direction 1: multi-turn -> literal single-user must invoke worker twice
+    const d1 = new TaskDedup({ windowMs: 30_000 })
+    let calls1 = 0
+    const r1a = await d1.run({
+      model: "gemini-4-carbon",
+      prompt: multiBuilt.prompt,
+      dedupKey: multiBuilt.dedupKey,
+      timeoutMs: 5000,
+      expectJson: false,
+      execute: async () => ({ status: "SUCCESS", model: "gemini-4-carbon", effort: "default", response: `run-${++calls1}`, usage: null }),
+    })
+    const r1b = await d1.run({
+      model: "gemini-4-carbon",
+      prompt: singleBuilt.prompt,
+      dedupKey: singleBuilt.dedupKey,
+      timeoutMs: 5000,
+      expectJson: false,
+      execute: async () => ({ status: "SUCCESS", model: "gemini-4-carbon", effort: "default", response: `run-${++calls1}`, usage: null }),
+    })
+    assert.equal(calls1, 2)
+    assert.equal(r1a.response, "run-1")
+    assert.equal(r1b.response, "run-2")
+
+    // Direction 2: literal single-user -> multi-turn must invoke worker twice
+    const d2 = new TaskDedup({ windowMs: 30_000 })
+    let calls2 = 0
+    const r2a = await d2.run({
+      model: "gemini-4-carbon",
+      prompt: singleBuilt.prompt,
+      dedupKey: singleBuilt.dedupKey,
+      timeoutMs: 5000,
+      expectJson: false,
+      execute: async () => ({ status: "SUCCESS", model: "gemini-4-carbon", effort: "default", response: `run-${++calls2}`, usage: null }),
+    })
+    const r2b = await d2.run({
+      model: "gemini-4-carbon",
+      prompt: multiBuilt.prompt,
+      dedupKey: multiBuilt.dedupKey,
+      timeoutMs: 5000,
+      expectJson: false,
+      execute: async () => ({ status: "SUCCESS", model: "gemini-4-carbon", effort: "default", response: `run-${++calls2}`, usage: null }),
+    })
+    assert.equal(calls2, 2)
+    assert.equal(r2a.response, "run-1")
+    assert.equal(r2b.response, "run-2")
+  }
+})

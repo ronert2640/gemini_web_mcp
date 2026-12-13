@@ -1070,9 +1070,11 @@ async fn task_dedup_p1_2_waiter_timeout_owner_cancel_expect_json_and_memory_boun
     tokio::time::sleep(Duration::from_millis(30)).await;
     assert!(aborted.load(Ordering::SeqCst), "detached task must abort when waiters == 0");
 
-    // 4. expect_json gating: prose cached by expect_json=false MUST NOT poison expect_json=true,
-    //    while valid JSON object cached by expect_json=false IS reused without spawning duplicate!
+    // 4. R3-P1-02 expect_json gating: prose cached or coalesced from expect_json=false MUST fail
+    //    expect_json=true with 502 GW_RESPONSE_INCOMPLETE WITHOUT spawning a duplicate persistent task,
+    //    while valid JSON object (raw or ```json fenced) IS reused with 0 duplicate spawns!
     assert!(is_valid_json_object(r#"{"ok":1}"#));
+    assert!(is_valid_json_object("```json\n{\"ok\":1}\n```"));
     assert!(!is_valid_json_object("plain prose"));
     assert!(!is_valid_json_object("[1,2,3]"));
     assert!(!is_valid_json_object(r#"{"a":1,"a":2}"#));
@@ -1114,9 +1116,64 @@ async fn task_dedup_p1_2_waiter_timeout_owner_cancel_expect_json_and_memory_boun
             },
         )
         .await;
-    assert!(!hit_p2);
-    assert_eq!(r_p2.unwrap().response, r#"{"strict":true}"#);
-    assert_eq!(prose_calls.load(Ordering::SeqCst), 2);
+    assert!(hit_p2);
+    let err_p2 = r_p2.unwrap_err();
+    assert_eq!(err_p2.status, 502);
+    assert_eq!(err_p2.code, "GW_RESPONSE_INCOMPLETE");
+    assert_eq!(prose_calls.load(Ordering::SeqCst), 1, "must not spawn duplicate persistent task");
+
+    // Concurrent mixed expect_json=false owner + expect_json=true waiter returning prose -> 1 worker run
+    let conc_prose = Arc::new(AtomicUsize::new(0));
+    let cp1 = conc_prose.clone();
+    let cp2 = conc_prose.clone();
+    let g_cp1 = guard.clone();
+    let g_cp2 = guard.clone();
+    let t_prose_owner = tokio::spawn(async move {
+        g_cp1
+            .execute(
+                "gemini-4-carbon",
+                "concurrent-prose-mixed",
+                Duration::from_secs(5),
+                false,
+                move || async move {
+                    cp1.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    Ok(WorkerEnvelope {
+                        model: "gemini-4-carbon".into(),
+                        effort: "default".into(),
+                        response: "not valid json prose".into(),
+                    })
+                },
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let t_prose_strict = tokio::spawn(async move {
+        g_cp2
+            .execute(
+                "gemini-4-carbon",
+                "concurrent-prose-mixed",
+                Duration::from_secs(5),
+                true,
+                move || async move {
+                    cp2.fetch_add(1, Ordering::SeqCst);
+                    Ok(WorkerEnvelope {
+                        model: "gemini-4-carbon".into(),
+                        effort: "default".into(),
+                        response: r#"{"should_not_run":true}"#.into(),
+                    })
+                },
+            )
+            .await
+    });
+    let (res_owner, _) = t_prose_owner.await.unwrap();
+    let (res_strict, hit_strict) = t_prose_strict.await.unwrap();
+    assert_eq!(res_owner.unwrap().response, "not valid json prose");
+    assert!(hit_strict);
+    let err_strict = res_strict.unwrap_err();
+    assert_eq!(err_strict.status, 502);
+    assert_eq!(err_strict.code, "GW_RESPONSE_INCOMPLETE");
+    assert_eq!(conc_prose.load(Ordering::SeqCst), 1, "concurrent mixed prose must run worker once");
 
     // Valid JSON from expect_json=false IS reused for expect_json=true with 0 duplicate spawns!
     let json_calls = Arc::new(AtomicUsize::new(0));

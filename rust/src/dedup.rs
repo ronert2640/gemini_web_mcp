@@ -249,7 +249,7 @@ impl TaskDedupGuard {
                     {
                         return (Ok(c.envelope.clone()), true);
                     }
-                    return (Err(GwError::bad_request()), false);
+                    return (Err(GwError::bad_gateway("GW_RESPONSE_INCOMPLETE")), true);
                 }
             }
             if let Some(entry) = st.inflight.get_mut(&key) {
@@ -274,7 +274,7 @@ impl TaskDedupGuard {
                 if !expect_json || inflight_expect_json || is_valid_json_object(&env.response) {
                     (Ok(env), true)
                 } else {
-                    (Err(GwError::bad_request()), false)
+                    (Err(GwError::bad_gateway("GW_RESPONSE_INCOMPLETE")), true)
                 }
             }
             Ok(Err(e)) => (Err(e), true),
@@ -350,12 +350,16 @@ impl TaskDedupGuard {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.prune(start);
             if let Some(c) = st.completed.get(&key) {
-                if c.expires_at > start
-                    && (!expect_json
+                if c.expires_at > start {
+                    if !expect_json
                         || c.validated_json
-                        || is_valid_json_object(&c.envelope.response))
-                {
-                    return (Ok(c.envelope.clone()), true);
+                        || is_valid_json_object(&c.envelope.response)
+                    {
+                        return (Ok(c.envelope.clone()), true);
+                    }
+                    // Cached result is prose while caller requires strict JSON: fail closed
+                    // with 502 GW_RESPONSE_INCOMPLETE without spawning a duplicate persistent task.
+                    return (Err(GwError::bad_gateway("GW_RESPONSE_INCOMPLETE")), true);
                 }
             }
             if let Some(entry) = st.inflight.get_mut(&key) {
@@ -375,17 +379,19 @@ impl TaskDedupGuard {
                 };
                 await_watch(rx, req_timeout).await
             };
-            match waited {
+            return match waited {
                 Ok(Ok(env)) => {
                     if !expect_json || inflight_expect_json || is_valid_json_object(&env.response) {
-                        return (Ok(env), true);
+                        (Ok(env), true)
+                    } else {
+                        // Coalesced task returned prose while we require a strict JSON object:
+                        // reject with 502 GW_RESPONSE_INCOMPLETE without spawning a duplicate task.
+                        (Err(GwError::bad_gateway("GW_RESPONSE_INCOMPLETE")), true)
                     }
-                    // Coalesced task returned prose while we require a strict JSON object;
-                    // fall through to spawn with `expect_json = true` using remaining budget.
                 }
-                Ok(Err(e)) => return (Err(e), true),
-                Err(timeout_err) => return (Err(timeout_err), false),
-            }
+                Ok(Err(e)) => (Err(e), true),
+                Err(timeout_err) => (Err(timeout_err), false),
+            };
         }
 
         let remaining = req_timeout.saturating_sub(start.elapsed());
@@ -394,51 +400,26 @@ impl TaskDedupGuard {
         }
 
         // Phase 2: become the owner by spawning a detached task with waiter refcounting.
-        let (rx, task_id, was_hit) = {
+        let (rx, task_id, was_hit, owner_expect_json) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             st.prune(now);
 
             // Re-check after lock re-acquisition in case another caller just completed/started.
             if let Some(c) = st.completed.get(&key) {
-                if c.expires_at > now
-                    && (!expect_json
+                if c.expires_at > now {
+                    if !expect_json
                         || c.validated_json
-                        || is_valid_json_object(&c.envelope.response))
-                {
-                    return (Ok(c.envelope.clone()), true);
+                        || is_valid_json_object(&c.envelope.response)
+                    {
+                        return (Ok(c.envelope.clone()), true);
+                    }
+                    return (Err(GwError::bad_gateway("GW_RESPONSE_INCOMPLETE")), true);
                 }
             }
             if let Some(entry) = st.inflight.get_mut(&key) {
-                if !expect_json || entry.expect_json {
-                    entry.waiters += 1;
-                    (entry.rx.clone(), entry.task_id, true)
-                } else {
-                    // Spawn our own task if an incompatible non-JSON task is already running.
-                    let (tx, rx) = watch::channel(None);
-                    let tid = st.next_task_id;
-                    st.next_task_id += 1;
-                    let fut = (work_opt.take().unwrap())();
-                    let state_clone = self.state.clone();
-                    let key_clone = key.clone();
-                    let window = self.window;
-                    let handle = tokio::spawn(async move {
-                        let outcome = fut.await;
-                        Self::finish_task(&state_clone, &key_clone, tid, expect_json, window, &outcome);
-                        let _ = tx.send(Some(outcome));
-                    });
-                    st.inflight.insert(
-                        key.clone(),
-                        InFlightEntry {
-                            rx: rx.clone(),
-                            waiters: 1,
-                            abort: handle.abort_handle(),
-                            task_id: tid,
-                            expect_json,
-                        },
-                    );
-                    (rx, tid, false)
-                }
+                entry.waiters += 1;
+                (entry.rx.clone(), entry.task_id, true, entry.expect_json)
             } else {
                 let (tx, rx) = watch::channel(None);
                 let tid = st.next_task_id;
@@ -462,7 +443,7 @@ impl TaskDedupGuard {
                         expect_json,
                     },
                 );
-                (rx, tid, false)
+                (rx, tid, false, expect_json)
             }
         };
 
@@ -472,7 +453,14 @@ impl TaskDedupGuard {
             task_id,
         };
         match await_watch(rx, remaining).await {
-            Ok(res) => (res, was_hit),
+            Ok(Ok(env)) => {
+                if !expect_json || owner_expect_json || is_valid_json_object(&env.response) {
+                    (Ok(env), was_hit)
+                } else {
+                    (Err(GwError::bad_gateway("GW_RESPONSE_INCOMPLETE")), was_hit)
+                }
+            }
+            Ok(Err(e)) => (Err(e), was_hit),
             Err(timeout_err) => (Err(timeout_err), false),
         }
     }

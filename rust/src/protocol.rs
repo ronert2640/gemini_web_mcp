@@ -190,9 +190,34 @@ pub fn valid_maybe_text(value: &str, max_bytes: usize, allow_blank: bool) -> boo
     }
 }
 
-/// Validate that `text` (after trimming whitespace) parses as a strict JSON object (`{...}`).
+/// Validate that `text` (raw or wrapped in a single ```json ... ``` fence) parses as a strict JSON object (`{...}`).
 pub fn is_valid_json_object(text: &str) -> bool {
-    matches!(parse_strict_json(text.trim().as_bytes()), Ok(Value::Object(_)))
+    let trimmed = text.trim();
+    if matches!(parse_strict_json(trimmed.as_bytes()), Ok(Value::Object(_))) {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest);
+        let after_spaces = after_lang.trim_start_matches([' ', '\t']);
+        if let Some(after_nl) = after_spaces
+            .strip_prefix("\r\n")
+            .or_else(|| after_spaces.strip_prefix('\n'))
+        {
+            if let Some(before_end) = after_nl.strip_suffix("```") {
+                let inner = before_end.trim_end_matches([' ', '\t']);
+                if let Some(body) = inner
+                    .strip_suffix("\r\n")
+                    .or_else(|| inner.strip_suffix('\n'))
+                {
+                    return matches!(parse_strict_json(body.trim().as_bytes()), Ok(Value::Object(_)));
+                }
+            }
+        }
+    }
+    false
 }
 
 pub fn validate_token(token: &str) -> bool {
