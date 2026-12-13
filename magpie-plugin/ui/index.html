@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AGM Gemini Web Console</title>
+<style>
+  :root {
+    color-scheme: light;
+    --bg: #f5f5f7;
+    --surface: #ffffff;
+    --border: rgba(0, 0, 0, 0.08);
+    --text: #1d1d1f;
+    --muted: #6e6e73;
+    --accent: #1d4ed8;
+    --ok: #34c759;
+    --ok-soft: rgba(52, 199, 89, 0.14);
+    --warn: #ff9500;
+    --warn-soft: rgba(255, 149, 0, 0.14);
+    --err: #ff3b30;
+    --err-soft: rgba(255, 59, 48, 0.14);
+    --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", system-ui, sans-serif;
+    --mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      color-scheme: dark;
+      --bg: #161618; --surface: #232326; --border: rgba(255,255,255,0.1);
+      --text: #f5f5f7; --muted: rgba(235,235,245,0.62); --accent: #3b82f6;
+    }
+  }
+  html[data-theme="dark"] {
+    color-scheme: dark;
+    --bg: #161618; --surface: #232326; --border: rgba(255,255,255,0.1);
+    --text: #f5f5f7; --muted: rgba(235,235,245,0.62); --accent: #3b82f6;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.5 var(--font); }
+  .wrap { max-width: 920px; margin: 0 auto; padding: 24px 20px 64px; display: flex; flex-direction: column; gap: 16px; }
+  .head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  .title { font-size: 17px; font-weight: 600; }
+  .sub { font: 12px/1.4 var(--mono); color: var(--muted); }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
+  .card h2 { margin: 0 0 10px; font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
+  .slot { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: flex; align-items: center; justify-content: space-between; font-family: var(--mono); font-size: 12px; }
+  .badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; font-weight: 600; }
+  .badge.ok { background: var(--ok-soft); color: var(--ok); }
+  .badge.warn { background: var(--warn-soft); color: var(--warn); }
+  .badge.err { background: var(--err-soft); color: var(--err); }
+  .kv { display: grid; grid-template-columns: 160px 1fr; gap: 6px 12px; align-items: center; font-size: 12.5px; }
+  .mono { font-family: var(--mono); font-size: 12px; word-break: break-all; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
+  input, select, textarea {
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 9px; font: inherit;
+  }
+  textarea { width: 100%; min-height: 68px; font-family: var(--mono); font-size: 12px; }
+  button {
+    border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px;
+    background: var(--surface); color: var(--text); font: 500 12px/1.2 var(--font); cursor: pointer;
+  }
+  button.primary { background: var(--accent); border-color: transparent; color: #fff; }
+  pre { margin: 8px 0 0; padding: 10px; border-radius: 8px; background: var(--bg); font: 11.5px/1.4 var(--mono); overflow: auto; max-height: 220px; }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="head">
+      <div>
+        <div class="title">AGM Gemini Web Console</div>
+        <div id="meta" class="sub">Loading…</div>
+      </div>
+      <button id="refreshBtn" type="button">Refresh</button>
+    </div>
+
+    <div class="card">
+      <h2>Cooperative Slot Pool (GW-MCP-03 Read-Only Probe)</h2>
+      <div id="poolSummary" class="sub" style="margin-bottom: 10px;">—</div>
+      <div id="slotGrid" class="grid"></div>
+    </div>
+
+    <div class="card">
+      <h2>Loopback Gateway Endpoints</h2>
+      <div class="kv">
+        <span>OpenAI Base URL</span><span id="openaiUrl" class="mono">—</span>
+        <span>Raw Passthrough</span><span id="rawUrl" class="mono">—</span>
+        <span>Anthropic Base URL</span><span id="anthropicUrl" class="mono">—</span>
+        <span>Gemini Base URL</span><span id="geminiUrl" class="mono">—</span>
+        <span>API Key</span><span id="apiKey" class="mono">—</span>
+      </div>
+      <div class="row">
+        <button id="rotateKeyBtn" type="button">Rotate API Key</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Settings</h2>
+      <div class="kv">
+        <label for="cdpUrl">CDP URL</label><input id="cdpUrl" type="text">
+        <label for="slots">Slots (1–12)</label><input id="slots" type="number" min="1" max="12">
+        <label for="defaultMode">Default Mode</label>
+        <select id="defaultMode"><option value="task">task</option><option value="chat">chat</option></select>
+        <label for="paceSec">Pace (sec)</label><input id="paceSec" type="number" min="0" max="120" step="0.5">
+        <label for="toolBridge">Tool Bridge</label><input id="toolBridge" type="checkbox">
+      </div>
+      <div class="row">
+        <button id="saveBtn" class="primary" type="button">Save Settings</button>
+        <span id="saveMsg" class="sub"></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Quick Prompt Test</h2>
+      <div class="row" style="margin-top:0; margin-bottom:8px;">
+        <select id="testModel"></select>
+        <button id="runTestBtn" class="primary" type="button">Send Test</button>
+      </div>
+      <textarea id="testPrompt">Reply with exactly: OK</textarea>
+      <pre id="testOut" hidden></pre>
+    </div>
+  </div>
+  <script>
+    const UI_TOKEN = __AGM_UI_TOKEN__;
+    const qs = new URLSearchParams(location.search);
+    if (qs.get("theme")) document.documentElement.setAttribute("data-theme", qs.get("theme"));
+
+    async function uiFetch(path, opts = {}) {
+      const res = await fetch(path, {
+        ...opts,
+        headers: {
+          "Content-Type": "application/json",
+          "X-UI-Token": UI_TOKEN,
+          ...(opts.headers || {}),
+        },
+      });
+      return res.json();
+    }
+
+    async function loadStatus() {
+      const data = await uiFetch("/api/ui/status");
+      if (!data.ok) return;
+      document.getElementById("meta").textContent =
+        `${data.providerId} v${data.version} · port ${data.gateway.port} · honest usage: null`;
+      document.getElementById("openaiUrl").textContent = data.gateway.openaiBaseUrl;
+      document.getElementById("rawUrl").textContent = data.gateway.rawBaseUrl;
+      document.getElementById("anthropicUrl").textContent = data.gateway.anthropicBaseUrl;
+      document.getElementById("geminiUrl").textContent = data.gateway.geminiBaseUrl;
+      document.getElementById("apiKey").textContent = data.gateway.apiKeyMasked;
+
+      const p = data.pool;
+      document.getElementById("poolSummary").textContent =
+        `CDP: ${p.cdpReachable ? (p.browser || "connected") : ("offline: " + (p.cdpError || "unreachable"))} · ` +
+        `Free slots: ${p.freeSlots}/${p.totalSlots}` +
+        (p.loginLeaseActive ? " · LOGIN LEASE ACTIVE" : "");
+      const grid = document.getElementById("slotGrid");
+      grid.innerHTML = "";
+      for (const s of p.slots || []) {
+        const div = document.createElement("div");
+        div.className = "slot";
+        div.innerHTML = `<span>slot-${s.slot}</span><span class="badge ${s.busy ? "warn" : "ok"}">${s.busy ? "busy" : "free"}</span>`;
+        grid.appendChild(div);
+      }
+
+      document.getElementById("cdpUrl").value = data.settings.cdpUrl;
+      document.getElementById("slots").value = data.settings.slots;
+      document.getElementById("defaultMode").value = data.settings.defaultMode;
+      document.getElementById("paceSec").value = data.settings.paceSec;
+      document.getElementById("toolBridge").checked = Boolean(data.settings.toolBridge);
+
+      const sel = document.getElementById("testModel");
+      if (!sel.options.length) {
+        for (const m of data.models || []) {
+          const opt = document.createElement("option");
+          opt.value = m.id;
+          opt.textContent = m.id;
+          sel.appendChild(opt);
+        }
+      }
+    }
+
+    document.getElementById("refreshBtn").onclick = loadStatus;
+    document.getElementById("rotateKeyBtn").onclick = async () => {
+      await uiFetch("/api/ui/rotate-key", { method: "POST", body: "{}" });
+      await loadStatus();
+    };
+    document.getElementById("saveBtn").onclick = async () => {
+      const out = await uiFetch("/api/ui/settings", {
+        method: "POST",
+        body: JSON.stringify({
+          cdpUrl: document.getElementById("cdpUrl").value,
+          slots: Number(document.getElementById("slots").value),
+          defaultMode: document.getElementById("defaultMode").value,
+          paceSec: Number(document.getElementById("paceSec").value),
+          toolBridge: document.getElementById("toolBridge").checked,
+        }),
+      });
+      document.getElementById("saveMsg").textContent = out.ok ? "Saved" : (out.error || "Failed");
+      await loadStatus();
+    };
+    document.getElementById("runTestBtn").onclick = async () => {
+      const outEl = document.getElementById("testOut");
+      outEl.hidden = false;
+      outEl.textContent = "Running…";
+      const out = await uiFetch("/api/ui/test", {
+        method: "POST",
+        body: JSON.stringify({
+          model: document.getElementById("testModel").value,
+          prompt: document.getElementById("testPrompt").value,
+        }),
+      });
+      outEl.textContent = JSON.stringify(out, null, 2);
+      await loadStatus();
+    };
+    loadStatus();
+    setInterval(loadStatus, 5000);
+  </script>
+</body>
+</html>

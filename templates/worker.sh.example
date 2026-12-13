@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Example slot launcher for a remote Chromium host over SSH.
+# Copy to ~/.local/state/agm/workers/worker-1 .. worker-N (chmod 0700).
+# Each slot file MUST be a distinct regular file (unique inode for flock).
+set -euo pipefail
+
+slot="${0##*-}"
+if ! [[ "$slot" =~ ^([1-9]|1[0-2])$ ]]; then
+  echo "invalid_request" >&2
+  exit 64
+fi
+
+AGM_REMOTE_USER="${AGM_REMOTE_USER:-agm-browser}"
+AGM_REMOTE_HOST="${AGM_REMOTE_HOST:-browser-host.example.com}"
+AGM_SSH_PORT="${AGM_SSH_PORT:-22}"
+AGM_SSH_KEY="${AGM_SSH_KEY:-$HOME/.ssh/agm_browser_ed25519}"
+AGM_REMOTE_ENTRYPOINT="${AGM_REMOTE_ENTRYPOINT:-/usr/local/lib/agm/run-next.sh}"
+
+exec ssh \
+  -i "$AGM_SSH_KEY" \
+  -p "$AGM_SSH_PORT" \
+  -o BatchMode=yes \
+  -o IdentitiesOnly=yes \
+  -o StrictHostKeyChecking=yes \
+  -o ServerAliveInterval=15 \
+  -o ServerAliveCountMax=3 \
+  -T \
+  "${AGM_REMOTE_USER}@${AGM_REMOTE_HOST}" \
+  "exec ${AGM_REMOTE_ENTRYPOINT} ${slot}"

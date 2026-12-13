@@ -1,0 +1,68 @@
+name: agm CI
+
+on:
+  push:
+    paths:
+      - "agm/**"
+  pull_request:
+    paths:
+      - "agm/**"
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    name: Python (${{ matrix.python-version }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Install Python package and test dependencies
+        working-directory: agm
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[dev]"
+      - name: Run Python unit, CLI, gateway, and hygiene tests
+        working-directory: agm
+        run: pytest tests/ -v
+
+  node:
+    name: Node.js Worker & Magpie Plugin
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run core worker tests
+        working-directory: agm
+        run: node --test tests/*.test.mjs
+      - name: Run Magpie plugin tests (if present)
+        working-directory: agm
+        run: |
+          if [ -d magpie-plugin/test ]; then
+            node --test magpie-plugin/test/*.test.mjs
+          fi
+
+  rust:
+    name: Rust Performance Core
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and test Rust crate (if present)
+        working-directory: agm
+        run: |
+          if [ -f rust/Cargo.toml ]; then
+            cargo test --manifest-path rust/Cargo.toml --release
+          fi

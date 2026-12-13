@@ -1,0 +1,97 @@
+{
+  "name": "agm-magpie-plugin",
+  "version": "1.0.0",
+  "description": "Native Node/ESM Magpie plugin for Antigravity Gemini Web (AGM) with cooperative multi-slot flock Chrome CDP pool, remote gateway forwarding, and lossless /raw/ OpenAI/Anthropic/Gemini translation.",
+  "type": "module",
+  "main": "./opencode.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./server": "./opencode.mjs"
+  },
+  "files": [
+    "package.json",
+    "README.md",
+    "index.mjs",
+    "opencode.mjs",
+    "server.mjs",
+    "lib",
+    "page",
+    "panel",
+    "ui"
+  ],
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22",
+    "magpie": ">=0.1.1340"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "agm",
+    "antigravity-gemini-web",
+    "gemini-web",
+    "cdp"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "name": "AGM Gemini Web",
+    "summary": {
+      "en": "Native Magpie plugin for Antigravity Gemini Web (AGM). Supports both local Chrome CDP via a cooperative Linux flock 5-slot pool (coexisting with external CLI/MCP workers without patching) and remote AGM gateway forwarding over SSH tunnels. Exposes Gemini 4 Carbon / Neon / Hydrogen across Task and Temporary Chat thinking levels, lossless /raw/ passthrough, verified-completion SSE, loopback-only console on 127.0.0.1:14329, and honest usage: null.",
+      "zh": "Antigravity Gemini Web (AGM) 原生 Magpie 插件。同时支持本机 Chrome CDP 协作多槽位 flock 调度（5 槽位与外部 CLI/MCP 共存，无需打补丁）与通过 SSH 隧道转发至远端 AGM 网关。完整暴露 Gemini 4 Carbon / Neon / Hydrogen 的任务模式与临时对话思考档位，支持无损 /raw/ 透传、验证完成后输出 SSE、127.0.0.1:14329 本地控制台，并坚持诚实返回 usage: null（绝不伪造 token 统计）。"
+    },
+    "icon": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAChklEQVR42u2ZiVITQRBA+RgURfECD5Tce2cR8b4PwBu8f9YkJJtE8PqItjbJWBTbQ4iZ6Vm386r6A97L1GRnZmpqwoShHAlrcDSswcxgjoU1OB7WYbbanxPVOpys1mGuNw04FTTgdNCAM4M5GzTgXLAN835/FvxtOD+YC34TLvpNuOT1Z9FrwmWvCVe8Vm+W3Bbk3BbkB1NwIyi6EZTicSIoOxFUnAgsp90b22mDY7fBtdswtvh0WIP/VT4ez+6Ab3dGDzG9/BWyIh/EY3Wgah0yRFblQ6sDy1YX2Cx7TH5ogKzLX7W6sHJQBA7yKxVJAC7y1ypdWMUicJK/XvmWDMBJXhqAi/wNLAAn+ZtlJAAn+VtYAE7y0gBc5G+Xd5IBOMnfwQKYkBdQy9/FApj45QXU8pIA9Mt+bwBK+XslJIApeQGl/H0sAPWGtx9K+Qel3WQAk/ICKnlpAKq/OhlU8g+xAKblBRTyj7AAaZAX6JZ/XEQCpEVeoFNeGiAt8gJd8k+K35MBKHf7UVEt/xQLoPMjRxWq5J/JAqg42FAxjjwaQNXBhopx5NcKSACV53ldjLvshfw6FkDHZYZKcZXyG4UfeABdNzn/iqoNb788GkD3NVaa5J9jASju8NIi/wILQHWBmQZ5aQCq21vT8i/zSADKq2vK3R6Tf5X/mQxAfW9vUv41FoD60ULnR84weWkA6hcbU/JvsAAmnqtUHWxGlX+LBTDxVqfqYDOq/GYOCWDyoZJafjP3CwnASH4LC8BJ/h0WgJP8eywAJ3lpAC7yH7AAnOQ/Lv1OBuAk/wkLwEkeDRDDWj6Gg/zngwLEsJaPybL8l8MEiGEtvxc2y34YmdvtJ0z4yx+Y2TdwKAPgiAAAAABJRU5ErkJggg==",
+    "page": {
+      "title": "AGM Gemini Web",
+      "titles": {
+        "en": "AGM Gemini Web Console",
+        "zh": "AGM Gemini Web 控制台"
+      },
+      "file": "page/index.html",
+      "icon": "page/icon.png",
+      "service": {
+        "port": 14329,
+        "option": "port"
+      },
+      "keepAlive": true
+    },
+    "panels": [
+      {
+        "slot": "provider",
+        "title": "AGM Gemini Web Status",
+        "titles": {
+          "en": "AGM Gemini Web Status",
+          "zh": "AGM Gemini Web 状态"
+        },
+        "file": "panel/index.html"
+      }
+    ],
+    "actions": [
+      {
+        "id": "open-console",
+        "menu": "provider",
+        "title": "AGM Gemini Console",
+        "titles": {
+          "en": "Open AGM Gemini Console",
+          "zh": "打开 AGM Gemini 控制台"
+        }
+      }
+    ],
+    "permissions": [
+      "providers:list"
+    ],
+    "options": {
+      "slots": 5,
+      "cdp_port": 29229,
+      "port": 14329,
+      "local_proxy": true,
+      "default_mode": "task",
+      "pace_sec": 2,
+      "tool_bridge": false
+    }
+  }
+}

@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "antigravity-gemini-web"
+version = "0.1.0"
+description = "Loopback MCP bridge, lossless LLM harness gateway, and multi-slot Chromium automation for Gemini Web"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+    { name = "Antigravity Gemini Web Contributors" },
+]
+keywords = ["gemini", "mcp", "gateway", "openai", "chromium", "cdp", "llm-harness"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Libraries",
+]
+dependencies = [
+    "aiohttp>=3.10,<4.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+agm-mcp = "agm.bridge:main"
+agm-gateway = "agm.gateway:main"
+agm-agents = "agm.bridge:agents_main"
+agm-cli = "agm.cli:main"
+agm-py = "agm.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+agm = ["*.mjs", "selectors.json"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]
+addopts = "--tb=short -ra"

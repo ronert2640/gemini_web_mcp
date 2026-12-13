@@ -1,0 +1,17 @@
+[Unit]
+Description=Antigravity Gemini Web Dedicated Loopback Chromium (Xvfb)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+UMask=0077
+EnvironmentFile=-%h/.config/agm/gateway.env
+ExecStart=/usr/local/bin/agm-browser-local.sh
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=default.target

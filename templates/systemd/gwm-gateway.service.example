@@ -1,0 +1,20 @@
+[Unit]
+Description=Antigravity Gemini Web Loopback HTTP/SSE Gateway
+After=network.target agm-browser.service
+Wants=agm-browser.service
+
+[Service]
+Type=simple
+UMask=0077
+EnvironmentFile=%h/.config/agm/gateway.env
+# Python gateway (or swap ExecStart to Rust `agm gateway` for high-throughput deployments)
+ExecStart=/usr/local/bin/agm-gateway --host 127.0.0.1 --port 8765 --allow-prompt-ref %h/.local/state/agm/prompt-ref
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=%h/.local/state/agm
+
+[Install]
+WantedBy=default.target

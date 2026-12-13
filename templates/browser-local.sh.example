@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Launch a dedicated loopback-only Chromium instance under Xvfb for agm.
+set -euo pipefail
+umask 077
+
+AGM_STATE_DIR="${AGM_STATE_DIR:-$HOME/.local/state/agm}"
+AGM_CDP_PORT="${AGM_CDP_PORT:-29229}"
+AGM_DISPLAY="${AGM_DISPLAY:-:99}"
+AGM_CHROME_BIN="${AGM_CHROME_BIN:-google-chrome}"
+AGM_PROXY_URL="${AGM_PROXY_URL:-}"
+PROFILE_DIR="${AGM_STATE_DIR}/chrome-profile"
+
+mkdir -p "$PROFILE_DIR"
+chmod 0700 "$AGM_STATE_DIR" "$PROFILE_DIR"
+
+CHROME_ARGS=(
+  "--user-data-dir=${PROFILE_DIR}"
+  "--remote-debugging-address=127.0.0.1"
+  "--remote-debugging-port=${AGM_CDP_PORT}"
+  "--no-first-run"
+  "--no-default-browser-check"
+  "--disable-background-networking"
+  "--disable-component-update"
+  "--disable-sync"
+  "--window-size=1280,900"
+  "about:blank"
+)
+
+if [[ -n "$AGM_PROXY_URL" ]]; then
+  CHROME_ARGS+=("--proxy-server=${AGM_PROXY_URL}")
+fi
+
+if command -v xvfb-run >/dev/null 2>&1 && [[ -z "${DISPLAY:-}" ]]; then
+  exec xvfb-run --auto-servernum --server-args="-screen 0 1440x960x24" \
+    "$AGM_CHROME_BIN" "${CHROME_ARGS[@]}"
+fi
+
+export DISPLAY="${DISPLAY:-$AGM_DISPLAY}"
+exec "$AGM_CHROME_BIN" "${CHROME_ARGS[@]}"
