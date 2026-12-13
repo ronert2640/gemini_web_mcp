@@ -137,7 +137,7 @@ class Jobs:
             "INSERT INTO jobs VALUES (?,?,?,'queued',?,?,NULL,NULL)",
             (task_id, key, digest, now + args["timeout_sec"], now),
         )
-        with os.fdopen(os.memfd_create("agm-prompt"), "w+b") as data:
+        with os.fdopen(os.memfd_create("gwm-prompt"), "w+b") as data:
             data.write(payload)
             data.seek(0)
             child = subprocess.Popen(
@@ -227,7 +227,7 @@ if __name__ == "__main__":
     pkg_parent = str(Path(__file__).resolve().parent.parent)
     if pkg_parent not in sys.path:
         sys.path.insert(0, pkg_parent)
-    from agm import bridge
+    from gwm import bridge
 
     runner = Jobs(sys.argv[1], sys.argv[3:], bridge, background=True)
     with closing(runner.db):

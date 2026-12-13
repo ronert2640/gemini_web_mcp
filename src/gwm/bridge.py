@@ -15,7 +15,7 @@ import sys
 import time
 
 from . import __version__
-from .config import AgmConfig, ConfigError, MAX_SLOTS
+from .config import GwmConfig, ConfigError, MAX_SLOTS
 
 
 MODELS = ("gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen")
@@ -138,8 +138,8 @@ def validate_request(args):
                 "effort": args["effort"],
                 "timeout_sec": args["timeout_sec"],
             }
-            if expect_json:
-                out["expect_json_object"] = True
+            if "expect_json_object" in args:
+                out["expect_json_object"] = expect_json
             if mode == "task" or (mode == "auto" and prompt.startswith("[task]")
                                   and prompt[6:7].isspace() and prompt[6:].strip()):
                 out["mode"] = "task"
@@ -252,7 +252,7 @@ COOLDOWN = {
 
 
 def pace_file_path():
-    return os.getenv("AGM_PACE_FILE") or os.getenv("GW_PACE_FILE")
+    return os.getenv("GWM_PACE_FILE") or os.getenv("GW_PACE_FILE")
 
 
 def admit(clock=time.monotonic, failure=None, path=None):
@@ -453,7 +453,7 @@ class Service:
             await self.send(request_id, result={
                 "protocolVersion": version if version in VERSIONS else VERSION,
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "agm-mcp", "version": __version__},
+                "serverInfo": {"name": "gwm-mcp", "version": __version__},
             })
         elif self.state != "ready" or method == "initialize":
             await self.send(request_id, error=(-32002, PROTOCOL_ERROR))
@@ -585,14 +585,14 @@ async def research_cli(options):
             pkg_parent = str(Path(__file__).resolve().parent.parent)
             env["PYTHONPATH"] = f"{pkg_parent}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else pkg_parent
             proc = await asyncio.create_subprocess_exec(
-                sys.executable, "-m", "agm.bridge", "--serve", *launcher_args,
+                sys.executable, "-m", "gwm.bridge", "--serve", *launcher_args,
                 stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL, start_new_session=True, limit=MCP_REPLY_BYTES,
                 env=env,
             )
             init = await rpc(proc, "initialize", 1, {
                 "protocolVersion": VERSION, "capabilities": {},
-                "clientInfo": {"name": "agm_cli", "version": __version__},
+                "clientInfo": {"name": "gwm_cli", "version": __version__},
             })
             capabilities = init.get("capabilities")
             info = init.get("serverInfo")
@@ -689,7 +689,7 @@ def main(argv=None):
         options = parser.parse_args(argv)
         if not options.worker:
             try:
-                cfg = AgmConfig.from_env()
+                cfg = GwmConfig.from_env()
                 options.worker = cfg.worker_paths()
             except ConfigError as exc:
                 raise BridgeError(INVALID_REQUEST) from exc
@@ -714,9 +714,15 @@ def main(argv=None):
 
 
 def agents_main(argv=None):
-    """Console entrypoint for agm-agents (MCP gemini_delegate server)."""
-    cfg = AgmConfig.from_env()
+    """Console entrypoint for gwm-agents (MCP gemini_delegate server)."""
     extra = list(sys.argv[1:] if argv is None else argv)
+    if "-h" in extra or "--help" in extra:
+        return main(extra)
+    try:
+        cfg = GwmConfig.from_env()
+    except ConfigError:
+        print(INVALID_REQUEST, file=sys.stderr)
+        return 1
     forwarded = ["--serve"]
     if "--agent-dir" not in extra:
         forwarded.extend(["--agent-dir", str(cfg.state_dir)])

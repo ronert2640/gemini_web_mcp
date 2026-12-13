@@ -1,12 +1,8 @@
-name: agm CI
+name: gwm CI
 
 on:
   push:
-    paths:
-      - "agm/**"
   pull_request:
-    paths:
-      - "agm/**"
 
 permissions:
   contents: read
@@ -28,13 +24,20 @@ jobs:
         with:
           node-version: "22"
       - name: Install Python package and test dependencies
-        working-directory: agm
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e ".[dev]"
       - name: Run Python unit, CLI, gateway, and hygiene tests
-        working-directory: agm
         run: pytest tests/ -v
+      - name: Verify non-editable wheel install & packaged runtime assets
+        run: |
+          python -m venv /tmp/gwm-wheel-venv
+          /tmp/gwm-wheel-venv/bin/python -m pip install --upgrade pip
+          /tmp/gwm-wheel-venv/bin/python -m pip install .
+          /tmp/gwm-wheel-venv/bin/python -c 'from gwm.config import package_data_path, load_selectors; assert package_data_path("worker.mjs").is_file(); assert package_data_path("page.mjs").is_file(); assert "zh-CN" in load_selectors()["locales"]'
+          /tmp/gwm-wheel-venv/bin/gwm-py version
+          /tmp/gwm-wheel-venv/bin/gwm-gateway --help >/dev/null
+          /tmp/gwm-wheel-venv/bin/gwm-mcp --help >/dev/null
 
   node:
     name: Node.js Worker & Magpie Plugin
@@ -45,10 +48,8 @@ jobs:
         with:
           node-version: "22"
       - name: Run core worker tests
-        working-directory: agm
         run: node --test tests/*.test.mjs
       - name: Run Magpie plugin tests (if present)
-        working-directory: agm
         run: |
           if [ -d magpie-plugin/test ]; then
             node --test magpie-plugin/test/*.test.mjs
@@ -61,7 +62,6 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - name: Build and test Rust crate (if present)
-        working-directory: agm
         run: |
           if [ -f rust/Cargo.toml ]; then
             cargo test --manifest-path rust/Cargo.toml --release

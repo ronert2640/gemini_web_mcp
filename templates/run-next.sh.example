@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Cooperative multi-slot wrapper executed on the Chromium browser host.
-# Coordinates shared browser lock, exclusive per-slot lock, interactive login lease,
-# and monotonic pacing before invoking worker.mjs.
+# Coordinates shared browser lock, exclusive per-slot lock, and interactive login lease
+# before invoking worker.mjs. (Monotonic pacing & cooldowns are enforced on the caller
+# side via GWM_PACE_FILE / GW_PACE_FILE.)
 set -euo pipefail
 umask 077
 
@@ -11,37 +12,45 @@ if ! [[ "$slot" =~ ^([1-9]|1[0-2])$ ]]; then
   exit 64
 fi
 
-AGM_LOCK_DIR="${AGM_LOCK_DIR:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/agm}"
-AGM_LOGIN_LEASE_FILE="${AGM_LOGIN_LEASE_FILE:-/run/agm-console/approved}"
-AGM_WORKER_MJS="${AGM_WORKER_MJS:-/usr/local/lib/agm/worker.mjs}"
-AGM_NODE_BIN="${AGM_NODE_BIN:-node}"
-AGM_CDP_URL="${AGM_CDP_URL:-http://127.0.0.1:29229}"
+# Unified defaults matching gwm/magpie-plugin/ (local mode cooperative flock & login lease).
+GWM_LOCK_DIR="${GWM_LOCK_DIR:-${GWM_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}}}"
+GWM_LOCK_PREFIX="${GWM_LOCK_PREFIX:-alpha-mcp}"
+GWM_LOGIN_LEASE_FILE="${GWM_LOGIN_LEASE_FILE:-/run/gemini-console/approved}"
+GWM_WORKER_MJS="${GWM_WORKER_MJS:-/usr/local/lib/gwm/worker.mjs}"
+GWM_NODE_BIN="${GWM_NODE_BIN:-node}"
+GWM_CDP_URL="${GWM_CDP_URL:-http://127.0.0.1:29229}"
 
-mkdir -p "$AGM_LOCK_DIR"
-chmod 0700 "$AGM_LOCK_DIR"
+mkdir -p "$GWM_LOCK_DIR"
+chmod 0700 "$GWM_LOCK_DIR"
 
 # Respect active human interactive login lease (exit 75 -> GW_BUSY).
-if [[ -e "$AGM_LOGIN_LEASE_FILE" ]]; then
+if [[ -e "$GWM_LOGIN_LEASE_FILE" ]]; then
   echo "browser_unavailable" >&2
   exit 75
 fi
 
 # 1. Shared lock prevents overlapping with an exclusive browser maintenance/login session.
-exec 3>"${AGM_LOCK_DIR}/agm-browser.lock"
+exec 3>"${GWM_LOCK_DIR}/${GWM_LOCK_PREFIX}.lock"
 if ! flock -s -n 3; then
   exit 75
 fi
 
 # 2. Exclusive per-slot lock guarantees at most one worker per Chromium window slot.
-exec 4>"${AGM_LOCK_DIR}/agm-slot-${slot}.lock"
+exec 4>"${GWM_LOCK_DIR}/${GWM_LOCK_PREFIX}-${slot}.lock"
 if ! flock -x -n 4; then
   exit 75
 fi
 
-exec env -i \
-  PATH="/usr/local/bin:/usr/bin:/bin" \
-  LANG="C.UTF-8" \
-  AGM_SLOT="$slot" \
-  GW_SLOT="$slot" \
-  AGM_CDP_URL="$AGM_CDP_URL" \
-  "$AGM_NODE_BIN" --no-warnings "$AGM_WORKER_MJS"
+ENV_ARGS=(
+  "PATH=/usr/local/bin:/usr/bin:/bin"
+  "LANG=C.UTF-8"
+  "GWM_SLOT=${slot}"
+  "GW_SLOT=${slot}"
+  "GWM_CDP_URL=${GWM_CDP_URL}"
+)
+if [[ -n "${GWM_SELECTORS_FILE:-}" ]]; then
+  ENV_ARGS+=("GWM_SELECTORS_FILE=${GWM_SELECTORS_FILE}")
+fi
+
+exec env -i "${ENV_ARGS[@]}" \
+  "$GWM_NODE_BIN" --no-warnings "$GWM_WORKER_MJS"

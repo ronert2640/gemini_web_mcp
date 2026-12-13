@@ -3,14 +3,14 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "antigravity-gemini-web"
+name = "gemini-web-mcp"
 version = "0.1.0"
 description = "Loopback MCP bridge, lossless LLM harness gateway, and multi-slot Chromium automation for Gemini Web"
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.11"
 authors = [
-    { name = "Antigravity Gemini Web Contributors" },
+    { name = "Gemini Web MCP Contributors" },
 ]
 keywords = ["gemini", "mcp", "gateway", "openai", "chromium", "cdp", "llm-harness"]
 classifiers = [
@@ -33,17 +33,17 @@ dev = [
 ]
 
 [project.scripts]
-agm-mcp = "agm.bridge:main"
-agm-gateway = "agm.gateway:main"
-agm-agents = "agm.bridge:agents_main"
-agm-cli = "agm.cli:main"
-agm-py = "agm.cli:main"
+gwm-mcp = "gwm.bridge:main"
+gwm-gateway = "gwm.gateway:main"
+gwm-agents = "gwm.bridge:agents_main"
+gwm-cli = "gwm.cli:main"
+gwm-py = "gwm.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.setuptools.package-data]
-agm = ["*.mjs", "selectors.json"]
+gwm = ["*.mjs", "selectors.json"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

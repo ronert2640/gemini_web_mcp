@@ -35,7 +35,7 @@ function fail(label) {
   throw new WorkerError(label);
 }
 
-export function parseCdpUrl(raw = process.env.AGM_CDP_URL || DEFAULT_CDP_URL) {
+export function parseCdpUrl(raw = process.env.GWM_CDP_URL || DEFAULT_CDP_URL) {
   let parsed;
   try {
     parsed = new URL(raw);
@@ -54,7 +54,7 @@ export function parseCdpUrl(raw = process.env.AGM_CDP_URL || DEFAULT_CDP_URL) {
   };
 }
 
-export function loadSelectors(customPath = process.env.AGM_SELECTORS_FILE) {
+export function loadSelectors(customPath = process.env.GWM_SELECTORS_FILE) {
   const path = customPath || join(dirname(fileURLToPath(import.meta.url)), 'selectors.json');
   try {
     return JSON.parse(readFileSync(path, 'utf8'));
@@ -249,7 +249,7 @@ export async function closeTarget(id, request = makeChromeFetch(parseCdpUrl().ht
   fail('cleanup_failed');
 }
 
-export function windowTargetParams(marker, slot = process.env.AGM_SLOT ?? process.env.GW_SLOT ?? '1') {
+export function windowTargetParams(marker, slot = process.env.GWM_SLOT ?? process.env.GW_SLOT ?? '1') {
   if (typeof slot !== 'string' || !/^(?:[1-9]|1[0-2])$/u.test(slot)) fail('invalid_request');
   const offset = [0, 4, 1, 2, 3, 5, 6, 7, 8, 9, 10, 11][Number(slot) - 1];
   return {
@@ -561,7 +561,8 @@ export async function runWorker({ stdin, stdout, stderr }, perform = runRequest,
     chunks.length = 0;
     requestAbort.signal.throwIfAborted();
     timer = setTimeout(() => abort('timeout'), request.timeout_sec * 1000);
-    const expectJson = request.expect_json_object === true || request.prompt.endsWith(JSON_SUFFIX_SENTINEL);
+    const expectJson = request.expect_json_object === true
+      || (request.expect_json_object !== false && request.prompt.endsWith(JSON_SUFFIX_SENTINEL));
     let result;
     for (let retry = 0; ; retry++) {
       requestAbort.signal.throwIfAborted();

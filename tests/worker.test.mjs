@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { PassThrough } from 'node:stream';
 import test from 'node:test';
 
-import { readMenuOption, renderMarkdown } from '../src/agm/page.mjs';
+import { readMenuOption, renderMarkdown } from '../src/gwm/page.mjs';
 import {
   WorkerError,
   contextParts,
@@ -11,7 +11,7 @@ import {
   runWorker,
   validateRequest,
   windowTargetParams,
-} from '../src/agm/worker.mjs';
+} from '../src/gwm/worker.mjs';
 
 test('parseCdpUrl allows loopback endpoints and rejects remote hosts', () => {
   assert.deepEqual(parseCdpUrl('http://127.0.0.1:29229'), {
@@ -57,6 +57,10 @@ test('validateRequest supports chat, task, and expect_json_object flag', () => {
     prompt: 'hello', model: 'gemini-4-neon', effort: 'medium', timeout_sec: 60, expect_json_object: true,
   });
   assert.equal(chatJson.expect_json_object, true);
+  const chatJsonOptOut = validateRequest({
+    prompt: 'hello', model: 'gemini-4-neon', effort: 'medium', timeout_sec: 60, expect_json_object: false,
+  });
+  assert.equal(chatJsonOptOut.expect_json_object, false);
   const task = validateRequest({
     prompt: 'deep work', model: 'gemini-4-carbon', effort: 'default', mode: 'task', timeout_sec: 300,
   });
@@ -129,6 +133,38 @@ test('runWorker retries transient chat errors and enforces expect_json_object', 
   const envelope = JSON.parse(out);
   assert.equal(envelope.usage, null);
   assert.equal(envelope.status, 'SUCCESS');
+});
+
+test('runWorker honors explicit expect_json_object: false even with JSON suffix sentinel (P2-3)', async () => {
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  let out = '';
+  let err = '';
+  stdout.on('data', (c) => { out += c.toString(); });
+  stderr.on('data', (c) => { err += c.toString(); });
+
+  let calls = 0;
+  const perform = async (req) => {
+    calls += 1;
+    return { status: 'SUCCESS', model: req.model, effort: req.effort, response: 'plain prose reply', usage: null };
+  };
+
+  const payload = JSON.stringify({
+    prompt: 'Explain the instruction: Return exactly one JSON object in a single json code block.',
+    model: 'gemini-4-carbon',
+    effort: 'high',
+    timeout_sec: 30,
+    expect_json_object: false,
+  });
+  const done = runWorker({ stdin, stdout, stderr }, perform, undefined, 0);
+  stdin.write(`${payload}\n`);
+  const code = await done;
+  assert.equal(code, 0);
+  assert.equal(calls, 1);
+  assert.equal(err, '');
+  const envelope = JSON.parse(out);
+  assert.equal(envelope.response, 'plain prose reply');
 });
 
 test('runWorker never retries mode=task', async () => {

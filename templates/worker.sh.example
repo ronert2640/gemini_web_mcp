@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Example slot launcher for a remote Chromium host over SSH.
-# Copy to ~/.local/state/agm/workers/worker-1 .. worker-N (chmod 0700).
+# Copy to ~/.local/state/gwm/workers/worker-1 .. worker-N (chmod 0700).
 # Each slot file MUST be a distinct regular file (unique inode for flock).
 set -euo pipefail
 
@@ -10,20 +10,22 @@ if ! [[ "$slot" =~ ^([1-9]|1[0-2])$ ]]; then
   exit 64
 fi
 
-AGM_REMOTE_USER="${AGM_REMOTE_USER:-agm-browser}"
-AGM_REMOTE_HOST="${AGM_REMOTE_HOST:-browser-host.example.com}"
-AGM_SSH_PORT="${AGM_SSH_PORT:-22}"
-AGM_SSH_KEY="${AGM_SSH_KEY:-$HOME/.ssh/agm_browser_ed25519}"
-AGM_REMOTE_ENTRYPOINT="${AGM_REMOTE_ENTRYPOINT:-/usr/local/lib/agm/run-next.sh}"
+GWM_REMOTE_USER="${GWM_REMOTE_USER:-gwm-browser}"
+GWM_REMOTE_HOST="${GWM_REMOTE_HOST:-browser-host.example.com}"
+GWM_SSH_PORT="${GWM_SSH_PORT:-22}"
+GWM_SSH_KEY="${GWM_SSH_KEY:-$HOME/.ssh/gwm_browser_ed25519}"
+GWM_REMOTE_ENTRYPOINT="${GWM_REMOTE_ENTRYPOINT:-/usr/local/lib/gwm/run-next.sh}"
+
+printf -v remote_cmd 'exec %q %q' "$GWM_REMOTE_ENTRYPOINT" "$slot"
 
 exec ssh \
-  -i "$AGM_SSH_KEY" \
-  -p "$AGM_SSH_PORT" \
+  -i "$GWM_SSH_KEY" \
+  -p "$GWM_SSH_PORT" \
   -o BatchMode=yes \
   -o IdentitiesOnly=yes \
   -o StrictHostKeyChecking=yes \
   -o ServerAliveInterval=15 \
   -o ServerAliveCountMax=3 \
   -T \
-  "${AGM_REMOTE_USER}@${AGM_REMOTE_HOST}" \
-  "exec ${AGM_REMOTE_ENTRYPOINT} ${slot}"
+  -- "${GWM_REMOTE_USER}@${GWM_REMOTE_HOST}" \
+  "$remote_cmd"

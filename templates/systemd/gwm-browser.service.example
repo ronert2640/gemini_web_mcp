@@ -1,13 +1,14 @@
 [Unit]
-Description=Antigravity Gemini Web Dedicated Loopback Chromium (Xvfb)
+Description=Gemini Web MCP (gwm) Dedicated Loopback Chromium (Xvfb)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
 UMask=0077
-EnvironmentFile=-%h/.config/agm/gateway.env
-ExecStart=/usr/local/bin/agm-browser-local.sh
+# Note: gateway.env must contain absolute paths (systemd EnvironmentFile= does not expand $HOME).
+EnvironmentFile=-%h/.config/gwm/gateway.env
+ExecStart=%h/.local/bin/gwm-browser-local.sh
 Restart=on-failure
 RestartSec=5
 NoNewPrivileges=yes
