@@ -19,7 +19,7 @@ pub struct RouteDecision {
 ///   - `-chat-high` -> `mode="chat", effort="high"`
 ///   - `-chat-med` -> `mode="chat", effort="medium"`
 ///   - `-chat-low` -> `mode="chat", effort="low"`
-///   - `-chat` -> `mode="chat", effort=requested or "high"`
+///   - `-chat` -> `mode="chat", effort="high"` (AGY alias for `-high`; rejects conflicting explicit `low`/`medium`/`default`)
 ///   - `-high` -> `mode="chat", effort="high"` (legacy alias)
 /// - Any conflicting suffix + explicit mode/effort is rejected with `400 GW_INVALID_REQUEST`.
 /// - Invariant: `(mode == "task") == (effort == "default")`.
@@ -85,11 +85,12 @@ pub fn route_model(
         mode = Some("task");
         effort = Some("default");
     } else if let Some(stripped) = base.strip_suffix("-chat") {
-        if mode == Some("task") || effort == Some("default") {
+        if mode == Some("task") || matches!(effort, Some(e) if e != "high") {
             return Err(GwError::bad_request());
         }
         base = stripped;
         mode = Some("chat");
+        effort = Some("high");
     } else if let Some(stripped) = base.strip_suffix("-high") {
         if mode == Some("task") || matches!(effort, Some(e) if e != "high") {
             return Err(GwError::bad_request());

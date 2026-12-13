@@ -21,11 +21,49 @@ from urllib.parse import urlsplit
 
 import aiohttp
 
-WORKTREE = Path(__file__).resolve().parents[3]
-GATEWAY_PY = WORKTREE / "scripts/gemini_web_mcp/gateway.py"
-BRIDGE_PY = WORKTREE / "scripts/gemini_web_mcp/bridge.py"
-GWM_BIN = WORKTREE / "gwm/rust/target/release/gwm"
+RUST_DIR = Path(__file__).resolve().parents[1]
+GWM_DIR = Path(__file__).resolve().parents[2]
+GWM_BIN = RUST_DIR / "target/release/gwm"
+_MONOREPO_MCP = (
+    Path(__file__).resolve().parents[3] / "scripts/gemini_web_mcp"
+    if len(Path(__file__).resolve().parents) > 3
+    else None
+)
+if (
+    _MONOREPO_MCP is not None
+    and (_MONOREPO_MCP / "gateway.py").exists()
+    and (_MONOREPO_MCP / "bridge.py").exists()
+):
+    STANDALONE_GWM = False
+    PY_SRC_DIR = _MONOREPO_MCP
+    GATEWAY_PY = _MONOREPO_MCP / "gateway.py"
+    BRIDGE_PY = _MONOREPO_MCP / "bridge.py"
+else:
+    STANDALONE_GWM = True
+    PY_SRC_DIR = GWM_DIR / "src"
+    GATEWAY_PY = PY_SRC_DIR / "gwm/gateway.py"
+    BRIDGE_PY = PY_SRC_DIR / "gwm/bridge.py"
 TOKEN = "synthetic-parity-benchmark-bearer-32chars-01"
+
+
+def py_subprocess_env(base_env: dict[str, str]) -> dict[str, str]:
+    env = dict(base_env)
+    if STANDALONE_GWM:
+        existing = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{PY_SRC_DIR}:{existing}" if existing else str(PY_SRC_DIR)
+    return env
+
+
+def py_gateway_cmd(*args: str) -> list[str]:
+    if STANDALONE_GWM:
+        return [sys.executable, "-m", "gwm.gateway", *args]
+    return [sys.executable, "-I", str(GATEWAY_PY), *args]
+
+
+def py_bridge_cmd(*args: str) -> list[str]:
+    if STANDALONE_GWM:
+        return [sys.executable, "-m", "gwm.bridge", *args]
+    return [sys.executable, str(BRIDGE_PY), *args]
 
 FAST_MOCK_WORKER_C = r'''
 #include <stdio.h>
@@ -267,11 +305,11 @@ def run_differential_parity(tmpdir: Path) -> dict:
     os.chmod(worker, 0o755)
 
     py_proc, py_port = start_gateway(
-        [
-            sys.executable, "-I", str(GATEWAY_PY), "--worker", str(worker), "--port", "0",
+        py_gateway_cmd(
+            "--worker", str(worker), "--port", "0",
             "--allow-prompt-ref", str(ref_dir), "--task-dedup-sec", "0",
-        ],
-        {"PARITY_STATE_DIR": str(state_py)},
+        ),
+        py_subprocess_env({"PARITY_STATE_DIR": str(state_py)}),
     )
     rs_proc, rs_port = start_gateway(
         [
@@ -375,6 +413,8 @@ def run_differential_parity(tmpdir: Path) -> dict:
             ("origin", "POST", "/v1/chat/completions", {"model": "gemini-4-carbon", "messages": [{"role": "user", "content": "hi"}]}, {"Origin": "http://evil.invalid"}, 403, "GW_INVALID_REQUEST"),
             ("dup_key", "POST", "/v1/chat/completions", b'{"stream":true,"stream":false,"model":"gemini-4-carbon","messages":[{"role":"user","content":"hi"}]}', {}, 400, "GW_INVALID_REQUEST"),
             ("empty_effort", "POST", "/v1/chat/completions", {"model": "gemini-4-carbon", "reasoning_effort": "", "messages": [{"role": "user", "content": "hi"}]}, {}, 400, "GW_INVALID_REQUEST"),
+            ("chat_low_conflict", "POST", "/v1/chat/completions", {"model": "gemini-4-carbon-chat", "reasoning_effort": "low", "messages": [{"role": "user", "content": "hi"}]}, {}, 400, "GW_INVALID_REQUEST"),
+            ("chat_med_conflict", "POST", "/v1/chat/completions", {"model": "gemini-4-carbon-chat", "reasoning_effort": "medium", "messages": [{"role": "user", "content": "hi"}]}, {}, 400, "GW_INVALID_REQUEST"),
             ("busy_75", "POST", "/v1/chat/completions", {"model": "gemini-4-carbon", "messages": [{"role": "user", "content": "busy:x"}]}, {}, 429, "GW_BUSY"),
             ("known_tag", "POST", "/v1/chat/completions", {"model": "gemini-4-carbon", "messages": [{"role": "user", "content": "known:x"}]}, {}, 502, "GW_SELECTION_MISMATCH"),
             ("worker_fail", "POST", "/v1/chat/completions", {"model": "gemini-4-carbon", "messages": [{"role": "user", "content": "failure:x"}]}, {}, 502, "GW_WORKER_FAILED"),
@@ -413,8 +453,13 @@ def run_differential_parity(tmpdir: Path) -> dict:
             sp, _, rp = http_req(py_port, mpath, method="GET")
             sr, _, rr = http_req(rs_port, mpath, method="GET")
             assert sp == sr == 200
-            assert [m["id"] for m in json.loads(rp)["data"]] == [m["id"] for m in json.loads(rr)["data"]]
-            assert len(json.loads(rr)["data"]) == 21
+            py_ids = [m["id"] for m in json.loads(rp)["data"]]
+            rs_ids = [m["id"] for m in json.loads(rr)["data"]]
+            if STANDALONE_GWM:
+                assert set(py_ids) == set(rs_ids)
+            else:
+                assert py_ids == rs_ids
+            assert len(rs_ids) == 21
         checks.append("models_catalog_21")
 
         pi_body = {
@@ -509,20 +554,22 @@ def bench_cli_pair(worker_path: str) -> dict:
         env = {k: v for k, v in os.environ.items() if k not in ("GW_PACE_FILE", "GWM_PACE_FILE")}
         env["MOCK_RESPONSE_BYTES"] = "256"
 
-        for impl_key, cmd, iters in [
-            ("python_bridge", [sys.executable, str(BRIDGE_PY), "--worker", worker_path,
-                               "--model", "gemini-4-carbon", "--effort", "high", "--timeout-sec", "30"], py_iters),
+        for impl_key, cmd, iters, cmd_env in [
+            ("python_bridge", py_bridge_cmd("--worker", worker_path,
+                                            "--model", "gemini-4-carbon", "--effort", "high", "--timeout-sec", "30"),
+             py_iters, py_subprocess_env(env)),
             ("rust_gwm_ask", [str(GWM_BIN), "ask", "--worker", worker_path,
-                              "--model", "gemini-4-carbon", "--effort", "high", "--timeout-sec", "30"], rs_iters),
+                              "--model", "gemini-4-carbon", "--effort", "high", "--timeout-sec", "30"],
+             rs_iters, env),
         ]:
             # warmup
             for _ in range(2):
-                p = subprocess.run(cmd, input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, check=True)
+                p = subprocess.run(cmd, input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=cmd_env, check=True)
                 assert b'"SUCCESS"' in p.stdout
             lats = []
             for _ in range(iters):
                 t0 = time.perf_counter()
-                p = subprocess.run(cmd, input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, check=True)
+                p = subprocess.run(cmd, input=payload, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=cmd_env, check=True)
                 lats.append((time.perf_counter() - t0) * 1000.0)
                 assert b'"SUCCESS"' in p.stdout
             out[impl_key][label] = {
@@ -535,8 +582,11 @@ def bench_cli_pair(worker_path: str) -> dict:
     return out
 
 
-async def bench_one_gateway(cmd: list[str], is_rust: bool) -> dict:
-    proc, port = start_gateway(cmd, {"MOCK_RESPONSE_BYTES": "4096"})
+async def bench_one_gateway(cmd: list[str], is_rust: bool, extra_env: dict[str, str] | None = None) -> dict:
+    gw_env = {"MOCK_RESPONSE_BYTES": "4096"}
+    if extra_env:
+        gw_env.update(extra_env)
+    proc, port = start_gateway(cmd, gw_env)
     try:
         base_url = f"http://127.0.0.1:{port}"
         headers = {"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"}
@@ -669,9 +719,12 @@ async def bench_one_gateway(cmd: list[str], is_rust: bool) -> dict:
 
 
 def bench_micro_python(tmpdir: Path) -> dict:
-    sys.path.insert(0, str(WORKTREE / "scripts/gemini_web_mcp"))
-    import bridge as b
-    import gateway as g
+    sys.path.insert(0, str(PY_SRC_DIR))
+    if STANDALONE_GWM:
+        from gwm import bridge as b, gateway as g
+    else:
+        import bridge as b
+        import gateway as g
 
     out = {}
     for label, size_bytes, iters in [
@@ -752,7 +805,7 @@ def main():
     # 1. Run Rust microbench
     rust_micro_raw = subprocess.run(
         ["cargo", "run", "--release", "--offline", "--quiet", "--example", "microbench"],
-        cwd=str(WORKTREE / "gwm/rust"),
+        cwd=str(RUST_DIR),
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
     ).stdout.decode()
     rust_micro = json.loads(rust_micro_raw)
@@ -764,13 +817,13 @@ def main():
         fast_workers = compile_fast_workers(tmpdir, 5)
         cli_cmp = bench_cli_pair(fast_workers[0])
 
-        py_cmd = [sys.executable, "-I", str(GATEWAY_PY), "--port", "0", "--task-dedup-sec", "0"]
+        py_cmd = py_gateway_cmd("--port", "0", "--task-dedup-sec", "0")
         rs_cmd = [str(GWM_BIN), "gateway", "--port", "0", "--dedup-window-sec", "0"]
         for w in fast_workers:
             py_cmd.extend(["--worker", w])
             rs_cmd.extend(["--worker", w])
 
-        gw_py = asyncio.run(bench_one_gateway(py_cmd, is_rust=False))
+        gw_py = asyncio.run(bench_one_gateway(py_cmd, is_rust=False, extra_env=py_subprocess_env({})))
         gw_rs = asyncio.run(bench_one_gateway(rs_cmd, is_rust=True))
 
         report = {

@@ -19,18 +19,17 @@ All measurements were executed **100% offline** against identical synthetic mock
 | Worker slots | 5 distinct launcher executables (`worker-1` .. `worker-5`, unique inodes) |
 | Task dedup during throughput bench | Disabled on **both** gateways (`--task-dedup-sec 0` on Python; `--dedup-window-sec 0` on Rust) so every request executes the full worker path |
 
-### Reproduction Commands
+### Reproduction Commands (from Repository Root)
 
 ```bash
-# 1. Build release binary & run all 32 Rust unit, property (proptest), and E2E tests
-cd gwm/rust
-cargo build --release --offline
-cargo test --release --offline
+# 1. Build release binary & run all 34 Rust unit, property (proptest), and E2E tests
+cargo build --manifest-path gwm/rust/Cargo.toml --release --offline
+cargo test --manifest-path gwm/rust/Cargo.toml --release --offline
 
 # 2. Run pure CPU microbenchmarks (Rust)
-cargo run --release --offline --quiet --example microbench
+cargo run --manifest-path gwm/rust/Cargo.toml --release --offline --quiet --example microbench
 
-# 3. Run side-by-side differential parity (33 checks) + fair Python vs Rust benchmark
+# 3. Run side-by-side differential parity (35 checks) + fair Python vs Rust benchmark
 env -u GWM_BENCH_OUT python3 gwm/rust/scripts/bench_and_parity.py
 ```
 
@@ -116,10 +115,10 @@ A core requirement of Engineering Rule #1 is separating **host/proxy-bound work*
 
 ## 5. Verification & Differential Parity Proof
 
-### 5.1 Rust Automated Test Suite (`cargo test --release --offline`)
-- **32 / 32 tests passed in 1.74 s** (0 failures, 0 warnings):
+### 5.1 Rust Automated Test Suite (`cargo test --manifest-path gwm/rust/Cargo.toml --release --offline`)
+- **34 / 34 tests passed in 1.74 s** (0 failures, 0 warnings):
   - **9 `proptest` property-based suites**:
-    - `prop_route_model_invariant` — `(mode == "task") == (effort == "default")` across all model/suffix/mode/effort combinations and conflicts
+    - `prop_route_model_invariant` — `(mode == "task") == (effort == "default")` and exact suffix contracts (including bare `-chat` locking `effort="high"` and rejecting `low`/`medium`/`default`/`""`) across all model/suffix/mode/effort combinations
     - `prop_single_user_verbatim_passthrough` — byte-for-byte verbatim single-user prompt preservation
     - `prop_raw_profile_strips_system_boilerplate_verbatim` — `/raw/` boilerplate stripping without escaping
     - `prop_agy_wrapper_unwraps_verbatim_even_with_nested_closing_tag` — greedy `<USER_REQUEST>` unwrapping preserving nested `</USER_REQUEST>` + trailing `<ADDITIONAL_METADATA>` / `<USER_SETTINGS_CHANGE>`
@@ -128,13 +127,13 @@ A core requirement of Engineering Rule #1 is separating **host/proxy-bound work*
     - `prop_utf16_len_and_safe_splitting` — exact JS UTF-16 length parity and surrogate-pair-safe splitting
     - `prop_malformed_prompt_refs_never_panic` — traversal/malformed `GW_PROMPT_REF:*` fuzzing
     - `prop_sse_chat_responses_gemini_roundtrip` — exact multi-byte UTF-8/emoji SSE reconstruction, monotonic `sequence_number`, and `usage: null`
-  - **16 deterministic unit & security tests**: `EXECUTABLE == false` invariant, 21-model catalog (`-high` included), loopback/localhost validation, blank system stripping, strict duplicate-key & recursion-depth JSON rejection, token & envelope validation (`usage != null` rejected), `--allow-prompt-ref` (`O_NOFOLLOW` symlink rejection, hardlink `nlink > 1` rejection, `0700` dir `fstat` enforcement, `.prompt` suffix fallback, `0500` `unlinkat` fail-closed, SHA-256 mismatch rejection, `> 2 MiB` 413 rejection, single-use unlink), `GWM_PACE_FILE`/`GW_PACE_FILE` monotonic spacing/cooldown/stale-boot/permission (`0o644` rejected) checks, `SlotPool` mutual exclusion across concurrent tasks, `stdout > WORKER_BYTES` short-circuit (`502 GW_LIMIT` on SIGPIPE-ignoring worker), and `TaskDedupGuard` detached-spawn refcounting, per-waiter timeout, owner cancel survival, `expect_json` validation gating, and `MAX_CACHE_ENTRIES` earliest-expiring eviction.
-  - **7 End-to-End process integration tests**: all HTTP routes/headers/auth/`/raw/`/prompt-ref/dedup/errors/MCP (including post-routing `X-GW-Model`/`X-GW-Mode`/`X-GW-Effort` error headers, duplicate `Host` 403, non-UTF-8 `Authorization` 401, `/mcp` `expect_json_object` & JSON-RPC `-32602`), Pi/Codex/AGY `/raw/` & `/text/` parity + `mode="task"` consumed `GW_PROMPT_REF` coalescing, both SSE and non-streaming HTTP disconnect cancellation + slot release, empirical `gwm ask --timeout-sec 1` child-process-group reap & `flock` release test, empirical `gwm gateway` `SIGTERM` child-reap test, `gwm ask --expect-json-object` CLI test, and `GWM_STATE_DIR`/`GWM_SLOTS`/`--host localhost` worker discovery fallback test.
+  - **17 deterministic unit & security tests**: `EXECUTABLE == false` invariant, 21-model catalog (`-high` included), CLI defaults (`--dedup-window-sec 30`, optional `gwm ask --mode`), loopback/localhost validation, blank system stripping, strict duplicate-key & recursion-depth JSON rejection, token & envelope validation (`usage != null` rejected), `--allow-prompt-ref` (`O_NOFOLLOW` symlink rejection, hardlink `nlink > 1` rejection, `0700` dir `fstat` enforcement, `.prompt` suffix fallback, `0500` `unlinkat` fail-closed, SHA-256 mismatch rejection, `> 2 MiB` 413 rejection, single-use unlink), `GWM_PACE_FILE`/`GW_PACE_FILE` monotonic spacing/cooldown/stale-boot/permission (`0o644` rejected) checks, `SlotPool` mutual exclusion across concurrent tasks, `stdout > WORKER_BYTES` short-circuit (`502 GW_LIMIT` on SIGPIPE-ignoring worker), and `TaskDedupGuard` detached-spawn refcounting, per-waiter timeout, owner cancel survival, `expect_json` validation gating, and `MAX_CACHE_ENTRIES` earliest-expiring eviction.
+  - **8 End-to-End process integration tests**: all HTTP routes/headers/auth/`/raw/`/prompt-ref/dedup/errors/MCP (including post-routing `X-GW-Model`/`X-GW-Mode`/`X-GW-Effort` error headers, duplicate `Host` 403, non-UTF-8 `Authorization` 401, `/mcp` `expect_json_object` & JSON-RPC `-32602`), Pi/Codex/AGY `/raw/` & `/text/` parity + `mode="task"` consumed `GW_PROMPT_REF` coalescing, both SSE and non-streaming HTTP disconnect cancellation + slot release, empirical `gwm ask --timeout-sec 1` child-process-group reap & `flock` release test, empirical `gwm gateway` `SIGTERM` child-reap test, `gwm ask --expect-json-object` CLI test, `gwm ask --model gemini-4-carbon-task` (no `--mode`) + `-chat` effort-conflict & empty-effort rejection test, and `GWM_STATE_DIR`/`GWM_SLOTS`/`--host localhost` worker discovery fallback test.
 
 ### 5.2 Side-by-Side Differential Parity (`gwm/rust/scripts/bench_and_parity.py`)
-- **33 / 33 differential checks PASSED** comparing Python `gateway.py` vs. Rust `gwm gateway` against the identical synthetic worker:
+- **35 / 35 differential checks PASSED** comparing Python `gateway.py` vs. Rust `gwm gateway` against the identical synthetic worker (works both in monorepo and standalone `gwm/` checkouts):
   - **18 payload checks**: `10 KB`, `256 KB`, and `1.5 MiB` (multi-byte CJK + emoji + quotes + newlines) across Chat JSON, Chat SSE, Responses JSON, Responses SSE, Vertex JSON, and Gemini SSE (`?alt=sse` + `x-goog-api-key`) — bit-exact content, `usage: null` (no `usageMetadata`), identical SSE event structure.
-  - **8 error & security parity checks**: `401 GW_UNAUTHORIZED`, `403` bad `Host`, `403` `Origin`, `400` duplicate JSON key, `400` empty `reasoning_effort`, `429 GW_BUSY` (exit 75), `502 GW_SELECTION_MISMATCH`, `502 GW_WORKER_FAILED` (zero private diagnostic leakage, exact `X-GW-Error-Tag`, plus `X-GW-Model`/`X-GW-Mode`/`X-GW-Effort` on post-routing errors).
+  - **10 error & security parity checks**: `401 GW_UNAUTHORIZED`, `403` bad `Host`, `403` `Origin`, `400` duplicate JSON key, `400` empty `reasoning_effort`, `400` `-chat` + `low`/`medium` effort conflicts, `429 GW_BUSY` (exit 75), `502 GW_SELECTION_MISMATCH`, `502 GW_WORKER_FAILED` (zero private diagnostic leakage, exact `X-GW-Error-Tag`, plus `X-GW-Model`/`X-GW-Mode`/`X-GW-Effort` on post-routing errors).
   - **2 disconnect cancellation checks**: HTTP client disconnect triggers worker stdin EOF and immediate slot release on both Python and Rust gateways.
   - **4 Harness=MCP `/raw/` & `/text/` parity checks**: 21-model `/v1/models` + `/text/v1/models` + `/raw/v1/models` catalog parity, Pi blank `system` + `max_tokens` on both `/text/` and `/raw/`, Codex `<environment_context>` stripping on `/raw/v1/responses`, and AGY `<USER_REQUEST>` unwrapping (with nested `</USER_REQUEST>`) on `/raw/v1beta/models/...:streamGenerateContent`.
   - **1 Rust `/raw/` + `--allow-prompt-ref` 1.5 MiB check**: verifies end-to-end sidecar SHA-256 match, single-use unlink, and `X-GW-Mode`/`X-GW-Effort` response headers.

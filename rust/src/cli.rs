@@ -51,7 +51,7 @@ pub enum Commands {
         allow_prompt_ref: Option<PathBuf>,
 
         /// Short-window mode="task" duplicate-retry idempotency window in seconds (0 disables)
-        #[arg(long = "dedup-window-sec", default_value_t = 10)]
+        #[arg(long = "dedup-window-sec", default_value_t = 30)]
         dedup_window_sec: u64,
 
         /// Tokio worker threads (default: 4; caps per-thread allocator arenas)
@@ -73,9 +73,9 @@ pub enum Commands {
         #[arg(long)]
         effort: Option<String>,
 
-        /// Execution mode: chat, task, or auto
-        #[arg(long, default_value = "chat")]
-        mode: String,
+        /// Execution mode: chat, task, or auto (inferred from -task suffix when omitted; otherwise defaults to chat)
+        #[arg(long)]
+        mode: Option<String>,
 
         /// Timeout in seconds (1..=7200)
         #[arg(long = "timeout-sec", default_value_t = 600)]
@@ -318,27 +318,35 @@ async fn run_ask(
     workers: Vec<PathBuf>,
     model: String,
     effort: Option<String>,
-    mode: String,
+    mode: Option<String>,
     timeout_sec: u64,
     expect_json: bool,
 ) -> Result<(), GwError> {
     let pool = SlotPool::new(workers, default_pace_file())?;
     let prompt = read_stdin_bounded(PROMPT_BYTES)?;
 
-    let effective_mode = if mode == "auto" {
-        let is_auto_task = prompt.starts_with("[task]")
-            && prompt[6..]
-                .chars()
-                .next()
-                .map(|c| c.is_whitespace())
-                .unwrap_or(false)
-            && !prompt[6..].trim().is_empty();
-        if is_auto_task { "task" } else { "chat" }
-    } else {
-        mode.as_str()
+    let effective_mode: Option<&str> = match mode.as_deref() {
+        Some("auto") => {
+            let is_auto_task = prompt.starts_with("[task]")
+                && prompt[6..]
+                    .chars()
+                    .next()
+                    .map(|c| c.is_whitespace())
+                    .unwrap_or(false)
+                && !prompt[6..].trim().is_empty();
+            Some(if is_auto_task { "task" } else { "chat" })
+        }
+        Some(m) => Some(m),
+        None => {
+            if model.ends_with("-task") {
+                None
+            } else {
+                Some("chat")
+            }
+        }
     };
 
-    let decision = route_model(&model, Some(effective_mode), effort.as_deref())?;
+    let decision = route_model(&model, effective_mode, effort.as_deref())?;
     let worker_req = validate_worker_request(
         prompt,
         &decision.model,

@@ -954,3 +954,134 @@ fn p1_5_gateway_discovers_workers_from_gwm_state_dir_and_accepts_localhost() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+#[test]
+fn p1_06_chat_suffix_effort_conflicts_empty_effort_and_gwm_ask_task_suffix() {
+    let tmp = TempDir::new().unwrap();
+    let worker = create_mock_worker(tmp.path(), "worker-1");
+    let gw = RunningGateway::start(&worker, &["--dedup-window-sec", "0"]);
+    let auth = format!("Bearer {TOKEN}");
+
+    // 1. Bare `-chat` defaults to mode=chat, effort=high and rejects low/medium/empty efforts with 400.
+    let ok_chat = serde_json::to_vec(&json!({
+        "model": "gemini-4-carbon-chat",
+        "messages": [{"role": "user", "content": "chat-default-high"}]
+    }))
+    .unwrap();
+    let r = raw_http(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Authorization", &auth), ("Content-Type", "application/json")],
+        Some(&ok_chat),
+    );
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("X-GW-Mode"), Some("chat"));
+    assert_eq!(r.header("X-GW-Effort"), Some("high"));
+
+    for bad_effort in ["low", "medium", "default", ""] {
+        let req = serde_json::to_vec(&json!({
+            "model": "gemini-4-carbon-chat",
+            "reasoning_effort": bad_effort,
+            "messages": [{"role": "user", "content": "conflict"}]
+        }))
+        .unwrap();
+        let r = raw_http(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            &[("Authorization", &auth), ("Content-Type", "application/json")],
+            Some(&req),
+        );
+        assert_eq!(r.status, 400, "expected 400 for -chat + effort={bad_effort:?}");
+        assert_eq!(r.header("X-GW-Error-Tag"), Some("GW_INVALID_REQUEST"));
+    }
+
+    // Empty effort on bare model is also rejected with 400.
+    let empty_effort = serde_json::to_vec(&json!({
+        "model": "gemini-4-carbon",
+        "reasoning_effort": "",
+        "messages": [{"role": "user", "content": "empty-effort"}]
+    }))
+    .unwrap();
+    let r = raw_http(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Authorization", &auth), ("Content-Type", "application/json")],
+        Some(&empty_effort),
+    );
+    assert_eq!(r.status, 400);
+    assert_eq!(r.header("X-GW-Error-Tag"), Some("GW_INVALID_REQUEST"));
+
+    // Explicit -chat-low and -chat-med still select low and medium cleanly.
+    for (model_id, expected_effort) in [
+        ("gemini-4-carbon-chat-low", "low"),
+        ("gemini-4-carbon-chat-med", "medium"),
+        ("gemini-4-carbon-chat-high", "high"),
+    ] {
+        let req = serde_json::to_vec(&json!({
+            "model": model_id,
+            "messages": [{"role": "user", "content": "explicit-suffix"}]
+        }))
+        .unwrap();
+        let r = raw_http(
+            gw.port,
+            "POST",
+            "/v1/chat/completions",
+            &[("Authorization", &auth), ("Content-Type", "application/json")],
+            Some(&req),
+        );
+        assert_eq!(r.status, 200);
+        assert_eq!(r.header("X-GW-Mode"), Some("chat"));
+        assert_eq!(r.header("X-GW-Effort"), Some(expected_effort));
+    }
+
+    // 2. `gwm ask --model gemini-4-carbon-task` (NO `--mode` flag) succeeds as mode=task, effort=default!
+    let run_ask = |args: &[&str], stdin_bytes: &[u8]| {
+        let mut child = Command::new(gwm_bin())
+            .arg("ask")
+            .arg("--worker")
+            .arg(&worker)
+            .args(args)
+            .env_remove("GW_PACE_FILE")
+            .env_remove("GWM_PACE_FILE")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let out = run_ask(&["--model", "gemini-4-carbon-task", "--timeout-sec", "30"], b"ask-task-no-mode");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["status"], "SUCCESS");
+    assert_eq!(v["model"], "gemini-4-carbon");
+    assert_eq!(v["effort"], "default");
+    assert_eq!(v["response"], "ask-task-no-mode");
+    let task_calls = fs::read_to_string(tmp.path().join("task.calls")).unwrap();
+    assert!(task_calls.lines().any(|l| l == "ask-task-no-mode"));
+
+    // 3. `gwm ask --model gemini-4-carbon` (NO `--mode`, NO `--effort`) defaults to mode=chat, effort=high.
+    let out = run_ask(&["--model", "gemini-4-carbon", "--timeout-sec", "30"], b"ask-bare-default");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["model"], "gemini-4-carbon");
+    assert_eq!(v["effort"], "high");
+    let task_calls = fs::read_to_string(tmp.path().join("task.calls")).unwrap();
+    assert!(!task_calls.lines().any(|l| l == "ask-bare-default"));
+
+    // 4. `gwm ask --model gemini-4-carbon-chat --effort low` and `--effort ""` reject with GW_INVALID_REQUEST.
+    for bad_args in [
+        &["--model", "gemini-4-carbon-chat", "--effort", "low"][..],
+        &["--model", "gemini-4-carbon-chat", "--effort", "medium"][..],
+        &["--model", "gemini-4-carbon", "--effort", ""][..],
+    ] {
+        let out = run_ask(bad_args, b"should-fail");
+        assert!(!out.status.success(), "expected failure for {bad_args:?}");
+        assert_eq!(String::from_utf8_lossy(&out.stderr).trim(), "GW_INVALID_REQUEST");
+    }
+}

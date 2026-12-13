@@ -6,10 +6,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use clap::Parser;
 use proptest::prelude::*;
 use serde_json::{json, Value};
 use tempfile::TempDir;
 
+use gwm::cli::{Cli, Commands};
 use gwm::dedup::{TaskDedupGuard, MAX_CACHE_ENTRIES};
 use gwm::framing::{
     frame_messages, frame_messages_with_options, frame_multi_turn_with_nonce, is_codex_env_block,
@@ -74,8 +76,8 @@ fn route_model_explicit_cases_and_conflicts() {
         gwm::routing::RouteDecision { model: "gemini-4-carbon".into(), mode: "chat", effort: "high" }
     );
     assert_eq!(
-        route_model("gemini-4-carbon-chat", None, Some("low")).unwrap(),
-        gwm::routing::RouteDecision { model: "gemini-4-carbon".into(), mode: "chat", effort: "low" }
+        route_model("gemini-4-carbon-chat", Some("chat"), Some("high")).unwrap(),
+        gwm::routing::RouteDecision { model: "gemini-4-carbon".into(), mode: "chat", effort: "high" }
     );
     assert_eq!(
         route_model("gemini-4-carbon-chat-high", None, None).unwrap(),
@@ -90,7 +92,14 @@ fn route_model_explicit_cases_and_conflicts() {
         gwm::routing::RouteDecision { model: "gemini-4-carbon".into(), mode: "chat", effort: "low" }
     );
 
-    // Conflicts must fail closed with 400.
+    // Conflicts must fail closed with 400 (P1-06: bare -chat is AGY alias for -high, rejects low/medium/default).
+    assert!(route_model("gemini-4-carbon-chat", None, Some("low")).is_err());
+    assert!(route_model("gemini-4-carbon-chat", Some("chat"), Some("low")).is_err());
+    assert!(route_model("gemini-4-carbon-chat", None, Some("medium")).is_err());
+    assert!(route_model("gemini-4-carbon-chat", Some("chat"), Some("medium")).is_err());
+    assert!(route_model("gemini-4-carbon-chat", Some("task"), None).is_err());
+    assert!(route_model("gemini-4-carbon-chat", None, Some("default")).is_err());
+    assert!(route_model("gemini-4-carbon-chat", None, Some("")).is_err());
     assert!(route_model("gemini-4-carbon-task", Some("chat"), None).is_err());
     assert!(route_model("gemini-4-carbon-task", None, Some("high")).is_err());
     assert!(route_model("gemini-4-carbon-chat-low", None, Some("high")).is_err());
@@ -101,6 +110,27 @@ fn route_model_explicit_cases_and_conflicts() {
     assert!(route_model("gemini-4-carbon", Some(""), None).is_err());
     assert!(route_model("gemini-4-carbon", None, Some("")).is_err());
     assert!(route_model("unknown-model", None, None).is_err());
+}
+
+#[test]
+fn cli_defaults_dedup_window_30s_and_ask_mode_optional() {
+    // P2-01: gateway dedup-window-sec defaults to 30s (matching Python gateway.py).
+    let gw = Cli::try_parse_from(["gwm", "gateway"]).unwrap();
+    match gw.command {
+        Commands::Gateway { dedup_window_sec, .. } => assert_eq!(dedup_window_sec, 30),
+        _ => panic!("expected Gateway subcommand"),
+    }
+
+    // P1-06: `gwm ask --model gemini-4-carbon-task` leaves mode as None so -task suffix routes cleanly.
+    let ask = Cli::try_parse_from(["gwm", "ask", "--model", "gemini-4-carbon-task"]).unwrap();
+    match ask.command {
+        Commands::Ask { model, mode, effort, .. } => {
+            assert_eq!(model, "gemini-4-carbon-task");
+            assert_eq!(mode, None);
+            assert_eq!(effort, None);
+        }
+        _ => panic!("expected Ask subcommand"),
+    }
 }
 
 proptest! {
@@ -117,19 +147,43 @@ proptest! {
         let efforts = [None, Some("default"), Some("low"), Some("medium"), Some("high"), Some("")];
 
         let raw_model = format!("{}{}", bases[base_idx], suffixes[suffix_idx]);
-        let res = route_model(&raw_model, modes[mode_idx], efforts[effort_idx]);
+        let mode = modes[mode_idx];
+        let effort = efforts[effort_idx];
+        let res = route_model(&raw_model, mode, effort);
 
-        if let Ok(d) = res {
+        // Invalid base/suffix or empty/unsupported mode/effort MUST always fail closed.
+        if base_idx == 3 || suffix_idx == 7 || mode_idx >= 3 || effort_idx == 5 {
+            prop_assert!(res.is_err());
+            return Ok(());
+        }
+
+        // P1-06 suffix contract: bare `-chat` is AGY alias for `-high`, locking effort="high".
+        let expected_suffix: Option<(&str, &str)> = match suffixes[suffix_idx] {
+            "-task" => Some(("task", "default")),
+            "-chat" | "-chat-high" | "-high" => Some(("chat", "high")),
+            "-chat-med" => Some(("chat", "medium")),
+            "-chat-low" => Some(("chat", "low")),
+            _ => None,
+        };
+
+        if let Some((sm, se)) = expected_suffix {
+            let mode_conflict = matches!(mode, Some(m) if m != sm);
+            let effort_conflict = matches!(effort, Some(e) if e != se);
+            if mode_conflict || effort_conflict {
+                prop_assert!(res.is_err());
+            } else {
+                let d = res.unwrap();
+                prop_assert_eq!(d.model, bases[base_idx]);
+                prop_assert_eq!(d.mode, sm);
+                prop_assert_eq!(d.effort, se);
+                prop_assert_eq!(d.mode == "task", d.effort == "default");
+            }
+        } else if let Ok(d) = res {
             // Core routing invariant: task iff effort == default, and base model must be known.
             prop_assert!(MODELS.contains(&d.model.as_str()));
             prop_assert_eq!(d.mode == "task", d.effort == "default");
             prop_assert!(matches!(d.mode, "task" | "chat"));
             prop_assert!(matches!(d.effort, "default" | "low" | "medium" | "high"));
-        } else {
-            // Invalid bases/suffixes/empty values must be rejected.
-            if base_idx == 3 || suffix_idx == 7 || mode_idx >= 3 || effort_idx == 5 {
-                prop_assert!(true);
-            }
         }
     }
 }
