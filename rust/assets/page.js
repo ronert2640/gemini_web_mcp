@@ -1,104 +1,105 @@
-// Browser-evaluated Gemini Web DOM routines. Zero Node.js dependencies.
-
-export function readMenuOption(label, config = null) {
-  const lines = label.split(/\r?\n/u).map((part) => part.trim().replace(/\s+/gu, ' ')).filter(Boolean);
-  const modelRe = config?.regex?.modelOption ? new RegExp(config.regex.modelOption, 'u') : /^4 (Carbon|Neon|Hydrogen)$/u;
-  const autoRe = config?.regex?.autoOption ? new RegExp(config.regex.autoOption, 'iu') : /^(?:Auto|自动)$/iu;
-  const effortMap = config?.effortLabels ?? { '低': 'low', '中': 'medium', '高': 'high', Low: 'low', Medium: 'medium', High: 'high' };
-  const model = lines.map((part) => modelRe.exec(part)).filter(Boolean);
-  if (model.length === 1) return { group: 'model', value: `gemini-4-${model[0][1].toLowerCase()}` };
-  if (autoRe.test(lines[0] ?? '')) return { group: 'model', value: 'auto' };
-  const value = effortMap[lines[0]];
-  return typeof value === 'string' ? { group: 'effort', value } : null;
-}
-
-export function renderMarkdown(root, visible, excludedSelector = null) {
-  const excluded = excludedSelector || (
-    'button,svg,mat-icon,[role="button"],script,style,[aria-hidden="true"],'
-    + 'model-thoughts,thinking-process,[data-test-id*="thought"],[data-test-id*="thinking"],'
-    + '.thoughts-container,.code-block-decoration,.code-block-actions'
-  );
-
-  function included(element) {
-    return visible(element) && !element.matches(excluded);
+// Browser-evaluated Gemini Web DOM routines embedded into the Rust `gwm` binary.
+// Zero Node.js dependencies; executed directly inside Chromium via Runtime.evaluate.
+(function (payload) {
+  function readMenuOption(label, config) {
+    const lines = String(label || '').split(/\r?\n/u).map((part) => part.trim().replace(/\s+/gu, ' ')).filter(Boolean);
+    const modelRe = config?.regex?.modelOption ? new RegExp(config.regex.modelOption, 'u') : /^4 (Carbon|Neon|Hydrogen)$/u;
+    const autoRe = config?.regex?.autoOption ? new RegExp(config.regex.autoOption, 'iu') : /^(?:Auto|自动)$/iu;
+    const effortMap = config?.effortLabels ?? { '低': 'low', '中': 'medium', '高': 'high', Low: 'low', Medium: 'medium', High: 'high' };
+    const model = lines.map((part) => modelRe.exec(part)).filter(Boolean);
+    if (model.length === 1) return { group: 'model', value: `gemini-4-${model[0][1].toLowerCase()}` };
+    if (autoRe.test(lines[0] ?? '')) return { group: 'model', value: 'auto' };
+    const value = effortMap[lines[0]];
+    return typeof value === 'string' ? { group: 'effort', value } : null;
   }
 
-  function raw(node) {
-    if (node.nodeType === 3) return node.nodeValue;
-    if (node.nodeType !== 1 || !included(node)) return '';
-    if (node.tagName === 'BR') return '\n';
-    return Array.from(node.childNodes, raw).join('');
-  }
+  function renderMarkdown(root, visible, excludedSelector) {
+    const excluded = excludedSelector || (
+      'button,svg,mat-icon,[role="button"],script,style,[aria-hidden="true"],'
+      + 'model-thoughts,thinking-process,[data-test-id*="thought"],[data-test-id*="thinking"],'
+      + '.thoughts-container,.code-block-decoration,.code-block-actions'
+    );
 
-  function fence(text, minimum) {
-    const width = (text.match(/`+/gu) ?? []).reduce((max, sequence) => Math.max(max, sequence.length + 1), minimum);
-    return '`'.repeat(width);
-  }
-
-  function codeBlock(node) {
-    const text = raw(node);
-    const code = node.querySelector('code');
-    const block = node.closest('code-block');
-    const declared = [code?.dataset.language, node.dataset.language, block?.dataset.language,
-      code?.className, node.className].find((value) => typeof value === 'string'
-      && /(?:^|\s)(?:language-)?(?:json|[a-z][\w+-]*)(?:\s|$)/iu.test(value));
-    let language = /(?:^|\s)language-([\w+-]+)(?:\s|$)/iu.exec(declared ?? '')?.[1]
-      ?? (declared && /^[\w+-]+$/u.test(declared) ? declared : '');
-    if (!language && /^\s*\{/u.test(text)) {
-      try { JSON.parse(text); language = 'json'; } catch { /* Preserve invalid code for caller. */ }
+    function included(element) {
+      return visible(element) && !element.matches(excluded);
     }
-    const ticks = fence(text, 3);
-    return `\n\n${ticks}${language}\n${text}${text.endsWith('\n') ? '' : '\n'}${ticks}\n\n`;
-  }
 
-  function table(node) {
-    const rows = Array.from(node.rows).filter(included).map((row) => Array.from(row.cells)
-      .filter(included).map((cell) => children(cell).trim().replace(/\|/gu, '\\|').replace(/\n+/gu, '<br>')));
-    if (!rows.length) return '';
-    const width = Math.max(...rows.map((row) => row.length));
-    if (!width) return '';
-    const format = (row) => `| ${Array.from({ length: width }, (_, index) => row[index] ?? '').join(' | ')} |`;
-    return `\n\n${[format(rows[0]), format(new Array(width).fill('---')), ...rows.slice(1).map(format)].join('\n')}\n\n`;
-  }
-
-  function children(node) {
-    return Array.from(node.childNodes, output).join('');
-  }
-
-  function output(node) {
-    if (node.nodeType === 3) return node.nodeValue;
-    if (node.nodeType !== 1 || !included(node)) return '';
-    const tag = node.tagName;
-    if (tag === 'PRE') return codeBlock(node);
-    if (tag === 'TABLE') return table(node);
-    if (tag === 'BR') return '\n';
-    if (tag === 'HR') return '\n\n---\n\n';
-    if (tag === 'UL' || tag === 'OL') {
-      const list = Array.from(node.children).filter((item) => item.tagName === 'LI' && included(item));
-      return `\n\n${list.map((item, index) => {
-        const prefix = tag === 'UL' ? '- ' : `${node.start + index}. `;
-        return prefix + children(item).trim().replace(/\n/gu, '\n' + ' '.repeat(prefix.length));
-      }).join('\n')}\n\n`;
+    function raw(node) {
+      if (node.nodeType === 3) return node.nodeValue;
+      if (node.nodeType !== 1 || !included(node)) return '';
+      if (node.tagName === 'BR') return '\n';
+      return Array.from(node.childNodes, raw).join('');
     }
-    const content = children(node);
-    if (/^H[1-6]$/u.test(tag)) return `\n\n${'#'.repeat(Number(tag[1]))} ${content.trim()}\n\n`;
-    if (tag === 'P' || tag === 'DIV' || tag === 'SECTION') return content.trim() ? `\n\n${content}\n\n` : '';
-    if (tag === 'BLOCKQUOTE') return `\n\n${content.trim().split('\n').map((line) => `> ${line}`).join('\n')}\n\n`;
-    if (tag === 'CODE') {
-      const ticks = fence(content, 1);
-      const padding = /^`|`$|^ .* $/u.test(content) ? ' ' : '';
-      return `${ticks}${padding}${content}${padding}${ticks}`;
+
+    function fence(text, minimum) {
+      const width = (text.match(/`+/gu) ?? []).reduce((max, sequence) => Math.max(max, sequence.length + 1), minimum);
+      return '`'.repeat(width);
     }
-    if (tag === 'STRONG' || tag === 'B') return `**${content}**`;
-    if (tag === 'EM' || tag === 'I') return `*${content}*`;
-    if (tag === 'DEL' || tag === 'S') return `~~${content}~~`;
-    return content;
+
+    function codeBlock(node) {
+      const text = raw(node);
+      const code = node.querySelector('code');
+      const block = node.closest('code-block');
+      const declared = [code?.dataset.language, node.dataset.language, block?.dataset.language,
+        code?.className, node.className].find((value) => typeof value === 'string'
+        && /(?:^|\s)(?:language-)?(?:json|[a-z][\w+-]*)(?:\s|$)/iu.test(value));
+      let language = /(?:^|\s)language-([\w+-]+)(?:\s|$)/iu.exec(declared ?? '')?.[1]
+        ?? (declared && /^[\w+-]+$/u.test(declared) ? declared : '');
+      if (!language && /^\s*\{/u.test(text)) {
+        try { JSON.parse(text); language = 'json'; } catch {}
+      }
+      const ticks = fence(text, 3);
+      return `\n\n${ticks}${language}\n${text}${text.endsWith('\n') ? '' : '\n'}${ticks}\n\n`;
+    }
+
+    function table(node) {
+      const rows = Array.from(node.rows).filter(included).map((row) => Array.from(row.cells)
+        .filter(included).map((cell) => children(cell).trim().replace(/\|/gu, '\\|').replace(/\n+/gu, '<br>')));
+      if (!rows.length) return '';
+      const width = Math.max(...rows.map((row) => row.length));
+      if (!width) return '';
+      const format = (row) => `| ${Array.from({ length: width }, (_, index) => row[index] ?? '').join(' | ')} |`;
+      return `\n\n${[format(rows[0]), format(new Array(width).fill('---')), ...rows.slice(1).map(format)].join('\n')}\n\n`;
+    }
+
+    function children(node) {
+      return Array.from(node.childNodes, output).join('');
+    }
+
+    function output(node) {
+      if (node.nodeType === 3) return node.nodeValue;
+      if (node.nodeType !== 1 || !included(node)) return '';
+      const tag = node.tagName;
+      if (tag === 'PRE') return codeBlock(node);
+      if (tag === 'TABLE') return table(node);
+      if (tag === 'BR') return '\n';
+      if (tag === 'HR') return '\n\n---\n\n';
+      if (tag === 'UL' || tag === 'OL') {
+        const list = Array.from(node.children).filter((item) => item.tagName === 'LI' && included(item));
+        return `\n\n${list.map((item, index) => {
+          const prefix = tag === 'UL' ? '- ' : `${node.start + index}. `;
+          return prefix + children(item).trim().replace(/\n/gu, '\n' + ' '.repeat(prefix.length));
+        }).join('\n')}\n\n`;
+      }
+      const content = children(node);
+      if (/^H[1-6]$/u.test(tag)) return `\n\n${'#'.repeat(Number(tag[1]))} ${content.trim()}\n\n`;
+      if (tag === 'P' || tag === 'DIV' || tag === 'SECTION') return content.trim() ? `\n\n${content}\n\n` : '';
+      if (tag === 'BLOCKQUOTE') return `\n\n${content.trim().split('\n').map((line) => `> ${line}`).join('\n')}\n\n`;
+      if (tag === 'CODE') {
+        const ticks = fence(content, 1);
+        const padding = /^`|`$|^ .* $/u.test(content) ? ' ' : '';
+        return `${ticks}${padding}${content}${padding}${ticks}`;
+      }
+      if (tag === 'STRONG' || tag === 'B') return `**${content}**`;
+      if (tag === 'EM' || tag === 'I') return `*${content}*`;
+      if (tag === 'DEL' || tag === 'S') return `~~${content}~~`;
+      return content;
+    }
+
+    return output(root).trim();
   }
 
-  return output(root).trim();
-}
-
-export function pageOperation(readOption, markdown, { operation, args, token, selectors: manifest }) {
+  const { operation, args = {}, token, selectors: manifest } = payload;
   const S = manifest?.selectors ?? {
     modeButton: 'button.input-area-switch,bard-mode-switcher .in-header gem-button button[aria-label^="打开模式选择器"],bard-mode-switcher .in-header gem-button button[aria-label^="Open mode picker"]',
     editor: 'rich-textarea .ql-editor[contenteditable="true"], .ql-editor[role="textbox"][contenteditable="true"]',
@@ -123,6 +124,8 @@ export function pageOperation(readOption, markdown, { operation, args, token, se
     responseMarkdown: 'message-content .markdown',
     nestedMarkdownExclusions: '.markdown .markdown,model-thoughts,thinking-process,.thoughts-container,[data-test-id*="thought"],[data-test-id*="thinking"]',
     excludedMarkdown: null,
+    thoughtsContainer: 'model-thoughts .markdown,model-thoughts,thinking-process .markdown,.thoughts-container .markdown,[data-test-id*="thought"] .markdown,[data-test-id*="thinking"] .markdown',
+    thoughtsExcluded: 'button,svg,mat-icon,[role="button"],script,style,[aria-hidden="true"],.code-block-decoration,.code-block-actions',
   };
   const R = manifest?.regex ?? {};
   const rx = (key, fallback, flags = 'iu') => new RegExp(R[key] ?? fallback, flags);
@@ -133,14 +136,15 @@ export function pageOperation(readOption, markdown, { operation, args, token, se
   if (location.origin === 'https://accounts.google.com') return error('not_authenticated');
   const path = location.pathname;
   const scoped = document[requestDocument];
-  const taskThread = operation === 'state' && scoped?.task && scoped.sent.length === 1
-    && /^\/app\/[a-zA-Z0-9_-]{8,128}$/u.test(path);
+  const isThreadPath = /^\/app\/[a-zA-Z0-9_-]{8,128}$/u.test(path);
+  const taskThread = operation === 'state' && scoped?.task && scoped.sent.length === 1 && isThreadPath;
+  const sessionThread = Boolean(args.sessionPath && path === args.sessionPath && isThreadPath);
   if (scoped?.thread && scoped.thread !== path) return error('unsafe_page');
   if (location.origin === 'https://www.google.com' && path.startsWith('/sorry/')) return error('web_limit');
-  if (location.origin !== 'https://gemini.google.com' || (path !== '/app' && !taskThread) || location.search || location.hash) {
+  if (location.origin !== 'https://gemini.google.com' || (path !== '/app' && !taskThread && !sessionThread) || location.search || location.hash) {
     return error('unsafe_page');
   }
-  if (operation !== 'ready' && !scoped) return error('unsafe_page');
+  if (operation !== 'ready' && operation !== 'probe-ui' && !scoped) return error('unsafe_page');
 
   function visible(element) {
     if (!element?.isConnected || !element.getClientRects().length) return false;
@@ -165,7 +169,8 @@ export function pageOperation(readOption, markdown, { operation, args, token, se
   const queries = queryNodes.length;
 
   function recordedQueryMatches(turn) {
-    const roots = queryNodes[turn]?.querySelectorAll(S.queryText);
+    const baseOffset = scoped?.baseQueries ?? 0;
+    const roots = queryNodes[baseOffset + turn]?.querySelectorAll(S.queryText);
     if (roots?.length > 1) return false;
     const lines = roots?.[0]?.querySelectorAll(S.queryTextLine);
     return lines?.length ? Array.from(lines, (line) => line.textContent).join('\n') === scoped.sent[turn] : null;
@@ -209,7 +214,7 @@ export function pageOperation(readOption, markdown, { operation, args, token, se
   }
 
   const radios = all(S.overlayRadio);
-  const options = radios.map((element) => ({ element, option: readOption(element.innerText, manifest) }));
+  const options = radios.map((element) => ({ element, option: readMenuOption(element.innerText, manifest) }));
   const label = (element) => (element.getAttribute('aria-label') || element.innerText || '').trim();
   const enabled = (element) => element && !element.disabled && element.getAttribute('aria-disabled') !== 'true';
   const signedOutRe = rx('signedOut', '^(?:Sign in|登录|登入)$');
@@ -228,6 +233,35 @@ export function pageOperation(readOption, markdown, { operation, args, token, se
       enable: enable[0],
       composer: !conflict && disable.length === 1,
       history: !conflict && headers.length === 1 && tempHeaderRe.test(headers[0].innerText.trim()),
+    };
+  }
+
+  const taskBtnRe = rx('taskButton', '^(?:任务|Tasks?)$');
+  const chatBtnRe = rx('chatButton', '^(?:对话|Chats?)$');
+  function taskPicker() {
+    const modes = all(S.taskSegmentedButtons);
+    const task = modes.filter(e => taskBtnRe.test(label(e)));
+    const chat = modes.filter(e => chatBtnRe.test(label(e)));
+    if (task.length !== 1 || chat.length !== 1 || !enabled(task[0])) return {};
+    const pressed = e => e.getAttribute('aria-pressed');
+    return {
+      active: pressed(task[0]) === 'true' && pressed(chat[0]) === 'false',
+      switchToTask: pressed(task[0]) === 'false' && pressed(chat[0]) === 'true' ? task[0] : null,
+    };
+  }
+
+  if (operation === 'probe-ui') {
+    const mode = temporaryMode();
+    const tp = taskPicker();
+    return {
+      authenticated: !signedOut(),
+      hasModeButton: Boolean(button),
+      hasEditor: Boolean(editor),
+      hasTemporaryToggle: Boolean(mode.enable || mode.composer),
+      hasTaskPicker: Boolean(tp.active || tp.switchToTask),
+      modeButtonText: (button?.innerText ?? '').trim(),
+      models: options.filter(({ option }) => option?.group === 'model').map(({ option }) => option.value),
+      path,
     };
   }
 
@@ -254,27 +288,21 @@ export function pageOperation(readOption, markdown, { operation, args, token, se
   if (banner && operation !== 'state') return banner;
 
   if (operation === 'ready') {
-    if (responses.length || queries) return error('fresh_chat_required');
+    if (!sessionThread && (responses.length || queries)) return error('fresh_chat_required');
     if (signedOut()) return { ready: false, login: document.readyState === 'complete' };
+    if (sessionThread && document.readyState !== 'complete') return { ready: false };
     if (!button || !editor) return { ready: false };
     if (editor.textContent) return error('fresh_chat_required');
-    document[requestDocument] = { sent: [] };
-    return { ready: true, responses: responses.length, queries };
+    document[requestDocument] = {
+      sent: [],
+      session: sessionThread,
+      thread: sessionThread ? path : null,
+      baseQueries: sessionThread ? queries : 0,
+      baseResponses: sessionThread ? responses.length : 0,
+    };
+    return { ready: true, responses: responses.length, queries, path };
   }
 
-  const taskBtnRe = rx('taskButton', '^(?:任务|Tasks?)$');
-  const chatBtnRe = rx('chatButton', '^(?:对话|Chats?)$');
-  function taskPicker() {
-    const modes = all(S.taskSegmentedButtons);
-    const task = modes.filter(e => taskBtnRe.test(label(e)));
-    const chat = modes.filter(e => chatBtnRe.test(label(e)));
-    if (task.length !== 1 || chat.length !== 1 || !enabled(task[0])) return {};
-    const pressed = e => e.getAttribute('aria-pressed');
-    return {
-      active: pressed(task[0]) === 'true' && pressed(chat[0]) === 'false',
-      switchToTask: pressed(task[0]) === 'false' && pressed(chat[0]) === 'true' ? task[0] : null,
-    };
-  }
   if (operation === 'task') {
     if (signedOut()) return error('not_authenticated');
     if (queries || responses.length || !editor || editor.textContent) return error('fresh_chat_required');
@@ -317,7 +345,7 @@ export function pageOperation(readOption, markdown, { operation, args, token, se
     const choices = operation === 'effort-menu'
       ? all(S.overlayMenuItem).filter((item) => thinkingMenuRe.test(item.innerText.trim()))
       : options.filter(({ option }) => option?.group === operation && option.value === args.value).map(({ element }) => element);
-    if (choices.length > 1) return error('selection_unavailable');
+    if (choices.length > 1) return { clicked: false };
     if (!enabled(choices[0])) return { clicked: false };
     choices[0].click();
     return { clicked: true };
@@ -333,21 +361,23 @@ export function pageOperation(readOption, markdown, { operation, args, token, se
       if (accessible.startsWith('打开模式选择器')
           && accessible.replace(/ /gu, '') !== `打开模式选择器，当前模式为“${text}”`) return false;
       return `gemini-4-${header[1].toLowerCase()}` === args.model
-        && readOption(header[2] ?? '低', manifest)?.value === args.effort;
+        && readMenuOption(header[2] ?? '低', manifest)?.value === args.effort;
     }
     const [model, effort, unexpected] = text.split(/\r?\n/u).map((part) => part.trim()).filter(Boolean);
-    const shown = readOption(effort ?? '', manifest)?.value ?? (effort ? null : 'low');
+    const shown = readMenuOption(effort ?? '', manifest)?.value ?? (effort ? null : 'low');
     return !unexpected && `gemini-4-${model?.toLowerCase()}` === args.model && shown === args.effort;
   }
 
   if (operation === 'fill' || operation === 'send') {
     if (signedOut()) return error('not_authenticated');
-    if (queries !== args.turn || responses.length !== args.turn || scoped.sent.length !== args.turn) return error('unsafe_page');
+    const expQ = (scoped.baseQueries ?? 0) + args.turn;
+    const expR = (scoped.baseResponses ?? 0) + args.turn;
+    if (queries !== expQ || responses.length !== expR || scoped.sent.length !== args.turn) return error('unsafe_page');
     if (!prefixMatches(args.turn)) return error('prompt_mismatch');
     const mode = temporaryMode();
     if (scoped.task) {
       if (args.turn !== 0 || !taskPicker().active || mode.composer || mode.history) return error('task_unavailable');
-    } else if (!scoped.temporary || !(args.turn === 0 ? mode.composer : mode.history)) {
+    } else if (!scoped.session && (!scoped.temporary || !(args.turn === 0 ? mode.composer : mode.history))) {
       return error('temporary_unavailable');
     }
     if (radios.length || all(S.overlayMenuItem).length) return error('unsafe_ui');
@@ -372,32 +402,58 @@ export function pageOperation(readOption, markdown, { operation, args, token, se
   if (operation === 'state') {
     if (signedOut()) return error('not_authenticated');
     const mode = temporaryMode();
-    if (!scoped.task && (!scoped.temporary || mode.enable || mode.conflict)) return error('temporary_unavailable');
+    if (!scoped.task && !scoped.session && (!scoped.temporary || mode.enable || mode.conflict)) return error('temporary_unavailable');
     if (button && !selectionOnButton()) return error('selection_mismatch');
     if (scoped.sent.length !== args.turn + 1) return error('unsafe_page');
     if (!prefixMatches(args.turn)) return error('prompt_mismatch');
-    const queryMatches = queries === args.turn + 1 ? recordedQueryMatches(args.turn) : null;
+    const expQ = (scoped.baseQueries ?? 0) + args.turn + 1;
+    const expR = (scoped.baseResponses ?? 0) + args.turn + 1;
+    const queryMatches = queries === expQ ? recordedQueryMatches(args.turn) : null;
     const taskPermRe = rx('taskPermissionLabels', '^(?:接管|允许|始终允许|仅允许一次|Take control|Allow|Always allow|Allow once)$');
     if (scoped.task && all('button').some(e => taskPermRe.test(label(e)))) return error('task_permission');
     if (taskThread && queryMatches) scoped.thread = path;
-    const verified = scoped.task ? Boolean(scoped.thread) : mode.history;
+    const verified = scoped.task ? Boolean(scoped.thread) : (scoped.session ? true : mode.history);
     const generating = all(S.stopButton).length > 0;
     if (banner && queryMatches === false) return error('prompt_mismatch');
-    const latest = responses.at(-1);
-    const complete = verified && !generating && queryMatches && responses.length === args.turn + 1
+    const latest = responses.length === expR ? responses.at(-1) : null;
+    const complete = verified && !generating && queryMatches && responses.length === expR
       && Boolean(latest && all(S.completeActions, latest)
         .some((element) => !element.closest(S.completeActionExclusions)));
-    if (banner && (permanent || (!complete && !(generating && queryMatches && mode.history)))) return banner;
-    const roots = complete ? all(S.responseMarkdown, latest)
+    if (banner && (permanent || (!complete && !(generating && queryMatches && (mode.history || scoped.session))))) return banner;
+
+    // Render body both on complete AND incrementally while streaming when latest response exists.
+    const shouldRenderBody = complete || (Boolean(args.streaming) && verified && queryMatches === true && Boolean(latest));
+    const roots = shouldRenderBody && latest ? all(S.responseMarkdown, latest)
       .filter((element) => !element.closest(S.nestedMarkdownExclusions)) : [];
-    const body = roots.map((root) => markdown(root, visible, S.excludedMarkdown)).filter(Boolean).join('\n\n');
-    const knownFailure = rx('knownFailure', '^(?:I encountered an error doing what you asked\\.|I seem to be encountering an error\\.|I[\'’]m having a hard time fulfilling your request\\.|抱歉[，, ]?我(?:无法|不能)(?:帮助|完成|处理|回答)|I (?:can[\'’]t|cannot|am unable to) (?:assist with|help with|fulfill) (?:that|this request)\\b)');
-    const knownGeneration = rx('knownGeneration', '^(?:I encountered|I seem|I[\'’]m having)');
-    if (knownFailure.test(body)) {
-      return error(knownGeneration.test(body) ? 'web_generation' : 'web_refusal');
+    const body = roots.map((root) => renderMarkdown(root, visible, S.excludedMarkdown)).filter(Boolean).join('\n\n');
+
+    let thoughts = '';
+    if (args.includeThoughts && latest && S.thoughtsContainer) {
+      const tRoots = all(S.thoughtsContainer, latest).filter((el, idx, arr) => !arr.some((other, oi) => oi !== idx && other.contains(el)));
+      thoughts = tRoots.map((root) => renderMarkdown(root, visible, S.thoughtsExcluded)).filter(Boolean).join('\n\n');
     }
-    if (body.length < 260 && genericError.test(body) && !body.includes('```')) return webFailure(body, 'web_error');
-    return { path: scoped.task ? '/app' : path, task: !!scoped.task, queries, responses: responses.length, complete, generating, body, queryMatches, temporary: mode.history };
+
+    if (complete) {
+      const knownFailure = rx('knownFailure', '^(?:I encountered an error doing what you asked\\.|I seem to be encountering an error\\.|I[\'’]m having a hard time fulfilling your request\\.|抱歉[，, ]?我(?:无法|不能)(?:帮助|完成|处理|回答)|I (?:can[\'’]t|cannot|am unable to) (?:assist with|help with|fulfill) (?:that|this request)\\b)');
+      const knownGeneration = rx('knownGeneration', '^(?:I encountered|I seem|I[\'’]m having)');
+      if (knownFailure.test(body)) {
+        return error(knownGeneration.test(body) ? 'web_generation' : 'web_refusal');
+      }
+      if (body.length < 260 && genericError.test(body) && !body.includes('```')) return webFailure(body, 'web_error');
+    }
+    return {
+      path: scoped.task ? '/app' : path,
+      thread: scoped.thread || (isThreadPath ? path : null),
+      task: !!scoped.task,
+      queries: queries - (scoped.baseQueries ?? 0),
+      responses: responses.length - (scoped.baseResponses ?? 0),
+      complete,
+      generating,
+      body,
+      thoughts,
+      queryMatches,
+      temporary: mode.history,
+    };
   }
   return error('internal_error');
-}
+})

@@ -23,6 +23,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio::task::JoinSet;
 
+use crate::cdp::CdpStreamEvent;
 use crate::dedup::TaskDedupGuard;
 use crate::framing::{frame_messages_with_identity, FramedPrompt, Message};
 use crate::prompt_ref::{
@@ -35,8 +36,11 @@ use crate::protocol::{
     WORKER_FAILED,
 };
 use crate::routing::{advertised_models, route_model, RouteDecision};
-use crate::slots::{run_worker_call, SlotPool};
-use crate::sse::{encode_sse_blob, encode_sse_error, render_json, WireRoute};
+use crate::slots::{LocalCdpPool, SlotPool, WorkerBackend};
+use crate::sse::{
+    encode_sse_blob, encode_sse_error, render_json_with_options, LiveSseEncoder, WireRoute,
+};
+use crate::tool_bridge::{build_tool_bridge_instruction, normalize_tools};
 
 pub type RespBody = BoxBody<Bytes, Infallible>;
 
@@ -51,6 +55,7 @@ enum Profile {
 enum ParsedEndpoint {
     Healthz,
     Models,
+    AnthropicCountTokens,
     Mcp,
     Inference {
         route: WireRoute,
@@ -62,6 +67,10 @@ enum ParsedEndpoint {
 #[derive(Clone)]
 pub struct GatewayConfig {
     pub workers: Vec<PathBuf>,
+    pub cdp_url: Option<String>,
+    pub slots: usize,
+    pub warm_pool: bool,
+    pub tool_bridge: bool,
     pub host: String,
     pub port: u16,
     pub timeout_sec: u64,
@@ -72,7 +81,8 @@ pub struct GatewayConfig {
 }
 
 pub struct GatewayState {
-    pub pool: SlotPool,
+    pub backend: WorkerBackend,
+    pub tool_bridge: bool,
     pub token: String,
     pub timeout_sec: u64,
     pub port: u16,
@@ -95,11 +105,24 @@ impl GatewayState {
         if let Some(ref dir) = cfg.allow_prompt_ref {
             validate_prompt_ref_dir(dir)?;
         }
-        let pool = SlotPool::new(cfg.workers, cfg.pace_file)?;
-        let cap = pool.worker_count().max(8);
+        let backend = if !cfg.workers.is_empty() {
+            WorkerBackend::ExternalWorkers(SlotPool::new(cfg.workers, cfg.pace_file)?)
+        } else if let Some(cdp_url) = cfg.cdp_url {
+            WorkerBackend::LocalCdp(LocalCdpPool::new(
+                cdp_url,
+                cfg.slots.clamp(1, crate::protocol::MAX_WORKERS),
+                cfg.pace_file,
+                None,
+                cfg.warm_pool,
+            )?)
+        } else {
+            return Err(GwError::bad_request());
+        };
+        let cap = backend.worker_count().max(8);
         let (shutdown_tx, _) = watch::channel(false);
         Ok(Arc::new(Self {
-            pool,
+            backend,
+            tool_bridge: cfg.tool_bridge,
             token: cfg.token,
             timeout_sec: cfg.timeout_sec,
             port: bound_port,
@@ -148,8 +171,14 @@ pub async fn serve(cfg: GatewayConfig) -> Result<(), GwError> {
         validate_prompt_ref_dir(dir)?;
     }
     let ip = validate_loopback_host(&cfg.host)?;
-    // Validate workers before binding the socket.
-    let _ = crate::slots::validate_workers(&cfg.workers)?;
+    // Validate backend configuration before binding the socket.
+    if !cfg.workers.is_empty() {
+        let _ = crate::slots::validate_workers(&cfg.workers)?;
+    } else if let Some(ref url) = cfg.cdp_url {
+        let _ = crate::config::parse_cdp_url(url)?;
+    } else {
+        return Err(GwError::bad_request());
+    }
 
     let listener = TcpListener::bind(SocketAddr::new(ip, cfg.port))
         .await
@@ -219,15 +248,17 @@ pub async fn serve(cfg: GatewayConfig) -> Result<(), GwError> {
     conn_tasks.abort_all();
     while conn_tasks.join_next().await.is_some() {}
     state.drain_streams().await;
-    state.pool.drain_reapers().await;
-    state.pool.begin_shutdown();
+    state.backend.drain_and_shutdown().await;
     Ok(())
 }
 
 fn match_endpoint(path: &str) -> Option<ParsedEndpoint> {
     match path {
-        "/healthz" => Some(ParsedEndpoint::Healthz),
+        "/healthz" | "/health" => Some(ParsedEndpoint::Healthz),
         "/v1/models" | "/text/v1/models" | "/raw/v1/models" => Some(ParsedEndpoint::Models),
+        "/v1/messages/count_tokens"
+        | "/text/v1/messages/count_tokens"
+        | "/raw/v1/messages/count_tokens" => Some(ParsedEndpoint::AnthropicCountTokens),
         "/mcp" => Some(ParsedEndpoint::Mcp),
         "/v1/chat/completions" => Some(ParsedEndpoint::Inference {
             route: WireRoute::Chat,
@@ -236,6 +267,11 @@ fn match_endpoint(path: &str) -> Option<ParsedEndpoint> {
         }),
         "/v1/responses" => Some(ParsedEndpoint::Inference {
             route: WireRoute::Responses,
+            profile: Profile::Standard,
+            path_model: None,
+        }),
+        "/v1/messages" => Some(ParsedEndpoint::Inference {
+            route: WireRoute::Anthropic,
             profile: Profile::Standard,
             path_model: None,
         }),
@@ -249,6 +285,11 @@ fn match_endpoint(path: &str) -> Option<ParsedEndpoint> {
             profile: Profile::Text,
             path_model: None,
         }),
+        "/text/v1/messages" => Some(ParsedEndpoint::Inference {
+            route: WireRoute::Anthropic,
+            profile: Profile::Text,
+            path_model: None,
+        }),
         "/raw/v1/chat/completions" => Some(ParsedEndpoint::Inference {
             route: WireRoute::Chat,
             profile: Profile::Raw,
@@ -256,6 +297,11 @@ fn match_endpoint(path: &str) -> Option<ParsedEndpoint> {
         }),
         "/raw/v1/responses" => Some(ParsedEndpoint::Inference {
             route: WireRoute::Responses,
+            profile: Profile::Raw,
+            path_model: None,
+        }),
+        "/raw/v1/messages" => Some(ParsedEndpoint::Inference {
+            route: WireRoute::Anthropic,
             profile: Profile::Raw,
             path_model: None,
         }),
@@ -384,7 +430,12 @@ fn check_host_and_origin(req: &Request<Incoming>, port: u16) -> Result<(), GwErr
     Ok(())
 }
 
-fn check_bearer_auth(req: &Request<Incoming>, token: &str, allow_goog_key: bool) -> Result<(), GwError> {
+fn check_bearer_auth(
+    req: &Request<Incoming>,
+    token: &str,
+    allow_goog_key: bool,
+    allow_anthropic_key: bool,
+) -> Result<(), GwError> {
     let expected = format!("Bearer {token}");
     let raw_auth: Vec<_> = req.headers().get_all("authorization").iter().collect();
 
@@ -405,11 +456,22 @@ fn check_bearer_auth(req: &Request<Incoming>, token: &str, allow_goog_key: bool)
             .to_str()
             .map_err(|_| GwError::unauthorized())?;
         format!("Bearer {key_str}")
+    } else if allow_anthropic_key {
+        let raw_keys: Vec<_> = req.headers().get_all("x-api-key").iter().collect();
+        if raw_keys.len() != 1 {
+            return Err(GwError::unauthorized());
+        }
+        let key_str = raw_keys[0]
+            .to_str()
+            .map_err(|_| GwError::unauthorized())?;
+        format!("Bearer {key_str}")
     } else {
         return Err(GwError::unauthorized());
     };
 
-    let matched: bool = candidate.as_bytes().ct_eq(expected.as_bytes()).into();
+    let cand_digest = crate::protocol::sha256_hex(candidate.as_bytes());
+    let exp_digest = crate::protocol::sha256_hex(expected.as_bytes());
+    let matched: bool = cand_digest.as_bytes().ct_eq(exp_digest.as_bytes()).into();
     if !matched {
         return Err(GwError::unauthorized());
     }
@@ -460,10 +522,10 @@ fn parse_header_timeout(req: &Request<Incoming>, max_timeout: u64) -> Result<u64
     Ok(parsed.min(max_timeout))
 }
 
-fn parse_header_expect_json(req: &Request<Incoming>) -> Result<bool, GwError> {
-    let vals: Vec<_> = req.headers().get_all("x-gw-expect-json").iter().collect();
+fn parse_header_bool(req: &Request<Incoming>, name: &str, default: bool) -> Result<bool, GwError> {
+    let vals: Vec<_> = req.headers().get_all(name).iter().collect();
     if vals.is_empty() {
-        return Ok(false);
+        return Ok(default);
     }
     if vals.len() != 1 {
         return Err(GwError::bad_request());
@@ -474,6 +536,10 @@ fn parse_header_expect_json(req: &Request<Incoming>) -> Result<bool, GwError> {
         "0" | "false" => Ok(false),
         _ => Err(GwError::bad_request()),
     }
+}
+
+fn parse_header_expect_json(req: &Request<Incoming>) -> Result<bool, GwError> {
+    parse_header_bool(req, "x-gw-expect-json", false)
 }
 
 async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Response<RespBody> {
@@ -488,42 +554,13 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Res
     // Method check before body read (matches gateway.py 405 behavior).
     match (&endpoint, &method) {
         (ParsedEndpoint::Healthz | ParsedEndpoint::Models, &Method::GET) => {}
-        (ParsedEndpoint::Mcp | ParsedEndpoint::Inference { .. }, &Method::POST) => {}
+        (
+            ParsedEndpoint::Mcp
+            | ParsedEndpoint::AnthropicCountTokens
+            | ParsedEndpoint::Inference { .. },
+            &Method::POST,
+        ) => {}
         _ => return empty_response(StatusCode::METHOD_NOT_ALLOWED, &[("X-GW-Error-Tag", INVALID_REQUEST)]),
-    }
-
-    // Loopback Host & Origin enforcement on every route.
-    if let Err(err) = check_host_and_origin(&req, state.port) {
-        // Keep exact auth-first precedence on inference/MCP routes (test_rejected_requests_do_not_run_worker).
-        let allow_goog = matches!(
-            endpoint,
-            ParsedEndpoint::Inference {
-                route: WireRoute::Gemini,
-                ..
-            }
-        );
-        if !matches!(endpoint, ParsedEndpoint::Healthz)
-            && check_bearer_auth(&req, &state.token, allow_goog).is_err()
-        {
-            return error_response(&GwError::unauthorized());
-        }
-        return error_response(&err);
-    }
-
-    // GET /healthz (loopback-only status check).
-    if matches!(endpoint, ParsedEndpoint::Healthz) {
-        if !query.is_empty() {
-            return error_response(&GwError::bad_request());
-        }
-        let body = json!({
-            "status": "ok",
-            "workers": state.pool.worker_count(),
-            "slots_total": state.pool.worker_count(),
-            "slots_busy": state.pool.busy_count(),
-            "executable": EXECUTABLE,
-            "version": env!("CARGO_PKG_VERSION"),
-        });
-        return json_response(StatusCode::OK, &body, &[]);
     }
 
     let allow_goog = matches!(
@@ -533,7 +570,52 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Res
             ..
         }
     );
-    if let Err(err) = check_bearer_auth(&req, &state.token, allow_goog) {
+    let allow_anthropic = matches!(
+        endpoint,
+        ParsedEndpoint::AnthropicCountTokens
+            | ParsedEndpoint::Inference {
+                route: WireRoute::Anthropic,
+                ..
+            }
+    );
+
+    // Loopback Host & Origin enforcement on every route.
+    if let Err(err) = check_host_and_origin(&req, state.port) {
+        if !matches!(endpoint, ParsedEndpoint::Healthz)
+            && check_bearer_auth(&req, &state.token, allow_goog, allow_anthropic).is_err()
+        {
+            return error_response(&GwError::unauthorized());
+        }
+        return error_response(&err);
+    }
+
+    // GET /healthz & /health (loopback-only GW-MCP-03 read-only status check).
+    if matches!(endpoint, ParsedEndpoint::Healthz) {
+        if !query.is_empty() {
+            return error_response(&GwError::bad_request());
+        }
+        let mut body = json!({
+            "ok": true,
+            "status": "ok",
+            "service": "gwm",
+            "workers": state.backend.worker_count(),
+            "slots_total": state.backend.worker_count(),
+            "slots_busy": state.backend.busy_count(),
+            "streaming_native": state.backend.supports_live_streaming(),
+            "executable": EXECUTABLE,
+            "version": env!("CARGO_PKG_VERSION"),
+        });
+        if let Some(cdp_health) = state.backend.probe_health().await {
+            if let (Some(dst), Some(src)) = (body.as_object_mut(), cdp_health.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        return json_response(StatusCode::OK, &body, &[]);
+    }
+
+    if let Err(err) = check_bearer_auth(&req, &state.token, allow_goog, allow_anthropic) {
         return error_response(&err);
     }
 
@@ -547,6 +629,11 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Res
             .map(|id| json!({"id": id, "object": "model", "created": 0, "owned_by": "gemini-web-mcp"}))
             .collect();
         return json_response(StatusCode::OK, &json!({"object": "list", "data": data}), &[]);
+    }
+
+    // POST /v1/messages/count_tokens (honest accounting: never fabricate token counts).
+    if matches!(endpoint, ParsedEndpoint::AnthropicCountTokens) {
+        return json_response(StatusCode::OK, &json!({"input_tokens": Value::Null}), &[]);
     }
 
     // POST checks: Content-Length pre-check, query string, Content-Type, Content-Encoding.
@@ -575,6 +662,14 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Res
         Err(e) => return error_response(&e),
     };
     let expect_json = match parse_header_expect_json(&req) {
+        Ok(v) => v,
+        Err(e) => return error_response(&e),
+    };
+    let include_thoughts = match parse_header_bool(&req, "x-gw-include-thoughts", false) {
+        Ok(v) => v,
+        Err(e) => return error_response(&e),
+    };
+    let verified_stream = match parse_header_bool(&req, "x-gw-verified-stream", false) {
         Ok(v) => v,
         Err(e) => return error_response(&e),
     };
@@ -627,11 +722,15 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Res
                 parsed_json,
                 req_timeout_sec,
                 expect_json,
+                include_thoughts,
+                verified_stream,
                 permit,
             )
             .await
         }
-        ParsedEndpoint::Healthz | ParsedEndpoint::Models => unreachable!(),
+        ParsedEndpoint::Healthz
+        | ParsedEndpoint::Models
+        | ParsedEndpoint::AnthropicCountTokens => unreachable!(),
     }
 }
 
@@ -975,6 +1074,163 @@ fn parse_vertex_request(
     Ok((model, framed))
 }
 
+fn flatten_anthropic_content(val: Value, allow_blank: bool) -> Result<String, GwError> {
+    if let Value::String(s) = val {
+        if !valid_maybe_text(&s, PROMPT_BYTES, allow_blank) {
+            return Err(GwError::bad_request());
+        }
+        return Ok(s);
+    }
+    let arr = match val {
+        Value::Array(a) if !a.is_empty() || allow_blank => a,
+        _ => return Err(GwError::bad_request()),
+    };
+    let mut parts = Vec::new();
+    for item in arr {
+        let obj = match item {
+            Value::Object(m) => m,
+            _ => return Err(GwError::bad_request()),
+        };
+        let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind {
+            "text" => {
+                if let Some(t) = obj.get("text").and_then(Value::as_str) {
+                    parts.push(t.to_string());
+                } else {
+                    return Err(GwError::bad_request());
+                }
+            }
+            "thinking" => {
+                // Accept client-replayed Anthropic thinking blocks cleanly (omit internal thoughts from user prompt).
+                if obj.get("thinking").and_then(Value::as_str).is_none() {
+                    return Err(GwError::bad_request());
+                }
+            }
+            "redacted_thinking" => {}
+            "tool_use" => {
+                let id = obj.get("id").and_then(Value::as_str).unwrap_or("call_1");
+                let name = obj.get("name").and_then(Value::as_str).unwrap_or("tool");
+                let input = obj
+                    .get("input")
+                    .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "{}".into()))
+                    .unwrap_or_else(|| "{}".into());
+                parts.push(format!("<client_tool_call id=\"{id}\" name=\"{name}\">{input}</client_tool_call>"));
+            }
+            "tool_result" => {
+                let id = obj
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("call_1");
+                let body = match obj.get("content") {
+                    None | Some(Value::Null) => String::new(),
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Array(_)) => {
+                        flatten_anthropic_content(obj.get("content").cloned().unwrap(), true)?
+                    }
+                    Some(_) => return Err(GwError::bad_request()),
+                };
+                let err_attr = if obj.get("is_error").and_then(Value::as_bool) == Some(true) {
+                    " is_error=\"true\""
+                } else {
+                    ""
+                };
+                parts.push(format!("<client_tool_result id=\"{id}\"{err_attr}>{body}</client_tool_result>"));
+            }
+            _ => return Err(GwError::bad_request()),
+        }
+    }
+    let joined = parts.join("");
+    if !valid_maybe_text(&joined, PROMPT_BYTES, allow_blank) {
+        return Err(GwError::bad_request());
+    }
+    Ok(joined)
+}
+
+fn parse_anthropic_request(
+    obj: &mut Map<String, Value>,
+    profile: Profile,
+    tool_instruction: Option<String>,
+) -> Result<(String, Option<String>, FramedPrompt, bool, bool), GwError> {
+    let raw_profile = profile == Profile::Raw;
+    let allow_blank_system = profile != Profile::Standard;
+    let model = match obj.remove("model") {
+        Some(Value::String(s)) => s,
+        _ => return Err(GwError::bad_request()),
+    };
+    let stream = match obj.remove("stream") {
+        None => false,
+        Some(Value::Bool(b)) => b,
+        Some(_) => return Err(GwError::bad_request()),
+    };
+    let effort = match obj.remove("reasoning_effort") {
+        None => None,
+        Some(Value::String(s)) => Some(s),
+        Some(_) => return Err(GwError::bad_request()),
+    };
+    let want_thoughts = obj
+        .remove("thinking")
+        .and_then(|v| v.as_object().cloned())
+        .and_then(|o| o.get("type").and_then(Value::as_str).map(|t| t == "enabled"))
+        .unwrap_or(false);
+    // Discard benign Anthropic sampling / token fields without fabricating usage.
+    for benign in [
+        "max_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "stop_sequences",
+        "metadata",
+        "tools",
+        "tool_choice",
+        "service_tier",
+    ] {
+        obj.remove(benign);
+    }
+
+    let mut messages = Vec::new();
+    if let Some(sys) = obj.remove("system") {
+        let s = flatten_anthropic_content(sys, allow_blank_system)?;
+        if !s.trim().is_empty() || !allow_blank_system {
+            messages.push(Message {
+                role: "system".into(),
+                text: s,
+            });
+        }
+    }
+    if let Some(ti) = tool_instruction {
+        if !ti.is_empty() {
+            messages.push(Message {
+                role: "system".into(),
+                text: ti,
+            });
+        }
+    }
+    let arr = match obj.remove("messages") {
+        Some(Value::Array(a)) if !a.is_empty() => a,
+        _ => return Err(GwError::bad_request()),
+    };
+    for item in arr {
+        let mut m = match item {
+            Value::Object(map) => map,
+            _ => return Err(GwError::bad_request()),
+        };
+        let role = match m.remove("role") {
+            Some(Value::String(r)) if matches!(r.as_str(), "user" | "assistant") => r,
+            _ => return Err(GwError::bad_request()),
+        };
+        let content = m.remove("content").ok_or_else(GwError::bad_request)?;
+        let text = flatten_anthropic_content(content, false)?;
+        messages.push(Message { role, text });
+    }
+    let framed = frame_messages_with_identity(
+        messages,
+        raw_profile,
+        Some(WireRoute::Anthropic),
+        allow_blank_system,
+    )?;
+    Ok((model, effort, framed, stream, want_thoughts))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_inference(
     state: Arc<GatewayState>,
@@ -984,6 +1240,8 @@ async fn handle_inference(
     body: Value,
     req_timeout_sec: u64,
     expect_json: bool,
+    header_include_thoughts: bool,
+    verified_stream: bool,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Response<RespBody> {
     let mut obj = match body {
@@ -996,46 +1254,133 @@ async fn handle_inference(
         Some(Value::String(s)) => Some(s),
         Some(_) => return error_response(&GwError::bad_request()),
     };
-
-    let gemini_effort = match strip_profile_fields(route, profile, &mut obj) {
-        Ok(e) => e,
-        Err(e) => return error_response(&e),
+    let raw_sid = obj.remove("session_id");
+    let raw_cid = obj.remove("conversation_id");
+    if raw_sid.is_some() && raw_cid.is_some() {
+        return error_response(&GwError::bad_request());
+    }
+    let session_id: Option<String> = match raw_sid.or(raw_cid) {
+        None => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s),
+        Some(_) => return error_response(&GwError::bad_request()),
     };
 
+    // Opt-in `--tool-bridge` (non-raw routes only, strictly client-approval synthesis).
     let raw_profile = profile == Profile::Raw;
+    let mut parse_tools_output = false;
+    let mut tool_instruction: Option<String> = None;
+    let mut tool_instruction_digest: Option<String> = None;
+    if state.tool_bridge && !raw_profile {
+        let normalized = normalize_tools(obj.get("tools"));
+        let choice_is_none = match obj.get("tool_choice") {
+            Some(Value::String(s)) => s == "none",
+            Some(Value::Object(m)) => m.get("type").and_then(Value::as_str) == Some("none"),
+            _ => false,
+        };
+        if !normalized.is_empty() && !choice_is_none {
+            let doc = build_tool_bridge_instruction(&normalized, obj.get("tool_choice"));
+            if !doc.is_empty() {
+                tool_instruction_digest = Some(crate::protocol::sha256_hex(doc.as_bytes()));
+                tool_instruction = Some(doc);
+                parse_tools_output = true;
+            }
+        }
+        // Always strip handled tool fields under --tool-bridge (even for tools: [] or tool_choice: none).
+        obj.remove("tools");
+        obj.remove("tool_choice");
+        obj.remove("parallel_tool_calls");
+    }
+
+    // Check Gemini `generationConfig.thinkingConfig.includeThoughts` before stripping profile fields.
+    let gemini_want_thoughts = if matches!(route, WireRoute::Gemini | WireRoute::Vertex) {
+        match obj
+            .get("generationConfig")
+            .and_then(Value::as_object)
+            .and_then(|g| g.get("thinkingConfig"))
+            .and_then(Value::as_object)
+            .and_then(|tc| tc.get("includeThoughts"))
+        {
+            None => false,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return error_response(&GwError::bad_request()),
+        }
+    } else {
+        false
+    };
+
+    let gemini_effort = if route == WireRoute::Anthropic {
+        None
+    } else {
+        match strip_profile_fields(route, profile, &mut obj) {
+            Ok(e) => e,
+            Err(e) => return error_response(&e),
+        }
+    };
+
+    let mut include_thoughts = header_include_thoughts || gemini_want_thoughts;
     let (raw_model, effort, mut framed, is_stream) = match route {
+        WireRoute::Anthropic => {
+            match parse_anthropic_request(&mut obj, profile, tool_instruction.take()) {
+                Ok((m, e, f, s, want_t)) => {
+                    include_thoughts = include_thoughts || want_t;
+                    (m, e, f, s)
+                }
+                Err(e) => return error_response(&e),
+            }
+        }
         WireRoute::Vertex | WireRoute::Gemini => {
             let m = match path_model {
                 Some(m) => m,
                 None => return error_response(&GwError::bad_request()),
             };
-            let (model, content) = match parse_vertex_request(&mut obj, m, profile) {
+            let (model, mut content) = match parse_vertex_request(&mut obj, m, profile) {
                 Ok(v) => v,
                 Err(e) => return error_response(&e),
             };
+            if let Some(ti) = tool_instruction.take() {
+                content.prompt = format!("{ti}\n\n{}", content.prompt);
+            }
             (model, gemini_effort, content, route == WireRoute::Gemini)
         }
         WireRoute::Chat | WireRoute::Responses => {
             match parse_openai_request(&mut obj, route == WireRoute::Responses, profile) {
-                Ok(v) => v,
+                Ok((m, e, mut f, s)) => {
+                    if let Some(ti) = tool_instruction.take() {
+                        f.prompt = format!("{ti}\n\n{}", f.prompt);
+                    }
+                    (m, e, f, s)
+                }
                 Err(e) => return error_response(&e),
             }
         }
     };
 
-    // Route model BEFORE resolving/unlinking sidecar prompt-ref files so bad models/conflicts
-    // fail closed without permanently deleting the caller's sidecar file (P1-1).
+    // Route model & validate session_id BEFORE resolving/unlinking sidecar prompt-ref files
+    // so bad models, mode/session mismatches, or invalid session paths fail closed without deleting sidecars.
+    let normalized_session_id = match session_id {
+        Some(sid) => match crate::cdp::normalize_session_path(&sid) {
+            Ok(norm) => Some(norm),
+            Err(e) => return error_response(&e),
+        },
+        None => None,
+    };
+    let effective_explicit_mode = match explicit_mode.as_deref() {
+        None if normalized_session_id.is_some() => Some("session"),
+        other => other,
+    };
     let decision: RouteDecision = match route_model(
         &raw_model,
-        explicit_mode.as_deref(),
+        effective_explicit_mode,
         effort.as_deref(),
     ) {
         Ok(d) => d,
         Err(e) => return error_response(&e),
     };
+    if (decision.mode == "session") != normalized_session_id.is_some() {
+        return error_response(&GwError::bad_request());
+    }
 
     // Opt-in `--allow-prompt-ref <dir>` sidecar resolution (ONLY on /raw/ routes).
-    // Fail closed with 400 if a `/raw/` prompt carries `GW_PROMPT_REF:` while `--allow-prompt-ref` is unset.
     let mut existing_ref_sha: Option<String> = None;
     if raw_profile && !framed.is_multi_turn() {
         if let Some(ref allowed_dir) = state.allow_prompt_ref {
@@ -1044,20 +1389,27 @@ async fn handle_inference(
                 Err(e) => return error_response(&e),
             };
             if let Some((ref_id, ref_sha)) = parsed_ref {
+                let ref_dedup_hash = decorate_dedup_hash(
+                    &ref_sha,
+                    include_thoughts,
+                    normalized_session_id.as_deref(),
+                );
                 if decision.mode == "task"
                     && state.dedup.is_enabled()
                     && state
                         .dedup
-                        .has_consumed_ref(&decision.model, &ref_id, &ref_sha)
+                        .has_consumed_ref(&decision.model, &ref_id, &ref_dedup_hash)
                 {
-                    existing_ref_sha = Some(ref_sha);
+                    existing_ref_sha = Some(ref_dedup_hash);
                 } else {
                     match resolve_prompt_ref_parsed(&ref_id, &ref_sha, allowed_dir) {
                         Ok(resolved) => {
                             if decision.mode == "task" && state.dedup.is_enabled() {
-                                state
-                                    .dedup
-                                    .remember_ref(&decision.model, &ref_id, &ref_sha);
+                                state.dedup.remember_ref(
+                                    &decision.model,
+                                    &ref_id,
+                                    &ref_dedup_hash,
+                                );
                             }
                             framed.prompt = resolved;
                         }
@@ -1070,8 +1422,14 @@ async fn handle_inference(
         }
     }
 
-    let canonical_transcript = framed.canonical_transcript;
-    let worker_req = match validate_worker_request(
+    let canonical_transcript = framed.canonical_transcript.map(|ct| {
+        if let Some(ref td) = tool_instruction_digest {
+            format!("{ct}|tools:{td}")
+        } else {
+            ct
+        }
+    });
+    let mut worker_req = match validate_worker_request(
         framed.prompt,
         &decision.model,
         decision.effort,
@@ -1082,9 +1440,20 @@ async fn handle_inference(
         Ok(r) => r,
         Err(e) => return error_response(&e),
     };
+    if include_thoughts {
+        worker_req.include_thoughts = Some(true);
+    }
+    worker_req.session_id = normalized_session_id;
 
     let timeout = Duration::from_secs(req_timeout_sec);
     if is_stream {
+        // Default live incremental streaming when backend supports it, UNLESS caller requires
+        // strict JSON validation, tool-call parsing, or explicit verified-stream mode.
+        let use_live_stream = state.backend.supports_live_streaming()
+            && !expect_json
+            && !verified_stream
+            && !parse_tools_output
+            && decision.mode != "task";
         return stream_inference(
             state,
             route,
@@ -1094,6 +1463,8 @@ async fn handle_inference(
             existing_ref_sha,
             timeout,
             expect_json,
+            parse_tools_output,
+            use_live_stream,
             permit,
         );
     }
@@ -1106,6 +1477,7 @@ async fn handle_inference(
         existing_ref_sha.as_deref(),
         timeout,
         expect_json,
+        None,
     )
     .await;
     drop(permit);
@@ -1116,7 +1488,7 @@ async fn handle_inference(
     ];
     match outcome {
         Ok(env) => {
-            let rendered = render_json(route, &env);
+            let rendered = render_json_with_options(route, &env, parse_tools_output);
             let mut hdrs = Vec::with_capacity(4);
             hdrs.extend_from_slice(&route_hdrs);
             if dedup_hit {
@@ -1128,6 +1500,17 @@ async fn handle_inference(
     }
 }
 
+fn decorate_dedup_hash(base_hash: &str, include_thoughts: bool, session_id: Option<&str>) -> String {
+    if include_thoughts || session_id.is_some() {
+        let sid = session_id.unwrap_or("");
+        let th = if include_thoughts { "1" } else { "0" };
+        TaskDedupGuard::transcript_key("", &format!("{base_hash}|t={th}|s={sid}")).1
+    } else {
+        base_hash.to_string()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_with_dedup(
     state: &GatewayState,
     decision: &RouteDecision,
@@ -1136,6 +1519,7 @@ async fn execute_with_dedup(
     existing_ref_sha: Option<&str>,
     req_timeout: Duration,
     expect_json: bool,
+    stream_tx: Option<mpsc::UnboundedSender<CdpStreamEvent>>,
 ) -> (Result<WorkerEnvelope, GwError>, bool) {
     if let Some(ref_sha) = existing_ref_sha {
         return state
@@ -1144,28 +1528,34 @@ async fn execute_with_dedup(
             .await;
     }
     if decision.mode == "task" && state.dedup.is_enabled() {
-        let pool = state.pool.clone();
-        // Run the shared detached worker with server max timeout so a short-budget owner
-        // timing out never kills or broadcasts 504 to a longer-budget coalesced waiter.
+        let backend = state.backend.clone();
         let mut shared_req = worker_req.clone();
         shared_req.timeout_sec = state.timeout_sec;
         let worker_budget = Duration::from_secs(state.timeout_sec);
-        let dedup_key = match canonical_transcript {
+        let base_key = match canonical_transcript {
             Some(canonical) => TaskDedupGuard::transcript_key(&decision.model, canonical),
             None => TaskDedupGuard::key(&decision.model, &worker_req.prompt),
         };
+        let dedup_key = (
+            base_key.0,
+            decorate_dedup_hash(
+                &base_key.1,
+                worker_req.include_thoughts == Some(true),
+                worker_req.session_id.as_deref(),
+            ),
+        );
         state
             .dedup
             .execute_with_key(
                 dedup_key,
                 req_timeout,
                 expect_json,
-                move || async move { run_worker_call(&pool, &shared_req, worker_budget).await },
+                move || async move { backend.execute(&shared_req, worker_budget, None).await },
             )
             .await
     } else {
         (
-            run_worker_call(&state.pool, worker_req, req_timeout).await,
+            state.backend.execute(worker_req, req_timeout, stream_tx).await,
             false,
         )
     }
@@ -1194,9 +1584,11 @@ fn stream_inference(
     existing_ref_sha: Option<String>,
     timeout: Duration,
     expect_json: bool,
+    parse_tools_output: bool,
+    use_live_stream: bool,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Response<RespBody> {
-    let (tx, rx) = mpsc::channel::<Bytes>(32);
+    let (tx, rx) = mpsc::channel::<Bytes>(64);
 
     let model_hdr = decision.model.clone();
     let mode_hdr = decision.mode;
@@ -1212,6 +1604,13 @@ fn stream_inference(
     tokio::spawn(async move {
         let _stream_guard = stream_guard;
         let _permit_hold = permit;
+        let (delta_tx, mut delta_rx) = if use_live_stream {
+            let (t, r) = mpsc::unbounded_channel::<CdpStreamEvent>();
+            (Some(t), Some(r))
+        } else {
+            (None, None)
+        };
+
         let work_fut = execute_with_dedup(
             &state,
             &decision,
@@ -1220,11 +1619,14 @@ fn stream_inference(
             existing_ref_sha.as_deref(),
             timeout,
             expect_json,
+            delta_tx,
         );
         tokio::pin!(work_fut);
 
-        let mut heartbeat = tokio::time::interval(Duration::from_secs(10));
-        // Send initial `: waiting` heartbeat immediately on non-Gemini routes (matches gateway.py).
+        let mut encoder = LiveSseEncoder::new(route, decision.model.clone());
+        let first_tick = tokio::time::Instant::now() + Duration::from_secs(10);
+        let mut heartbeat = tokio::time::interval_at(first_tick, Duration::from_secs(10));
+
         let outcome = loop {
             tokio::select! {
                 biased;
@@ -1232,10 +1634,51 @@ fn stream_inference(
                     return;
                 }
                 _ = tx.closed() => {
-                    // Client disconnected; dropping `work_fut` triggers ChildCleanupGuard -> kill-on-drop!
                     return;
                 }
+                ev = async {
+                    match delta_rx.as_mut() {
+                        Some(r) => r.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match ev {
+                        Some(CdpStreamEvent::ReasoningDelta(d)) => {
+                            let chunk = encoder.push_reasoning_delta(&d);
+                            if !chunk.is_empty() && tx.send(Bytes::from(chunk)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Some(CdpStreamEvent::TextDelta(d)) => {
+                            let chunk = encoder.push_text_delta(&d);
+                            if !chunk.is_empty() && tx.send(Bytes::from(chunk)).await.is_err() {
+                                return;
+                            }
+                        }
+                        Some(CdpStreamEvent::Complete(_)) | None => {}
+                    }
+                }
                 res = &mut work_fut => {
+                    // Drain any buffered deltas queued before completion.
+                    if let Some(ref mut r) = delta_rx {
+                        while let Ok(ev) = r.try_recv() {
+                            match ev {
+                                CdpStreamEvent::ReasoningDelta(d) => {
+                                    let chunk = encoder.push_reasoning_delta(&d);
+                                    if !chunk.is_empty() {
+                                        let _ = tx.send(Bytes::from(chunk)).await;
+                                    }
+                                }
+                                CdpStreamEvent::TextDelta(d) => {
+                                    let chunk = encoder.push_text_delta(&d);
+                                    if !chunk.is_empty() {
+                                        let _ = tx.send(Bytes::from(chunk)).await;
+                                    }
+                                }
+                                CdpStreamEvent::Complete(_) => {}
+                            }
+                        }
+                    }
                     break res.0;
                 }
                 _ = heartbeat.tick() => {
@@ -1250,12 +1693,24 @@ fn stream_inference(
 
         let blob = match outcome {
             Ok(env) => {
-                let rendered = render_json(route, &env);
-                encode_sse_blob(route, &rendered)
+                if use_live_stream {
+                    encoder.finish(&env)
+                } else {
+                    let rendered = render_json_with_options(route, &env, parse_tools_output);
+                    encode_sse_blob(route, &rendered)
+                }
             }
-            Err(err) => encode_sse_error(route, err.code),
+            Err(err) => {
+                if use_live_stream {
+                    encoder.encode_error(err.code)
+                } else {
+                    encode_sse_error(route, err.code)
+                }
+            }
         };
-        let _ = tx.send(Bytes::from(blob)).await;
+        if !blob.is_empty() {
+            let _ = tx.send(Bytes::from(blob)).await;
+        }
     });
 
     let body_stream = stream::unfold(rx, |mut rx| async move {
@@ -1468,6 +1923,7 @@ async fn handle_mcp(
                 None,
                 Duration::from_secs(budget),
                 expect_json,
+                None,
             )
             .await;
             match outcome {

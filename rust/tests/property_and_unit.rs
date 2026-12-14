@@ -792,6 +792,8 @@ proptest! {
             model: "gemini-4-carbon".into(),
             effort: "default".into(),
             response: body.clone(),
+            reasoning: None,
+            session_id: None,
         };
 
         // Chat SSE
@@ -872,6 +874,8 @@ async fn task_dedup_coalesces_inflight_and_caches_short_window() {
                     model: "gemini-4-carbon".into(),
                     effort: "default".into(),
                     response: "once".into(),
+                    reasoning: None,
+                    session_id: None,
                 })
             },
         )
@@ -894,6 +898,8 @@ async fn task_dedup_coalesces_inflight_and_caches_short_window() {
                     model: "gemini-4-carbon".into(),
                     effort: "default".into(),
                     response: "duplicate".into(),
+                    reasoning: None,
+                    session_id: None,
                 })
             },
         )
@@ -948,6 +954,8 @@ async fn task_dedup_coalesces_inflight_and_caches_short_window() {
                     model: "gemini-4-carbon".into(),
                     effort: "default".into(),
                     response: "recovered".into(),
+                    reasoning: None,
+                    session_id: None,
                 })
             },
         )
@@ -974,6 +982,8 @@ async fn task_dedup_p1_2_waiter_timeout_owner_cancel_expect_json_and_memory_boun
                     model: "gemini-4-carbon".into(),
                     effort: "default".into(),
                     response: "owner-finished".into(),
+                    reasoning: None,
+                    session_id: None,
                 })
             },
         )
@@ -1014,6 +1024,8 @@ async fn task_dedup_p1_2_waiter_timeout_owner_cancel_expect_json_and_memory_boun
                     model: "gemini-4-carbon".into(),
                     effort: "default".into(),
                     response: "survived-owner-timeout".into(),
+                    reasoning: None,
+                    session_id: None,
                 })
             },
         )
@@ -1062,6 +1074,8 @@ async fn task_dedup_p1_2_waiter_timeout_owner_cancel_expect_json_and_memory_boun
                     model: "gemini-4-carbon".into(),
                     effort: "default".into(),
                     response: "never".into(),
+                    reasoning: None,
+                    session_id: None,
                 })
             },
         )
@@ -1093,6 +1107,8 @@ async fn task_dedup_p1_2_waiter_timeout_owner_cancel_expect_json_and_memory_boun
                     model: "gemini-4-carbon".into(),
                     effort: "default".into(),
                     response: "plain prose response".into(),
+                    reasoning: None,
+                    session_id: None,
                 })
             },
         )
@@ -1112,6 +1128,8 @@ async fn task_dedup_p1_2_waiter_timeout_owner_cancel_expect_json_and_memory_boun
                     model: "gemini-4-carbon".into(),
                     effort: "default".into(),
                     response: r#"{"strict":true}"#.into(),
+                    reasoning: None,
+                    session_id: None,
                 })
             },
         )
@@ -1142,6 +1160,8 @@ async fn task_dedup_p1_2_waiter_timeout_owner_cancel_expect_json_and_memory_boun
                         model: "gemini-4-carbon".into(),
                         effort: "default".into(),
                         response: "not valid json prose".into(),
+                        reasoning: None,
+                        session_id: None,
                     })
                 },
             )
@@ -1161,6 +1181,8 @@ async fn task_dedup_p1_2_waiter_timeout_owner_cancel_expect_json_and_memory_boun
                         model: "gemini-4-carbon".into(),
                         effort: "default".into(),
                         response: r#"{"should_not_run":true}"#.into(),
+                        reasoning: None,
+                        session_id: None,
                     })
                 },
             )
@@ -1190,6 +1212,8 @@ async fn task_dedup_p1_2_waiter_timeout_owner_cancel_expect_json_and_memory_boun
                     model: "gemini-4-carbon".into(),
                     effort: "default".into(),
                     response: r#"{"reused":true}"#.into(),
+                    reasoning: None,
+                    session_id: None,
                 })
             },
         )
@@ -1226,6 +1250,8 @@ async fn task_dedup_p1_2_waiter_timeout_owner_cancel_expect_json_and_memory_boun
                         model: "gemini-4-carbon".into(),
                         effort: "default".into(),
                         response: "ok".into(),
+                        reasoning: None,
+                        session_id: None,
                     })
                 },
             )
@@ -1259,6 +1285,8 @@ async fn r2_p1_01_transcript_key_coalesces_mixed_expect_json_and_preserves_valid
                 model: "gemini-4-carbon".into(),
                 effort: "default".into(),
                 response: r#"{"coalesced":true}"#.into(),
+                reasoning: None,
+                session_id: None,
             })
         })
         .await
@@ -1285,6 +1313,8 @@ async fn r2_p1_01_transcript_key_coalesces_mixed_expect_json_and_preserves_valid
                 model: "gemini-4-carbon".into(),
                 effort: "default".into(),
                 response: "verbatim-only".into(),
+                reasoning: None,
+                session_id: None,
             })
         })
         .await;

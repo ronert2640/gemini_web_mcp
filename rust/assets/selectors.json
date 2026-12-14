@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "version": "2026.12.1",
+  "version": "2026.12.2",
   "locales": ["en", "zh-CN"],
   "description": "Versioned Gemini Web UI DOM selectors and localized label patterns (EN + zh-CN).",
   "selectors": {
@@ -26,7 +26,9 @@
     "completeActionExclusions": "message-content,code-block,pre,model-thoughts",
     "responseMarkdown": "message-content .markdown",
     "nestedMarkdownExclusions": ".markdown .markdown,model-thoughts,thinking-process,.thoughts-container,[data-test-id*=\"thought\"],[data-test-id*=\"thinking\"]",
-    "excludedMarkdown": "button,svg,mat-icon,[role=\"button\"],script,style,[aria-hidden=\"true\"],model-thoughts,thinking-process,[data-test-id*=\"thought\"],[data-test-id*=\"thinking\"],.thoughts-container,.code-block-decoration,.code-block-actions"
+    "excludedMarkdown": "button,svg,mat-icon,[role=\"button\"],script,style,[aria-hidden=\"true\"],model-thoughts,thinking-process,[data-test-id*=\"thought\"],[data-test-id*=\"thinking\"],.thoughts-container,.code-block-decoration,.code-block-actions",
+    "thoughtsContainer": "model-thoughts .markdown,model-thoughts,thinking-process .markdown,.thoughts-container .markdown,[data-test-id*=\"thought\"] .markdown,[data-test-id*=\"thinking\"] .markdown",
+    "thoughtsExcluded": "button,svg,mat-icon,[role=\"button\"],script,style,[aria-hidden=\"true\"],.code-block-decoration,.code-block-actions"
   },
   "effortLabels": {
     "低": "low",

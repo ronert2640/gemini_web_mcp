@@ -1,6 +1,6 @@
 {
   "name": "gwm-magpie-plugin",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "description": "Native Node/ESM Magpie plugin for Gemini Web MCP (GWM) with cooperative multi-slot flock Chrome CDP pool, remote gateway forwarding, and lossless /raw/ OpenAI/Anthropic/Gemini translation.",
   "type": "module",
   "main": "./opencode.mjs",

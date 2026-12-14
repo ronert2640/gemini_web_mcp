@@ -1,8 +1,8 @@
 [package]
 name = "gwm"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "High-performance Rust loopback gateway and CLI dispatcher for gemini-web-mcp"
+description = "Single-binary Rust loopback gateway, native CDP driver, MCP bridge, and multi-agent orchestrator for Gemini Web"
 license = "MIT"
 
 [lib]
@@ -14,14 +14,16 @@ name = "gwm"
 path = "src/main.rs"
 
 [dependencies]
+base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 futures-util = "0.3"
 getrandom = "0.2"
 hex = "0.4"
+hmac = "0.12"
 http = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["http1", "server"] }
+hyper = { version = "1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1", features = ["tokio", "http1"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
@@ -30,13 +32,9 @@ sha2 = "0.10"
 subtle = "2.6"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "process", "time", "sync", "signal"] }
 tokio-stream = "0.1"
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake"] }
 
 [dev-dependencies]
 proptest = "1"
 tempfile = "3"
-
-[profile.release]
-opt-level = 3
-lto = "thin"
-codegen-units = 1
-strip = "symbols"
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect", "handshake"] }

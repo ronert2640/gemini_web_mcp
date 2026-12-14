@@ -81,7 +81,9 @@ export class StateStore {
   _sanitize(raw) {
     const d = this._defaults()
     const merged = { ...d, ...(raw && typeof raw === "object" ? raw : {}) }
-    if (!merged.apiKey || typeof merged.apiKey !== "string") merged.apiKey = generateApiKey()
+    if (!merged.apiKey || typeof merged.apiKey !== "string" || merged.apiKey.length < 32) {
+      merged.apiKey = generateApiKey()
+    }
     const slots = Number(merged.slots)
     merged.slots = Number.isInteger(slots) && slots >= 1 && slots <= MAX_SLOTS ? slots : DEFAULT_SLOTS
     const port = Number(merged.port)

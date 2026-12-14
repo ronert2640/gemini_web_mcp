@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
-# Cooperative multi-slot wrapper executed on the Chromium browser host.
+# Cooperative multi-slot wrapper executed on the Chromium browser host (local or remote VPS).
 # Coordinates shared browser lock, exclusive per-slot lock, and interactive login lease
-# before invoking worker.mjs. (Monotonic pacing & cooldowns are enforced on the caller
-# side via GWM_PACE_FILE / GW_PACE_FILE.)
+# before invoking the single-binary Rust `gwm worker` (zero Node.js / Python dependency).
 set -euo pipefail
 umask 077
 
@@ -12,13 +11,33 @@ if ! [[ "$slot" =~ ^([1-9]|1[0-2])$ ]]; then
   exit 64
 fi
 
-# Unified defaults matching gwm/magpie-plugin/ (local mode cooperative flock & login lease).
-GWM_LOCK_DIR="${GWM_LOCK_DIR:-${GWM_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/run/user/$(id -u)}}}"
+# Unified defaults matching Rust LocalCdpPool and Magpie plugin (cooperative flock & login lease).
+if [[ -n "${GWM_LOCK_DIR:-}" ]]; then
+  :
+elif [[ -n "${GWM_RUNTIME_DIR:-}" ]]; then
+  GWM_LOCK_DIR="${GWM_RUNTIME_DIR}"
+elif [[ -n "${XDG_RUNTIME_DIR:-}" ]]; then
+  GWM_LOCK_DIR="${XDG_RUNTIME_DIR}"
+elif [[ "$(uname -s)" == "Linux" ]]; then
+  GWM_LOCK_DIR="/run/user/$(id -u)"
+else
+  GWM_LOCK_DIR="${HOME}/.local/state/gwm/locks"
+fi
 GWM_LOCK_PREFIX="${GWM_LOCK_PREFIX:-alpha-mcp}"
-GWM_LOGIN_LEASE_FILE="${GWM_LOGIN_LEASE_FILE:-/run/gemini-console/approved}"
-GWM_WORKER_MJS="${GWM_WORKER_MJS:-/usr/local/lib/gwm/worker.mjs}"
-GWM_NODE_BIN="${GWM_NODE_BIN:-node}"
+if [[ -z "${GWM_LOGIN_LEASE_FILE:-}" ]]; then
+  if [[ "$(uname -s)" == "Linux" ]]; then
+    GWM_LOGIN_LEASE_FILE="/run/gemini-console/approved"
+  else
+    GWM_LOGIN_LEASE_FILE="${HOME}/.local/state/gwm/login.lease"
+  fi
+fi
+GWM_BIN="${GWM_BIN:-/usr/local/bin/gwm}"
 GWM_CDP_URL="${GWM_CDP_URL:-http://127.0.0.1:29229}"
+
+if ! command -v flock >/dev/null 2>&1; then
+  echo "browser_unavailable" >&2
+  exit 75
+fi
 
 mkdir -p "$GWM_LOCK_DIR"
 chmod 0700 "$GWM_LOCK_DIR"
@@ -53,4 +72,4 @@ if [[ -n "${GWM_SELECTORS_FILE:-}" ]]; then
 fi
 
 exec env -i "${ENV_ARGS[@]}" \
-  "$GWM_NODE_BIN" --no-warnings "$GWM_WORKER_MJS"
+  "$GWM_BIN" worker --cdp-url "$GWM_CDP_URL" --slot "$slot"

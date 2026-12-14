@@ -29,7 +29,7 @@ pub fn route_model(
     explicit_effort: Option<&str>,
 ) -> Result<RouteDecision, GwError> {
     if let Some(m) = explicit_mode {
-        if m != "chat" && m != "task" {
+        if !matches!(m, "chat" | "task" | "session") {
             return Err(GwError::bad_request());
         }
     }
@@ -43,6 +43,7 @@ pub fn route_model(
     let mut mode: Option<&'static str> = match explicit_mode {
         Some("chat") => Some("chat"),
         Some("task") => Some("task"),
+        Some("session") => Some("session"),
         None => None,
         _ => return Err(GwError::bad_request()),
     };
@@ -55,44 +56,44 @@ pub fn route_model(
         _ => return Err(GwError::bad_request()),
     };
 
-    // Match longest suffixes first.
+    // Match longest suffixes first (rejecting explicit mode="session" on suffixed models).
     if let Some(stripped) = base.strip_suffix("-chat-high") {
-        if mode == Some("task") || matches!(effort, Some(e) if e != "high") {
+        if matches!(mode, Some("task" | "session")) || matches!(effort, Some(e) if e != "high") {
             return Err(GwError::bad_request());
         }
         base = stripped;
         mode = Some("chat");
         effort = Some("high");
     } else if let Some(stripped) = base.strip_suffix("-chat-med") {
-        if mode == Some("task") || matches!(effort, Some(e) if e != "medium") {
+        if matches!(mode, Some("task" | "session")) || matches!(effort, Some(e) if e != "medium") {
             return Err(GwError::bad_request());
         }
         base = stripped;
         mode = Some("chat");
         effort = Some("medium");
     } else if let Some(stripped) = base.strip_suffix("-chat-low") {
-        if mode == Some("task") || matches!(effort, Some(e) if e != "low") {
+        if matches!(mode, Some("task" | "session")) || matches!(effort, Some(e) if e != "low") {
             return Err(GwError::bad_request());
         }
         base = stripped;
         mode = Some("chat");
         effort = Some("low");
     } else if let Some(stripped) = base.strip_suffix("-task") {
-        if mode == Some("chat") || matches!(effort, Some(e) if e != "default") {
+        if matches!(mode, Some("chat" | "session")) || matches!(effort, Some(e) if e != "default") {
             return Err(GwError::bad_request());
         }
         base = stripped;
         mode = Some("task");
         effort = Some("default");
     } else if let Some(stripped) = base.strip_suffix("-chat") {
-        if mode == Some("task") || matches!(effort, Some(e) if e != "high") {
+        if matches!(mode, Some("task" | "session")) || matches!(effort, Some(e) if e != "high") {
             return Err(GwError::bad_request());
         }
         base = stripped;
         mode = Some("chat");
         effort = Some("high");
     } else if let Some(stripped) = base.strip_suffix("-high") {
-        if mode == Some("task") || matches!(effort, Some(e) if e != "high") {
+        if matches!(mode, Some("task" | "session")) || matches!(effort, Some(e) if e != "high") {
             return Err(GwError::bad_request());
         }
         base = stripped;

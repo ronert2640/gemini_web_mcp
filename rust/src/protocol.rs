@@ -12,7 +12,7 @@ pub const EXECUTABLE: bool = false;
 
 pub const MODELS: [&str; 3] = ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"];
 pub const EFFORTS: [&str; 4] = ["low", "medium", "high", "default"];
-pub const MODES: [&str; 3] = ["chat", "task", "auto"];
+pub const MODES: [&str; 4] = ["chat", "task", "auto", "session"];
 
 pub const MAX_TIMEOUT: u64 = 7200;
 pub const MAX_WORKERS: usize = 12;
@@ -35,6 +35,25 @@ pub const LIMIT: &str = "GW_LIMIT";
 pub const TIMEOUT: &str = "GW_TIMEOUT";
 pub const CANCELLED: &str = "GW_CANCELLED";
 pub const BUSY: &str = "GW_BUSY";
+pub const BROWSER_UNAVAILABLE: &str = "GW_BROWSER_UNAVAILABLE";
+pub const UNSAFE_PAGE: &str = "GW_UNSAFE_PAGE";
+pub const NOT_AUTHENTICATED: &str = "GW_NOT_AUTHENTICATED";
+pub const FRESH_CHAT_REQUIRED: &str = "GW_FRESH_CHAT_REQUIRED";
+pub const SELECTION_UNAVAILABLE: &str = "GW_SELECTION_UNAVAILABLE";
+pub const SELECTION_MISMATCH: &str = "GW_SELECTION_MISMATCH";
+pub const UNSAFE_UI: &str = "GW_UNSAFE_UI";
+pub const PROMPT_MISMATCH: &str = "GW_PROMPT_MISMATCH";
+pub const WEB_LIMIT: &str = "GW_WEB_LIMIT";
+pub const WEB_IDLE: &str = "GW_WEB_IDLE";
+pub const WEB_GENERATION: &str = "GW_WEB_GENERATION";
+pub const RESPONSE_INCOMPLETE: &str = "GW_RESPONSE_INCOMPLETE";
+pub const FRAGMENT_UNACKNOWLEDGED: &str = "GW_FRAGMENT_UNACKNOWLEDGED";
+pub const CLEANUP_FAILED: &str = "GW_CLEANUP_FAILED";
+pub const INTERNAL_ERROR: &str = "GW_INTERNAL_ERROR";
+pub const TEMPORARY_UNAVAILABLE: &str = "GW_TEMPORARY_UNAVAILABLE";
+pub const TASK_UNAVAILABLE: &str = "GW_TASK_UNAVAILABLE";
+pub const TASK_INCOMPLETE: &str = "GW_TASK_INCOMPLETE";
+pub const TASK_REMOTE_UNKNOWN: &str = "GW_TASK_REMOTE_UNKNOWN";
 
 pub const WORKER_TAGS: [(&str, &str); 26] = [
     ("invalid_request", "GW_INVALID_REQUEST"),
@@ -156,6 +175,10 @@ pub struct WorkerRequest {
     pub mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expect_json_object: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_thoughts: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
 }
 
 /// Validated response envelope returned by a worker.
@@ -164,16 +187,24 @@ pub struct WorkerEnvelope {
     pub model: String,
     pub effort: String,
     pub response: String,
+    pub reasoning: Option<String>,
+    pub session_id: Option<String>,
 }
 
 impl WorkerEnvelope {
     pub fn to_json_value(&self) -> Value {
-        let mut map = Map::with_capacity(5);
+        let mut map = Map::with_capacity(7);
         map.insert("status".into(), Value::String("SUCCESS".into()));
         map.insert("model".into(), Value::String(self.model.clone()));
         map.insert("effort".into(), Value::String(self.effort.clone()));
         map.insert("response".into(), Value::String(self.response.clone()));
         map.insert("usage".into(), Value::Null);
+        if let Some(ref r) = self.reasoning {
+            map.insert("reasoning".into(), Value::String(r.clone()));
+        }
+        if let Some(ref sid) = self.session_id {
+            map.insert("session_id".into(), Value::String(sid.clone()));
+        }
         Value::Object(map)
     }
 }
@@ -255,6 +286,11 @@ pub fn validate_worker_request(
 
     let resolved_mode = if mode == "task" || is_auto_task {
         Some("task".to_string())
+    } else if mode == "session" {
+        if effort == "default" {
+            return Err(GwError::bad_request());
+        }
+        Some("session".to_string())
     } else if effort != "default" {
         None
     } else {
@@ -268,6 +304,8 @@ pub fn validate_worker_request(
         timeout_sec,
         mode: resolved_mode,
         expect_json_object: if expect_json_object { Some(true) } else { None },
+        include_thoughts: None,
+        session_id: None,
     })
 }
 
@@ -276,7 +314,16 @@ pub fn validate_envelope(value: Value, req: &WorkerRequest) -> Result<WorkerEnve
         Value::Object(map) => map,
         _ => return Err(GwError::bad_gateway(INVALID_RESPONSE)),
     };
-    if obj.len() != 5 {
+    let allowed = [
+        "status",
+        "model",
+        "effort",
+        "response",
+        "usage",
+        "reasoning",
+        "session_id",
+    ];
+    if obj.len() < 5 || obj.keys().any(|k| !allowed.contains(&k.as_str())) {
         return Err(GwError::bad_gateway(INVALID_RESPONSE));
     }
     let status = obj.get("status").and_then(Value::as_str);
@@ -284,6 +331,16 @@ pub fn validate_envelope(value: Value, req: &WorkerRequest) -> Result<WorkerEnve
     let effort = obj.get("effort").and_then(Value::as_str);
     let response = obj.get("response").and_then(Value::as_str);
     let usage = obj.get("usage");
+    let reasoning = match obj.get("reasoning") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => return Err(GwError::bad_gateway(INVALID_RESPONSE)),
+    };
+    let session_id = match obj.get("session_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => return Err(GwError::bad_gateway(INVALID_RESPONSE)),
+    };
 
     match (status, model, effort, response, usage) {
         (Some("SUCCESS"), Some(m), Some(e), Some(resp), Some(Value::Null))
@@ -293,6 +350,8 @@ pub fn validate_envelope(value: Value, req: &WorkerRequest) -> Result<WorkerEnve
                 model: m.to_string(),
                 effort: e.to_string(),
                 response: resp.to_string(),
+                reasoning,
+                session_id,
             })
         }
         _ => Err(GwError::bad_gateway(INVALID_RESPONSE)),

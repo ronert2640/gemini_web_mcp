@@ -82,6 +82,8 @@ fn main() {
             model: "gemini-4-carbon".into(),
             effort: "default".into(),
             response: "R".repeat(resp_len),
+            reasoning: None,
+            session_id: None,
         };
         let sse_iters = 100usize;
         let t0 = Instant::now();

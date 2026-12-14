@@ -9,10 +9,6 @@ const V1_ENDPOINT_RE = /^\/(chat\/completions|responses|messages|models)(?:$|[/?
 let localServerPromise = null
 let localServerPort = null
 
-/**
- * Parse stored Magpie auth credential into `{ mode: "local" }` or
- * `{ mode: "remote", baseUrl, apiKey }`.
- */
 export function parseAuthConfig(rawKey) {
   if (rawKey && typeof rawKey === "object") {
     const baseUrl = String(rawKey.baseUrl || rawKey.url || "").trim().replace(/\/+$/, "")
@@ -43,11 +39,6 @@ export function parseAuthConfig(rawKey) {
   return { mode: "local", apiKey: s }
 }
 
-/**
- * Resolve a plugin fetch URL into the remote GWM gateway target URL,
- * normalizing `/v1` insertion whether the user configured `http://host:port`,
- * `http://host:port/raw`, `http://host:port/v1`, or `http://host:port/raw/v1`.
- */
 export function buildRemoteTargetUrl(url, remoteBaseUrl) {
   const raw = String(url || "")
   const base = String(remoteBaseUrl || "").replace(/\/+$/, "")
@@ -72,13 +63,21 @@ export function buildRemoteTargetUrl(url, remoteBaseUrl) {
         return `${base}${pathAndQuery}`
       }
     } catch {}
-    if (!baseHasV1 && raw.startsWith(base)) {
-      const tail = raw.slice(base.length)
-      if (V1_ENDPOINT_RE.test(tail)) {
-        return `${base}/v1${tail}`
+    let baseOrigin = ""
+    try {
+      baseOrigin = new URL(base).origin
+    } catch {}
+    try {
+      const parsed = new URL(raw)
+      if (parsed.origin === baseOrigin) {
+        if (!baseHasV1 && raw.startsWith(base)) {
+          const tail = raw.slice(base.length)
+          if (V1_ENDPOINT_RE.test(tail)) return `${base}/v1${tail}`
+        }
+        return raw
       }
-    }
-    return raw
+    } catch {}
+    throw new Error(`Refusing to send remote credentials to untrusted origin: ${raw}`)
   }
 
   const cleanPath = raw.startsWith("/") ? raw : `/${raw}`
@@ -91,10 +90,6 @@ export function buildRemoteTargetUrl(url, remoteBaseUrl) {
   return `${base}${cleanPath}`
 }
 
-/**
- * Normalize Fetch API `(input, init)` arguments so `Request` objects retain
- * their `url`, `method`, `headers`, `body`, and `signal` when `init` is omitted.
- */
 export async function unpackFetchArgs(reqInput, init = {}) {
   const isRequest = typeof Request === "function" && reqInput instanceof Request
   const url = typeof reqInput === "string" ? reqInput : reqInput?.url || ""
@@ -106,7 +101,6 @@ export async function unpackFetchArgs(reqInput, init = {}) {
   if (body === undefined && isRequest && method !== "GET" && method !== "HEAD" && reqInput.body !== null) {
     body = await reqInput.text()
   }
-
   return { url, method, headers, body, signal }
 }
 
@@ -120,30 +114,6 @@ export async function probeExistingGateway(port) {
     return Boolean(data?.ok && data?.service === PROVIDER_ID)
   } catch {
     return false
-  }
-}
-
-function syncServiceSettings(svc, serviceOpts = {}) {
-  if (!svc || svc.reused) return
-  const nextCdpUrl = serviceOpts.cdpPort ? `http://127.0.0.1:${Number(serviceOpts.cdpPort)}` : undefined
-  if (svc.driver) {
-    if (serviceOpts.slots !== undefined) svc.driver.slots = serviceOpts.slots
-    if (nextCdpUrl) svc.driver.cdpUrl = nextCdpUrl
-    if (serviceOpts.paceSec !== undefined) svc.driver.paceSec = serviceOpts.paceSec
-  }
-  if (svc.store?.get && svc.store?.update) {
-    const cur = svc.store.get()
-    const patch = {}
-    if (serviceOpts.slots !== undefined && cur.slots !== serviceOpts.slots) patch.slots = serviceOpts.slots
-    if (nextCdpUrl && cur.cdpUrl !== nextCdpUrl) patch.cdpUrl = nextCdpUrl
-    if (serviceOpts.paceSec !== undefined && cur.paceSec !== serviceOpts.paceSec) patch.paceSec = serviceOpts.paceSec
-    if (serviceOpts.defaultMode !== undefined && cur.defaultMode !== serviceOpts.defaultMode) {
-      patch.defaultMode = serviceOpts.defaultMode
-    }
-    if (serviceOpts.toolBridge !== undefined && cur.toolBridge !== serviceOpts.toolBridge) {
-      patch.toolBridge = serviceOpts.toolBridge
-    }
-    if (Object.keys(patch).length > 0) svc.store.update(patch)
   }
 }
 
@@ -161,15 +131,45 @@ export async function ensureLocalService(port, serviceOpts = {}) {
   if (localServerPromise && localServerPort !== null && localServerPort !== port) {
     await stopLocalService()
   }
-
+  if (localServerPromise) {
+    const existing = await localServerPromise
+    if (!existing) {
+      localServerPromise = null
+      localServerPort = null
+    } else if (existing.reused) {
+      if (!(await probeExistingGateway(port))) {
+        localServerPromise = null
+        localServerPort = null
+      } else {
+        return existing
+      }
+    } else {
+      if (existing.store) {
+        const cur = existing.store.get()
+        const patch = {}
+        const desiredCdp = serviceOpts.cdpPort ? `http://127.0.0.1:${Number(serviceOpts.cdpPort)}` : null
+        if (desiredCdp && cur.cdpUrl !== desiredCdp) patch.cdpUrl = desiredCdp
+        if (serviceOpts.slots !== undefined && cur.slots !== Number(serviceOpts.slots)) patch.slots = Number(serviceOpts.slots)
+        if (serviceOpts.paceSec !== undefined && cur.paceSec !== Number(serviceOpts.paceSec)) patch.paceSec = Number(serviceOpts.paceSec)
+        if ((serviceOpts.defaultMode === "chat" || serviceOpts.defaultMode === "task") && cur.defaultMode !== serviceOpts.defaultMode) {
+          patch.defaultMode = serviceOpts.defaultMode
+        }
+        if (typeof serviceOpts.toolBridge === "boolean" && cur.toolBridge !== serviceOpts.toolBridge) {
+          patch.toolBridge = serviceOpts.toolBridge
+        }
+        if (Object.keys(patch).length > 0) existing.store.update(patch)
+      }
+      return existing
+    }
+  }
   if (!localServerPromise) {
     localServerPort = port
     localServerPromise = (async () => {
       if (await probeExistingGateway(port)) {
-        return { port, reused: true, stop: async () => {} }
+        return { port, reused: true, listening: true, stop: async () => {} }
       }
       const m = await import(pathToFileURL(SERVER_PATH).href)
-      return m.startServer({
+      const svc = await m.startServer({
         port,
         slots: serviceOpts.slots,
         cdpPort: serviceOpts.cdpPort,
@@ -180,10 +180,16 @@ export async function ensureLocalService(port, serviceOpts = {}) {
         paceFile: serviceOpts.paceFile,
         loginLeasePath: serviceOpts.loginLeasePath,
         dataDir: serviceOpts.dataDir,
-        driver: serviceOpts.driver,
+        gwmBin: serviceOpts.gwmBin,
+        upstreamUrl: serviceOpts.upstreamUrl,
         silentOnBusy: true,
         releaseOnStdinEnd: Boolean(process.versions?.bun || process.env.MAGPIE_PLUGIN_HOST),
       })
+      if (svc && svc.listening === false) {
+        localServerPromise = null
+        localServerPort = null
+      }
+      return svc
     })().catch((err) => {
       localServerPromise = null
       localServerPort = null
@@ -191,8 +197,5 @@ export async function ensureLocalService(port, serviceOpts = {}) {
       return null
     })
   }
-
-  const svc = await localServerPromise
-  if (svc) syncServiceSettings(svc, serviceOpts)
-  return svc
+  return localServerPromise
 }

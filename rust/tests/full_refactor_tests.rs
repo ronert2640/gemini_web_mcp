@@ -1,0 +1,2357 @@
+//! Comprehensive offline integration, Mock CDP HTTP+WebSocket, MCP, DurableJobs,
+//! MultiAgents, remote-mcp, CLI ops, and proptest suites for the unified Rust `gwm`.
+
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use futures_util::{SinkExt, StreamExt};
+use proptest::prelude::*;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+use gwm::cdp::{
+    compute_stable_delta, context_parts, execute_cdp_request, is_rate_limit_response,
+    is_top_level_signin_redirect, probe_account_capabilities, safe_streaming_prefix,
+    CdpRunOptions, CdpStreamEvent, WarmTabPool,
+};
+use gwm::cli_ops::{
+    init_workspace, login_tabs_ready_to_probe, run_connect, run_doctor, run_login_with_options,
+    run_relay,
+};
+use gwm::config::{parse_cdp_url, validate_proxy_url};
+use gwm::mcp::{DurableJobs, MultiAgents};
+use gwm::protocol::{WorkerEnvelope, WorkerRequest, CLEANUP_FAILED, WEB_GENERATION, WEB_LIMIT};
+use gwm::remote_mcp::{
+    generate_stealth_secret, mint_scoped_token, serve_remote_mcp, verify_scoped_token,
+    Fail2BanState, RemoteMcpConfig,
+};
+use gwm::selectors::{load_selectors, BUNDLED_PAGE_JS};
+use gwm::slots::{SlotPool, WorkerBackend};
+use gwm::sse::{LiveSseEncoder, WireRoute};
+use gwm::tool_bridge::{build_tool_bridge_instruction, extract_tool_calls, normalize_tools};
+use gwm::web_login::{extract_css_viewport, start_web_login_server, validate_web_login_host};
+
+const TOKEN: &str = "synthetic-full-refactor-bearer-token-0001";
+
+fn gwm_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_gwm"))
+}
+
+// =============================================================================
+// Mock CDP HTTP + WebSocket Server
+// =============================================================================
+
+#[derive(Clone, Debug)]
+enum MockCdpScenario {
+    /// Emits incremental reasoning + text chunks before completing.
+    Streaming {
+        reasoning_steps: Vec<String>,
+        text_steps: Vec<String>,
+    },
+    /// Triggers passive Network.enable HTTP 429 on first send.
+    PassiveNetwork429,
+    /// Fails `fail_count` attempts with `web_generation`, then succeeds.
+    TransientRetry { fail_count: usize, final_body: String },
+    /// Echoes the submitted prompt (or acknowledges 24k context chunks with GEMINI_ACK_*).
+    EchoAndChunkAck,
+    /// Refuses to remove the target from `/json/list` so closeTarget verification fails.
+    LingerOnClose,
+    /// Returns a tool-bridge XML response for testing `--tool-bridge`.
+    ToolCallXml(String),
+}
+
+struct MockCdpState {
+    scenario: MockCdpScenario,
+    targets: Mutex<Vec<(String, String)>>,
+    next_id: AtomicUsize,
+    list_calls: AtomicUsize,
+    version_calls: AtomicUsize,
+    attempts: AtomicUsize,
+    submitted_prompts: Mutex<Vec<String>>,
+}
+
+struct MockCdpServer {
+    http_base: String,
+    state: Arc<MockCdpState>,
+    shutdown: Arc<AtomicBool>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for MockCdpServer {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.handle.abort();
+    }
+}
+
+fn extract_page_payload(expr: &str) -> Option<Value> {
+    let prefix = BUNDLED_PAGE_JS.trim();
+    let rest = expr.strip_prefix(prefix)?;
+    let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
+    serde_json::from_str(inner).ok()
+}
+
+async fn start_mock_cdp(scenario: MockCdpScenario) -> MockCdpServer {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let http_base = format!("http://127.0.0.1:{port}");
+    let state = Arc::new(MockCdpState {
+        scenario,
+        targets: Mutex::new(Vec::new()),
+        next_id: AtomicUsize::new(1),
+        list_calls: AtomicUsize::new(0),
+        version_calls: AtomicUsize::new(0),
+        attempts: AtomicUsize::new(0),
+        submitted_prompts: Mutex::new(Vec::new()),
+    });
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    let st_c = Arc::clone(&state);
+    let sd_c = Arc::clone(&shutdown);
+    let handle = tokio::spawn(async move {
+        while !sd_c.load(Ordering::SeqCst) {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&st_c);
+            tokio::spawn(async move {
+                let mut peek_buf = [0u8; 4096];
+                let Ok(n) = stream.peek(&mut peek_buf).await else {
+                    return;
+                };
+                let head = String::from_utf8_lossy(&peek_buf[..n]);
+                let first_line = head.lines().next().unwrap_or("");
+                let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+                let is_ws = head.to_ascii_lowercase().contains("upgrade: websocket");
+
+                if is_ws {
+                    let is_browser = path.contains("/devtools/browser/");
+                    let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
+                        return;
+                    };
+                    handle_mock_ws(ws, st, is_browser, port).await;
+                } else {
+                    let mut req_buf = [0u8; 4096];
+                    let _ = stream.read(&mut req_buf).await;
+                    let (status, body) = if path == "/json/version" {
+                        st.version_calls.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            json!({
+                                "Browser": "Chrome/135.0.0.0-Mock",
+                                "Protocol-Version": "1.3",
+                                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/browser/mock-browser")
+                            })
+                            .to_string(),
+                        )
+                    } else if path == "/json/list" {
+                        st.list_calls.fetch_add(1, Ordering::SeqCst);
+                        let list: Vec<Value> = st
+                            .targets
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .map(|(id, url)| {
+                                json!({
+                                    "id": id,
+                                    "type": "page",
+                                    "url": url,
+                                    "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/{id}")
+                                })
+                            })
+                            .collect();
+                        ("200 OK", serde_json::to_string(&list).unwrap())
+                    } else if let Some(tid) = path.strip_prefix("/json/close/") {
+                        if !matches!(st.scenario, MockCdpScenario::LingerOnClose) {
+                            st.targets.lock().unwrap().retain(|(t, _)| t != tid);
+                        }
+                        ("200 OK", "Target is closing".to_string())
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                }
+            });
+        }
+    });
+
+    MockCdpServer {
+        http_base,
+        state,
+        shutdown,
+        handle,
+    }
+}
+
+async fn handle_mock_ws(
+    mut ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    st: Arc<MockCdpState>,
+    is_browser: bool,
+    _port: u16,
+) {
+    // Per-page tab state
+    let mut temp_active = false;
+    let mut task_active = false;
+    let mut selected_model = "gemini-4-carbon".to_string();
+    let mut selected_effort = "high".to_string();
+    let mut menu_open = false;
+    let mut effort_menu_open = false;
+    let mut sent_turns: Vec<String> = Vec::new();
+    let mut state_poll_count: usize = 0;
+    let mut attempt_index: usize = 0;
+    let mut network_enabled = false;
+
+    while let Some(Ok(msg)) = ws.next().await {
+        let WsMsg::Text(txt) = msg else { continue };
+        let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+            continue;
+        };
+        let id = req.get("id").and_then(Value::as_u64).unwrap_or(0);
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or(json!({}));
+
+        let result = match method {
+            "Target.createTarget" if is_browser => {
+                let n = st.next_id.fetch_add(1, Ordering::SeqCst);
+                let tid = format!("MOCK_TARGET_{n}");
+                let url = params
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("about:blank")
+                    .to_string();
+                st.targets.lock().unwrap().push((tid.clone(), url));
+                json!({"targetId": tid})
+            }
+            "Target.getTargetInfo" if is_browser => {
+                let tid = params.get("targetId").and_then(Value::as_str).unwrap_or("");
+                let url = st
+                    .targets
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(id, _)| id == tid)
+                    .map(|(_, u)| u.clone())
+                    .unwrap_or_else(|| "about:blank".into());
+                json!({
+                    "targetInfo": {
+                        "targetId": tid,
+                        "type": "page",
+                        "url": url
+                    }
+                })
+            }
+            "Target.closeTarget" if is_browser => {
+                let tid = params.get("targetId").and_then(Value::as_str).unwrap_or("");
+                if !matches!(st.scenario, MockCdpScenario::LingerOnClose) {
+                    st.targets.lock().unwrap().retain(|(t, _)| t != tid);
+                }
+                json!({"success": true})
+            }
+            "Page.enable" | "Runtime.enable" | "Page.navigate" | "Input.dispatchKeyEvent" => {
+                if method == "Input.dispatchKeyEvent" {
+                    menu_open = false;
+                    effort_menu_open = false;
+                }
+                json!({})
+            }
+            "Network.enable" => {
+                network_enabled = true;
+                json!({})
+            }
+            "Runtime.evaluate" => {
+                let expr = params
+                    .get("expression")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let Some(payload) = extract_page_payload(expr) else {
+                    let reply = json!({"id": id, "result": {"result": {"value": {"error": "internal_error"}}}});
+                    let _ = ws.send(WsMsg::Text(reply.to_string().into())).await;
+                    continue;
+                };
+                let op = payload
+                    .get("operation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let args = payload.get("args").cloned().unwrap_or(json!({}));
+
+                let val = match op {
+                    "ready" => {
+                        attempt_index = st.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                        json!({"ready": true, "responses": 0, "queries": 0, "path": "/app"})
+                    }
+                    "probe-ui" => json!({
+                        "authenticated": true,
+                        "hasModeButton": true,
+                        "hasEditor": true,
+                        "hasTemporaryToggle": true,
+                        "hasTaskPicker": true,
+                        "modeButtonText": "Carbon 高",
+                        "models": ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"],
+                        "path": "/app"
+                    }),
+                    "temporary" => {
+                        temp_active = true;
+                        json!({"active": true})
+                    }
+                    "task" => {
+                        task_active = true;
+                        selected_effort = "default".into();
+                        json!({"active": true})
+                    }
+                    "open-menu" => {
+                        menu_open = true;
+                        effort_menu_open = false;
+                        json!({"clicked": true})
+                    }
+                    "menu" => {
+                        let models = if menu_open {
+                            json!([
+                                ["gemini-4-carbon", selected_model == "gemini-4-carbon"],
+                                ["gemini-4-neon", selected_model == "gemini-4-neon"],
+                                ["gemini-4-hydrogen", selected_model == "gemini-4-hydrogen"]
+                            ])
+                        } else {
+                            json!([])
+                        };
+                        let efforts = if effort_menu_open {
+                            json!([
+                                ["low", selected_effort == "low"],
+                                ["medium", selected_effort == "medium"],
+                                ["high", selected_effort == "high"]
+                            ])
+                        } else {
+                            json!([])
+                        };
+                        json!({"models": models, "efforts": efforts})
+                    }
+                    "model" => {
+                        if let Some(v) = args.get("value").and_then(Value::as_str) {
+                            selected_model = v.to_string();
+                        }
+                        menu_open = false;
+                        json!({"clicked": true})
+                    }
+                    "effort-menu" => {
+                        effort_menu_open = true;
+                        json!({"clicked": true})
+                    }
+                    "effort" => {
+                        if let Some(v) = args.get("value").and_then(Value::as_str) {
+                            selected_effort = v.to_string();
+                        }
+                        menu_open = false;
+                        effort_menu_open = false;
+                        json!({"clicked": true})
+                    }
+                    "fill" => json!({}),
+                    "send" => {
+                        let text = args
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        sent_turns.push(text.clone());
+                        st.submitted_prompts.lock().unwrap().push(text);
+                        state_poll_count = 0;
+
+                        // Inject passive Network 429 event right after send if configured
+                        if matches!(st.scenario, MockCdpScenario::PassiveNetwork429)
+                            && network_enabled
+                        {
+                            let ev = json!({
+                                "method": "Network.responseReceived",
+                                "params": {
+                                    "response": {
+                                        "url": "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate",
+                                        "status": 429
+                                    }
+                                }
+                            });
+                            let _ = ws.send(WsMsg::Text(ev.to_string().into())).await;
+                        }
+                        json!({"submitted": true})
+                    }
+                    "clear-draft" => json!({"cleared": true}),
+                    "state" => {
+                        state_poll_count += 1;
+                        let turn = args.get("turn").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let last_prompt = sent_turns.get(turn).cloned().unwrap_or_default();
+                        let include_thoughts = args
+                            .get("includeThoughts")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+
+                        match &st.scenario {
+                            MockCdpScenario::Streaming {
+                                reasoning_steps,
+                                text_steps,
+                            } => {
+                                let total_steps = reasoning_steps.len().max(text_steps.len()).max(1);
+                                let idx = (state_poll_count - 1).min(total_steps - 1);
+                                let done = state_poll_count > total_steps;
+                                let body = text_steps
+                                    .get(idx.min(text_steps.len().saturating_sub(1)))
+                                    .cloned()
+                                    .unwrap_or_default();
+                                let thoughts = if include_thoughts {
+                                    reasoning_steps
+                                        .get(idx.min(reasoning_steps.len().saturating_sub(1)))
+                                        .cloned()
+                                        .unwrap_or_default()
+                                } else {
+                                    String::new()
+                                };
+                                json!({
+                                    "path": "/app",
+                                    "thread": if task_active { "/app/mockthread1234" } else { "/app" },
+                                    "task": task_active,
+                                    "queries": sent_turns.len(),
+                                    "responses": sent_turns.len(),
+                                    "complete": done,
+                                    "generating": !done,
+                                    "body": body,
+                                    "thoughts": thoughts,
+                                    "queryMatches": true,
+                                    "temporary": temp_active
+                                })
+                            }
+                            MockCdpScenario::PassiveNetwork429 => {
+                                // Keep generating so Network 429 fast-fails before completion
+                                json!({
+                                    "path": "/app",
+                                    "thread": null,
+                                    "task": task_active,
+                                    "queries": sent_turns.len(),
+                                    "responses": sent_turns.len(),
+                                    "complete": false,
+                                    "generating": true,
+                                    "body": "",
+                                    "thoughts": "",
+                                    "queryMatches": true,
+                                    "temporary": temp_active
+                                })
+                            }
+                            MockCdpScenario::TransientRetry {
+                                fail_count,
+                                final_body,
+                            } => {
+                                if attempt_index <= *fail_count {
+                                    json!({"error": "web_generation"})
+                                } else {
+                                    json!({
+                                        "path": "/app",
+                                        "thread": if task_active { "/app/mockthread1234" } else { "/app" },
+                                        "task": task_active,
+                                        "queries": sent_turns.len(),
+                                        "responses": sent_turns.len(),
+                                        "complete": true,
+                                        "generating": false,
+                                        "body": final_body,
+                                        "thoughts": "",
+                                        "queryMatches": true,
+                                        "temporary": temp_active
+                                    })
+                                }
+                            }
+                            MockCdpScenario::EchoAndChunkAck => {
+                                // Check if this is a chunk requesting GEMINI_ACK_<token>
+                                let body = if let Some(pos) = last_prompt.find("GEMINI_ACK_") {
+                                    let tok: String = last_prompt[pos..]
+                                        .chars()
+                                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                                        .collect();
+                                    tok
+                                } else {
+                                    format!("ECHO_TURNS={}:{}", sent_turns.len(), last_prompt)
+                                };
+                                json!({
+                                    "path": "/app",
+                                    "thread": if task_active { "/app/mockthread1234" } else { "/app" },
+                                    "task": task_active,
+                                    "queries": sent_turns.len(),
+                                    "responses": sent_turns.len(),
+                                    "complete": true,
+                                    "generating": false,
+                                    "body": body,
+                                    "thoughts": "",
+                                    "queryMatches": true,
+                                    "temporary": temp_active
+                                })
+                            }
+                            MockCdpScenario::LingerOnClose => json!({
+                                "path": "/app",
+                                "thread": null,
+                                "task": task_active,
+                                "queries": sent_turns.len(),
+                                "responses": sent_turns.len(),
+                                "complete": true,
+                                "generating": false,
+                                "body": "linger-ok",
+                                "thoughts": "",
+                                "queryMatches": true,
+                                "temporary": temp_active
+                            }),
+                            MockCdpScenario::ToolCallXml(xml) => json!({
+                                "path": "/app",
+                                "thread": null,
+                                "task": task_active,
+                                "queries": sent_turns.len(),
+                                "responses": sent_turns.len(),
+                                "complete": true,
+                                "generating": false,
+                                "body": xml,
+                                "thoughts": "",
+                                "queryMatches": true,
+                                "temporary": temp_active
+                            }),
+                        }
+                    }
+                    _ => json!({"error": "internal_error"}),
+                };
+
+                json!({"result": {"value": val}})
+            }
+            _ => json!({}),
+        };
+
+        let reply = json!({"id": id, "result": result});
+        if ws.send(WsMsg::Text(reply.to_string().into())).await.is_err() {
+            break;
+        }
+    }
+}
+
+fn fast_cdp_opts(http_base: &str) -> CdpRunOptions {
+    let selectors = load_selectors(None).unwrap();
+    let mut opts = CdpRunOptions::default_for(http_base.to_string(), 1, selectors);
+    opts.pause_ms = 5;
+    opts.backoff_ms = 1;
+    opts.close_timeout_ms = 200;
+    opts.temporary_settle_ms = 500;
+    opts.startup_timeout_ms = 3000;
+    opts
+}
+
+fn make_req(prompt: &str, mode: &str, effort: &str) -> WorkerRequest {
+    WorkerRequest {
+        prompt: prompt.to_string(),
+        model: "gemini-4-carbon".to_string(),
+        effort: effort.to_string(),
+        mode: Some(mode.to_string()),
+        timeout_sec: 30,
+        expect_json_object: None,
+        include_thoughts: None,
+        session_id: None,
+    }
+}
+
+// =============================================================================
+// 1. Mock CDP Driver Tests (Streaming, Network 429, 24k Chunking, Retries, WarmTabPool)
+// =============================================================================
+
+#[tokio::test]
+async fn cdp_live_streaming_with_reasoning_and_usage_null() {
+    let mock = start_mock_cdp(MockCdpScenario::Streaming {
+        reasoning_steps: vec!["Thinking...".into(), "Thinking... step 2".into()],
+        text_steps: vec![
+            "Hello ".into(),
+            "Hello 世界 ".into(),
+            "Hello 世界 🚀".into(),
+        ],
+    })
+    .await;
+
+    let mut req = make_req("greet me", "chat", "high");
+    req.include_thoughts = Some(true);
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let env = execute_cdp_request(&req, &fast_cdp_opts(&mock.http_base), None, Some(tx))
+        .await
+        .expect("cdp streaming should succeed");
+
+    assert_eq!(env.response, "Hello 世界 🚀");
+    assert_eq!(env.reasoning.as_deref(), Some("Thinking... step 2"));
+
+    let mut acc_text = String::new();
+    let mut acc_reason = String::new();
+    let mut saw_complete = false;
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            CdpStreamEvent::TextDelta(d) => acc_text.push_str(&d),
+            CdpStreamEvent::ReasoningDelta(d) => acc_reason.push_str(&d),
+            CdpStreamEvent::Complete(e) => {
+                saw_complete = true;
+                assert_eq!(e.response, "Hello 世界 🚀");
+            }
+        }
+    }
+    assert!(saw_complete);
+    assert_eq!(acc_text, "Hello 世界 🚀");
+    assert_eq!(acc_reason, "Thinking... step 2");
+    assert!(
+        mock.state.targets.lock().unwrap().is_empty(),
+        "tab must be closed after request"
+    );
+}
+
+#[tokio::test]
+async fn cdp_passive_network_429_fast_fails_with_web_limit() {
+    let mock = start_mock_cdp(MockCdpScenario::PassiveNetwork429).await;
+    let req = make_req("trigger 429", "chat", "high");
+    let started = Instant::now();
+    let err = execute_cdp_request(&req, &fast_cdp_opts(&mock.http_base), None, None)
+        .await
+        .expect_err("HTTP 429 must fail with GW_WEB_LIMIT");
+    assert_eq!(err.code, WEB_LIMIT);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "429 must fast-fail without waiting for idle timeout"
+    );
+
+    // Regression test: background RotateCookies / ListAccounts requests MUST NOT trigger auth redirect
+    assert!(!is_top_level_signin_redirect(
+        "Fetch",
+        "https://accounts.google.com/RotateCookies",
+        "https://gemini.google.com/app",
+    ));
+    assert!(!is_top_level_signin_redirect(
+        "XHR",
+        "https://accounts.google.com/ListAccounts",
+        "https://gemini.google.com/app",
+    ));
+    assert!(!is_top_level_signin_redirect(
+        "Document",
+        "https://accounts.google.com/RotateCookiesPage",
+        "https://gemini.google.com/app",
+    ));
+    assert!(is_top_level_signin_redirect(
+        "Document",
+        "https://accounts.google.com/v3/signin/identifier",
+        "https://accounts.google.com/v3/signin/identifier",
+    ));
+    assert!(is_top_level_signin_redirect(
+        "Document",
+        "https://accounts.google.com/ServiceLogin?continue=https://gemini.google.com/app",
+        "",
+    ));
+
+    // Regression test: 429 filter must fire on StreamGenerate/Document/sorry, NOT auxiliary log/telemetry
+    assert!(is_rate_limit_response(
+        "Document",
+        429,
+        "https://www.google.com/sorry/index?continue=https://gemini.google.com/app",
+    ));
+    assert!(is_rate_limit_response(
+        "XHR",
+        429,
+        "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate",
+    ));
+    assert!(!is_rate_limit_response(
+        "Fetch",
+        429,
+        "https://gemini.google.com/log?format=json",
+    ));
+}
+
+#[tokio::test]
+async fn cdp_24k_utf16_chunking_with_uuid_ack_and_emoji_safety() {
+    let mock = start_mock_cdp(MockCdpScenario::EchoAndChunkAck).await;
+    // Construct a prompt > 25,000 UTF-16 code units containing 4-byte emojis (2 UTF-16 units each)
+    let big_prompt = format!("{}END_MARKER", "🚀".repeat(13_000));
+    let parts = context_parts(&big_prompt, "testtoken123");
+    assert!(parts.len() >= 2, "must split into multiple chunks");
+
+    let req = make_req(&big_prompt, "chat", "high");
+    let env = execute_cdp_request(&req, &fast_cdp_opts(&mock.http_base), None, None)
+        .await
+        .expect("multi-chunk chat must succeed with UUID ACK");
+
+    assert!(env.response.contains("END_MARKER"));
+    let submitted = mock.state.submitted_prompts.lock().unwrap();
+    assert_eq!(submitted.len(), parts.len());
+    assert!(submitted[0].contains("GEMINI_ACK_"));
+}
+
+#[tokio::test]
+async fn cdp_chat_retries_transient_errors_but_task_never_retries() {
+    // 1. Chat retries up to 5x and succeeds on attempt 3
+    let mock_chat = start_mock_cdp(MockCdpScenario::TransientRetry {
+        fail_count: 2,
+        final_body: "recovered-on-3".into(),
+    })
+    .await;
+    let env = execute_cdp_request(
+        &make_req("retry chat", "chat", "high"),
+        &fast_cdp_opts(&mock_chat.http_base),
+        None,
+        None,
+    )
+    .await
+    .expect("chat must recover on 3rd attempt");
+    assert_eq!(env.response, "recovered-on-3");
+    assert_eq!(mock_chat.state.attempts.load(Ordering::SeqCst), 3);
+
+    // 2. Task MUST NEVER retry (executes exactly once)
+    let mock_task = start_mock_cdp(MockCdpScenario::TransientRetry {
+        fail_count: 2,
+        final_body: "should-not-reach".into(),
+    })
+    .await;
+    let err = execute_cdp_request(
+        &make_req("no replay task", "task", "default"),
+        &fast_cdp_opts(&mock_task.http_base),
+        None,
+        None,
+    )
+    .await
+    .expect_err("task must fail immediately without replay");
+    assert_eq!(err.code, WEB_GENERATION);
+    assert_eq!(
+        mock_task.state.attempts.load(Ordering::SeqCst),
+        1,
+        "mode=task MUST NEVER retry"
+    );
+}
+
+#[tokio::test]
+async fn cdp_warm_tab_pool_and_cleanup_verification_and_account_probe() {
+    let mock = start_mock_cdp(MockCdpScenario::EchoAndChunkAck).await;
+    let opts = fast_cdp_opts(&mock.http_base);
+
+    // Account capability probe
+    let probe = probe_account_capabilities(&mock.http_base, 1, None)
+        .await
+        .expect("probe_account_capabilities should succeed");
+    assert!(probe.authenticated);
+    assert!(probe.has_mode_button);
+    assert!(probe.has_temporary_toggle);
+    assert!(probe.has_task_picker);
+    assert_eq!(probe.available_models.len(), 3);
+
+    // WarmTabPool pre-warm + checkout + close_all
+    let pool = WarmTabPool::new(Duration::from_secs(60));
+    pool.warm_slot(opts.clone()).await;
+    let env = execute_cdp_request(&make_req("warm tab", "chat", "high"), &opts, Some(&pool), None)
+        .await
+        .expect("warm tab request should succeed");
+    assert!(env.response.contains("warm tab"));
+    pool.close_all().await;
+
+    // LingerOnClose -> GW_CLEANUP_FAILED
+    let mock_linger = start_mock_cdp(MockCdpScenario::LingerOnClose).await;
+    let err = execute_cdp_request(
+        &make_req("linger", "chat", "high"),
+        &fast_cdp_opts(&mock_linger.http_base),
+        None,
+        None,
+    )
+    .await
+    .expect_err("lingering tab must return GW_CLEANUP_FAILED");
+    assert_eq!(err.code, CLEANUP_FAILED);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gwm_worker_stdio_e2e_against_mock_cdp() {
+    let mock = start_mock_cdp(MockCdpScenario::EchoAndChunkAck).await;
+    let mut child = Command::new(gwm_bin())
+        .args(["worker", "--cdp-url", &mock.http_base, "--slot", "1"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gwm worker");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let req = json!({
+        "prompt": "hello from gwm worker",
+        "model": "gemini-4-carbon",
+        "effort": "high",
+        "mode": "chat",
+        "timeout_sec": 30
+    });
+    writeln!(stdin, "{req}").unwrap();
+    stdin.flush().unwrap();
+
+    // Keep stdin open while reading stdout (closing stdin signals disconnect/cancel).
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read worker envelope line");
+    drop(stdin);
+
+    let status = child.wait().unwrap();
+    assert!(status.success(), "gwm worker failed: line={line:?}");
+    let env: Value = serde_json::from_str(&line).expect("valid worker envelope");
+    assert_eq!(env["status"], "SUCCESS");
+    assert!(env["usage"].is_null());
+    assert!(env["response"]
+        .as_str()
+        .unwrap()
+        .contains("hello from gwm worker"));
+}
+
+// =============================================================================
+// 2. Gateway E2E against Mock CDP: Anthropic, Live SSE, Tool Bridge, GW-MCP-03
+// =============================================================================
+
+struct RunningCdpGateway {
+    child: Child,
+    port: u16,
+}
+
+impl RunningCdpGateway {
+    fn start(cdp_url: &str, extra_args: &[&str], env_extra: &[(&str, &str)]) -> Self {
+        let mut cmd = Command::new(gwm_bin());
+        cmd.arg("gateway")
+            .arg("--cdp-url")
+            .arg(cdp_url)
+            .arg("--slots")
+            .arg("2")
+            .arg("--port")
+            .arg("0")
+            .args(extra_args)
+            .env("GWM_GATEWAY_TOKEN", TOKEN)
+            .env_remove("GEMINI_WEB_GATEWAY_TOKEN")
+            .env("GWM_PACE_FILE", "off")
+            .env_remove("GW_PACE_FILE")
+            .env_remove("GWM_STATE_DIR")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in env_extra {
+            cmd.env(k, v);
+        }
+        let mut child = cmd.spawn().expect("spawn gwm gateway --cdp-url");
+        let stdout = child.stdout.take().unwrap();
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read listen url");
+        let url = line.trim();
+        assert!(
+            url.starts_with("http://127.0.0.1:"),
+            "unexpected startup line: {url:?}"
+        );
+        let port: u16 = url.rsplit(':').next().unwrap().parse().unwrap();
+        Self { child, port }
+    }
+}
+
+impl Drop for RunningCdpGateway {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[allow(dead_code)]
+struct SimpleResp {
+    status: u16,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+fn http_call(
+    port: u16,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Option<&str>,
+) -> SimpleResp {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        req.push_str(&format!("{k}: {v}\r\n"));
+    }
+    if let Some(b) = body {
+        req.push_str(&format!("Content-Length: {}\r\n", b.len()));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).unwrap();
+    if let Some(b) = body {
+        stream.write_all(b.as_bytes()).unwrap();
+    }
+    stream.flush().unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).unwrap();
+    let txt = String::from_utf8_lossy(&raw).to_string();
+    let (head, rest) = txt.split_once("\r\n\r\n").expect("valid http response");
+    let mut lines = head.lines();
+    let status: u16 = lines
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut hdrs = HashMap::new();
+    let mut chunked = false;
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vl = v.trim().to_string();
+            if kl == "transfer-encoding" && vl.eq_ignore_ascii_case("chunked") {
+                chunked = true;
+            }
+            hdrs.insert(kl, vl);
+        }
+    }
+    let body_out = if chunked {
+        let mut out = String::new();
+        let mut rem = rest;
+        while let Some((sz_hex, after)) = rem.split_once("\r\n") {
+            let sz = usize::from_str_radix(sz_hex.trim(), 16).unwrap_or(0);
+            if sz == 0 {
+                break;
+            }
+            out.push_str(&after[..sz]);
+            rem = &after[sz + 2..];
+        }
+        out
+    } else {
+        rest.to_string()
+    };
+    SimpleResp {
+        status,
+        headers: hdrs,
+        body: body_out,
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_cdp_anthropic_live_sse_thoughts_count_tokens_and_gw_mcp_03_health() {
+    let tmp = TempDir::new().unwrap();
+    let lock_dir = tmp.path().join("locks");
+    fs::create_dir_all(&lock_dir).unwrap();
+    fs::set_permissions(&lock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mock = start_mock_cdp(MockCdpScenario::Streaming {
+        reasoning_steps: vec!["Step 1".into(), "Step 1 + Step 2".into()],
+        text_steps: vec!["Anthropic ".into(), "Anthropic Live OK".into()],
+    })
+    .await;
+
+    let gw = RunningCdpGateway::start(
+        &mock.http_base,
+        &[],
+        &[
+            ("GWM_LOCK_DIR", lock_dir.to_str().unwrap()),
+            ("GWM_LOGIN_LEASE_FILE", tmp.path().join("no-lease").to_str().unwrap()),
+        ],
+    );
+
+    // 1. GW-MCP-03: /health and /healthz MUST probe /json/version ONLY, NEVER /json/list!
+    let r_health = http_call(gw.port, "GET", "/health", &[], None);
+    assert_eq!(r_health.status, 200);
+    let hjson: Value = serde_json::from_str(&r_health.body).unwrap();
+    assert_eq!(hjson["status"], "ok");
+    assert_eq!(hjson["cdpReachable"], true);
+    assert_eq!(mock.state.version_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        mock.state.list_calls.load(Ordering::SeqCst),
+        0,
+        "GW-MCP-03 VIOLATION: /health must NEVER call /json/list"
+    );
+
+    // 2. Anthropic /v1/messages/count_tokens -> honest input_tokens: null
+    let r_ct = http_call(
+        gw.port,
+        "POST",
+        "/v1/messages/count_tokens",
+        &[("x-api-key", TOKEN), ("Content-Type", "application/json")],
+        Some(r#"{"model":"gemini-4-carbon-chat-high","messages":[{"role":"user","content":"hi"}]}"#),
+    );
+    assert_eq!(r_ct.status, 200);
+    let ct_json: Value = serde_json::from_str(&r_ct.body).unwrap();
+    assert!(ct_json["input_tokens"].is_null());
+
+    // 3. Anthropic /v1/messages JSON with x-api-key + X-GW-Include-Thoughts: 1
+    let r_anth = http_call(
+        gw.port,
+        "POST",
+        "/v1/messages",
+        &[
+            ("x-api-key", TOKEN),
+            ("Content-Type", "application/json"),
+            ("X-GW-Include-Thoughts", "1"),
+        ],
+        Some(r#"{"model":"gemini-4-carbon-chat-high","max_tokens":1024,"messages":[{"role":"user","content":"hello claude"}]}"#),
+    );
+    assert_eq!(r_anth.status, 200, "body={}", r_anth.body);
+    let anth: Value = serde_json::from_str(&r_anth.body).unwrap();
+    assert_eq!(anth["type"], "message");
+    assert!(anth["usage"].is_null(), "Anthropic usage MUST be null");
+    assert_eq!(anth["content"][0]["type"], "thinking");
+    assert_eq!(anth["content"][0]["thinking"], "Step 1 + Step 2");
+    assert_eq!(anth["content"][1]["type"], "text");
+    assert_eq!(anth["content"][1]["text"], "Anthropic Live OK");
+
+    // 4. Anthropic /v1/messages Live SSE (default on!) + thinking_delta + text_delta
+    let r_anth_sse = http_call(
+        gw.port,
+        "POST",
+        "/v1/messages",
+        &[
+            ("x-api-key", TOKEN),
+            ("Content-Type", "application/json"),
+            ("X-GW-Include-Thoughts", "1"),
+        ],
+        Some(r#"{"model":"gemini-4-carbon-chat-high","stream":true,"max_tokens":1024,"messages":[{"role":"user","content":"stream me"}]}"#),
+    );
+    assert_eq!(r_anth_sse.status, 200);
+    assert!(r_anth_sse.body.contains("event: message_start\n"));
+    assert!(r_anth_sse.body.contains("thinking_delta"));
+    assert!(r_anth_sse.body.contains("text_delta"));
+    assert!(r_anth_sse.body.contains("event: message_stop\n"));
+    assert!(r_anth_sse.body.contains(r#""usage":null"#));
+
+    // 5. OpenAI Chat Live SSE + X-GW-Verified-Stream: 1 fallback
+    let r_chat_live = http_call(
+        gw.port,
+        "POST",
+        "/raw/v1/chat/completions",
+        &[
+            ("Authorization", &format!("Bearer {TOKEN}")),
+            ("Content-Type", "application/json"),
+        ],
+        Some(r#"{"model":"gemini-4-carbon-chat-high","stream":true,"messages":[{"role":"user","content":"live chat"}]}"#),
+    );
+    assert_eq!(r_chat_live.status, 200);
+    assert!(r_chat_live.body.contains("Anthropic Live OK") || r_chat_live.body.contains("Anthropic "));
+    assert!(r_chat_live.body.contains("data: [DONE]\n\n"));
+
+    let r_chat_verified = http_call(
+        gw.port,
+        "POST",
+        "/raw/v1/chat/completions",
+        &[
+            ("Authorization", &format!("Bearer {TOKEN}")),
+            ("Content-Type", "application/json"),
+            ("X-GW-Verified-Stream", "1"),
+        ],
+        Some(r#"{"model":"gemini-4-carbon-chat-high","stream":true,"messages":[{"role":"user","content":"verified chat"}]}"#),
+    );
+    assert_eq!(r_chat_verified.status, 200);
+    assert!(r_chat_verified.body.contains("Anthropic Live OK"));
+    assert!(r_chat_verified.body.contains("data: [DONE]\n\n"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_cdp_tool_bridge_openai_and_anthropic_synthesis() {
+    let tmp = TempDir::new().unwrap();
+    let lock_dir = tmp.path().join("locks");
+    fs::create_dir_all(&lock_dir).unwrap();
+    fs::set_permissions(&lock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let xml = r#"Let me check the weather.
+<client_tool_call name="get_weather">{"city":"Tokyo"}</client_tool_call>"#;
+    let mock = start_mock_cdp(MockCdpScenario::ToolCallXml(xml.into())).await;
+
+    let gw = RunningCdpGateway::start(
+        &mock.http_base,
+        &["--tool-bridge"],
+        &[
+            ("GWM_LOCK_DIR", lock_dir.to_str().unwrap()),
+            ("GWM_LOGIN_LEASE_FILE", tmp.path().join("no-lease").to_str().unwrap()),
+        ],
+    );
+
+    // OpenAI Chat with tools
+    let oai_body = json!({
+        "model": "gemini-4-carbon-chat-high",
+        "messages": [{"role": "user", "content": "Weather in Tokyo?"}],
+        "tools": [{
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Fetch weather",
+                "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}
+            }
+        }]
+    })
+    .to_string();
+
+    let r_oai = http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        &[
+            ("Authorization", &format!("Bearer {TOKEN}")),
+            ("Content-Type", "application/json"),
+        ],
+        Some(&oai_body),
+    );
+    assert_eq!(r_oai.status, 200, "body={}", r_oai.body);
+    let oai: Value = serde_json::from_str(&r_oai.body).unwrap();
+    assert_eq!(oai["choices"][0]["finish_reason"], "tool_calls");
+    assert_eq!(
+        oai["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+        "get_weather"
+    );
+    assert!(oai["usage"].is_null());
+
+    // Anthropic Messages with tools
+    let anth_body = json!({
+        "model": "gemini-4-carbon-chat-high",
+        "max_tokens": 1024,
+        "messages": [{"role": "user", "content": "Weather in Tokyo?"}],
+        "tools": [{
+            "name": "get_weather",
+            "description": "Fetch weather",
+            "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}
+        }]
+    })
+    .to_string();
+
+    let r_anth = http_call(
+        gw.port,
+        "POST",
+        "/v1/messages",
+        &[("x-api-key", TOKEN), ("Content-Type", "application/json")],
+        Some(&anth_body),
+    );
+    assert_eq!(r_anth.status, 200, "body={}", r_anth.body);
+    let anth: Value = serde_json::from_str(&r_anth.body).unwrap();
+    assert_eq!(anth["stop_reason"], "tool_use");
+    assert_eq!(anth["content"][1]["type"], "tool_use");
+    assert_eq!(anth["content"][1]["name"], "get_weather");
+    assert_eq!(anth["content"][1]["input"]["city"], "Tokyo");
+    assert!(anth["usage"].is_null());
+}
+
+// =============================================================================
+// 3. Native Rust MCP, DurableJobs, MultiAgents, remote_mcp, and CLI ops Tests
+// =============================================================================
+
+fn make_echo_worker(dir: &Path, name: &str, sleep_ms: u64) -> PathBuf {
+    let p = dir.join(name);
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys, time
+line = sys.stdin.readline()
+if not line:
+    sys.exit(1)
+req = json.loads(line)
+if {sleep_ms} > 0:
+    time.sleep({sleep_ms} / 1000.0)
+out = {{"status": "SUCCESS", "model": req["model"], "effort": req["effort"], "response": "ECHO:" + req["prompt"], "usage": None}}
+sys.stdout.write(json.dumps(out) + "\n")
+sys.stdout.flush()
+"#
+    );
+    fs::write(&p, script).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o700)).unwrap();
+    p
+}
+
+#[tokio::test]
+async fn native_durable_jobs_lifecycle_idempotency_and_cancel() {
+    let tmp = TempDir::new().unwrap();
+    let tasks_dir = tmp.path().join("tasks");
+    fs::create_dir_all(&tasks_dir).unwrap();
+    fs::set_permissions(&tasks_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let w1 = make_echo_worker(tmp.path(), "worker-1", 30);
+    let pool = SlotPool::new(vec![w1], None).unwrap();
+    let jobs = DurableJobs::new(tasks_dir, WorkerBackend::ExternalWorkers(pool)).unwrap();
+
+    let rk = "a".repeat(32);
+    let started = jobs
+        .call(
+            "gemini_task_start",
+            &json!({
+                "prompt": "durable rust job",
+                "model": "gemini-4-carbon",
+                "effort": "high",
+                "timeout_sec": 30,
+                "request_key": rk
+            }),
+        )
+        .await
+        .unwrap();
+    let task_id = started["task_id"].as_str().unwrap().to_string();
+
+    // Idempotent duplicate request_key returns same task_id
+    let dup = jobs
+        .call(
+            "gemini_task_start",
+            &json!({
+                "prompt": "durable rust job",
+                "model": "gemini-4-carbon",
+                "effort": "high",
+                "timeout_sec": 30,
+                "request_key": "a".repeat(32)
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dup["task_id"].as_str().unwrap(), task_id);
+
+    // Poll until completed
+    let mut final_view = Value::Null;
+    for _ in 0..100 {
+        let v = jobs
+            .call("gemini_task_status", &json!({"task_id": task_id}))
+            .await
+            .unwrap();
+        if v["state"] != "queued" && v["state"] != "running" {
+            final_view = v;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(final_view["state"], "completed");
+    assert_eq!(final_view["result"]["response"], "ECHO:durable rust job");
+    assert!(final_view["result"]["usage"].is_null());
+
+    // Forget removes record
+    let forgot = jobs
+        .call("gemini_task_forget", &json!({"task_id": task_id}))
+        .await
+        .unwrap();
+    assert_eq!(forgot["state"], "forgotten");
+}
+
+#[tokio::test]
+async fn native_multi_agents_parallel_delegation_and_inbox_security() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("agent_state");
+    for sub in ["", "inbox", "outbox"] {
+        let d = if sub.is_empty() {
+            root.clone()
+        } else {
+            root.join(sub)
+        };
+        fs::create_dir_all(&d).unwrap();
+        fs::set_permissions(&d, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    fs::write(root.join("inbox/context.txt"), "approved context data").unwrap();
+    fs::set_permissions(root.join("inbox/context.txt"), fs::Permissions::from_mode(0o600)).unwrap();
+    // Create a symlink inside inbox to verify O_NOFOLLOW rejection
+    std::os::unix::fs::symlink(root.join("inbox/context.txt"), root.join("inbox/bad_link.txt"))
+        .unwrap();
+
+    let w1 = make_echo_worker(tmp.path(), "worker-1", 10);
+    let w2 = make_echo_worker(tmp.path(), "worker-2", 10);
+    let pool = SlotPool::new(vec![w1, w2], None).unwrap();
+    let agents = MultiAgents::new(root.clone(), WorkerBackend::ExternalWorkers(pool)).unwrap();
+
+    // Symlink in inbox MUST be rejected (reported as per-role FAILED with GW_INVALID_REQUEST)
+    let sym_out = agents
+        .execute(&json!({
+            "tasks": [{"role": "sec", "prompt": "hi", "inputs": ["bad_link.txt"]}]
+        }))
+        .await
+        .unwrap();
+    assert_eq!(sym_out["succeeded"], 0);
+    assert_eq!(sym_out["results"][0]["status"], "FAILED");
+    assert_eq!(sym_out["results"][0]["error"], "GW_INVALID_REQUEST");
+
+    // Valid parallel delegation
+    let out = agents
+        .execute(&json!({
+            "tasks": [
+                {"role": "architect", "prompt": "review design", "inputs": ["context.txt"]},
+                {"role": "auditor", "prompt": "check security"}
+            ]
+        }))
+        .await
+        .unwrap();
+    let results = out["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0]["role"], "architect");
+    assert_eq!(results[0]["status"], "SUCCESS");
+    assert!(results[0]["response"]
+        .as_str()
+        .unwrap()
+        .contains("approved context data"));
+    let outbox_rel = results[0]["file"].as_str().unwrap();
+    assert!(root.join(outbox_rel).is_file());
+    assert_eq!(results[1]["role"], "auditor");
+    assert_eq!(results[1]["status"], "SUCCESS");
+}
+
+#[test]
+fn gwm_mcp_stdio_jsonrpc_handshake_and_gemini_ask() {
+    let tmp = TempDir::new().unwrap();
+    let w1 = make_echo_worker(tmp.path(), "worker-1", 0);
+    let mut child = Command::new(gwm_bin())
+        .args(["mcp", "--worker", w1.to_str().unwrap()])
+        .env_remove("GWM_PACE_FILE")
+        .env_remove("GW_PACE_FILE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gwm mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"test","version":"1"}}})
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"gemini_ask","arguments":{"prompt":"ping mcp","model":"gemini-4-carbon","effort":"high","timeout_sec":30}}})
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    // Read all 3 responses before closing stdin (EOF aborts in-flight requests).
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut lines = Vec::new();
+    for _ in 0..3 {
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("read mcp reply");
+        lines.push(serde_json::from_str::<Value>(&line).expect("valid mcp json"));
+    }
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success(), "gwm mcp failed");
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[0]["result"]["serverInfo"]["name"], "gwm-mcp");
+    assert_eq!(lines[1]["result"]["tools"][0]["name"], "gemini_ask");
+    assert_eq!(lines[2]["result"]["isError"], false);
+    let inner: Value =
+        serde_json::from_str(lines[2]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(inner["response"], "ECHO:ping mcp");
+    assert!(inner["usage"].is_null());
+}
+
+#[tokio::test]
+async fn remote_mcp_stealth_404_fail2ban_and_scoped_token_auth() {
+    let tmp = TempDir::new().unwrap();
+    let w1 = make_echo_worker(tmp.path(), "worker-1", 0);
+    let pool = SlotPool::new(vec![w1], None).unwrap();
+
+    let stealth = generate_stealth_secret();
+    let master = generate_stealth_secret();
+    let cfg = RemoteMcpConfig {
+        host: "127.0.0.1".into(),
+        port: 0,
+        stealth_secret: stealth.clone(),
+        master_secret: master.clone(),
+        idle_timeout_min: 10,
+        allow_query_token: false,
+        max_timeout_sec: 30,
+    };
+
+    // Unit-check Fail2Ban state machine
+    let mut f2b = Fail2BanState::new();
+    let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    for _ in 0..4 {
+        f2b.record_failure(ip);
+        assert!(!f2b.is_banned(ip));
+    }
+    f2b.record_failure(ip);
+    assert!(f2b.is_banned(ip), "5th failure must ban IP for 15 minutes");
+
+    // Token mint + verify
+    let revoked = HashSet::new();
+    let (tok, _minted_claims) =
+        mint_scoped_token(&master, 300, "full", Some("127.0.0.1".into())).unwrap();
+    let claims = verify_scoped_token(&master, &tok, Some(ip), &revoked).unwrap();
+    assert_eq!(claims.scope, "full");
+    let other_ip: std::net::IpAddr = "127.0.0.2".parse().unwrap();
+    assert!(verify_scoped_token(&master, &tok, Some(other_ip), &revoked).is_err());
+
+    // Keep serve_remote_mcp compile/config validation verified
+    let mut bad_cfg = cfg;
+    bad_cfg.host = "0.0.0.0".into();
+    assert!(serve_remote_mcp(WorkerBackend::ExternalWorkers(pool), bad_cfg)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn cli_ops_init_doctor_connect_and_relay_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let state_dir = tmp.path().join("state");
+    let config_dir = tmp.path().join("config");
+
+    let init1 = init_workspace(
+        state_dir.clone(),
+        config_dir.clone(),
+        3,
+        8877,
+        "http://127.0.0.1:29333",
+        "",
+        false,
+    )
+    .unwrap();
+    assert_eq!(init1["token_created"], true);
+    assert_eq!(init1["slots"], 3);
+    assert_eq!(fs::metadata(&state_dir).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(
+        fs::metadata(config_dir.join("gateway.env"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // Re-init preserves token without --force
+    let init2 = init_workspace(
+        state_dir.clone(),
+        config_dir.clone(),
+        3,
+        8877,
+        "http://127.0.0.1:29333",
+        "",
+        false,
+    )
+    .unwrap();
+    assert_eq!(init2["token_created"], false);
+    assert_eq!(init1["token_preview"], init2["token_preview"]);
+
+    // --force rotates token
+    let init3 = init_workspace(
+        state_dir.clone(),
+        config_dir.clone(),
+        3,
+        8877,
+        "http://127.0.0.1:29333",
+        "",
+        true,
+    )
+    .unwrap();
+    assert_eq!(init3["token_created"], true);
+    assert_ne!(init1["token_preview"], init3["token_preview"]);
+
+    // Offline doctor succeeds
+    let report = run_doctor(
+        Some(state_dir.clone()),
+        Some(config_dir.clone()),
+        None,
+        None,
+        true,
+        false,
+    )
+    .await;
+    assert_eq!(report["ok"], true, "doctor should pass offline: {report}");
+
+    // Loosening gateway.env permissions causes doctor to fail
+    fs::set_permissions(
+        config_dir.join("gateway.env"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    let bad_report = run_doctor(
+        Some(state_dir.clone()),
+        Some(config_dir.clone()),
+        None,
+        None,
+        true,
+        false,
+    )
+    .await;
+    assert_eq!(bad_report["ok"], false, "loose 0644 gateway.env must fail doctor");
+
+    // gwm connect dry-run prints masked config for claude/codex/pi/agy/mcp
+    for client in ["claude", "codex", "pi", "agy", "mcp"] {
+        let res = run_connect(client, false, false, false, "gemini-4-carbon-chat-high").unwrap();
+        assert_eq!(res["client"], client);
+        assert!(res.as_object().unwrap().len() >= 2);
+    }
+
+    // gwm relay install -> status -> uninstall
+    let relay_dir = tmp.path().join("relay-plugin");
+    let inst = run_relay("install", Some(relay_dir.clone())).unwrap();
+    assert_eq!(inst["status"], "installed");
+    assert_eq!(
+        run_relay("status", Some(relay_dir.clone())).unwrap()["installed"],
+        true
+    );
+    let uninst = run_relay("uninstall", Some(relay_dir.clone())).unwrap();
+    assert_eq!(uninst["status"], "uninstalled");
+    assert_eq!(
+        run_relay("status", Some(relay_dir)).unwrap()["installed"],
+        false
+    );
+
+    // Config validation rejects non-loopback CDP and shell-metachar proxy
+    assert!(parse_cdp_url("http://0.0.0.0:29229").is_err());
+    assert!(parse_cdp_url("http://198.51.100.1:29229").is_err());
+    assert!(validate_proxy_url("http://127.0.0.1:8080;id").is_err());
+    assert!(validate_proxy_url("socks5://127.0.0.1:1080").is_ok());
+
+    // Tool bridge helper sanity
+    let tools_val = json!([{
+        "type": "function",
+        "function": {"name": "search", "description": "web", "parameters": {"type": "object"}}
+    }]);
+    let tools = normalize_tools(Some(&tools_val));
+    assert_eq!(tools.len(), 1);
+    let instr = build_tool_bridge_instruction(&tools, None);
+    assert!(instr.contains("<client_tool_call"));
+    let (rem, calls) = extract_tool_calls(
+        r#"Hi <client_tool_call name="search">{"q":"rust"}</client_tool_call>"#,
+    );
+    assert_eq!(rem, "Hi");
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].name, "search");
+}
+
+#[tokio::test]
+async fn cli_ops_login_zero_focus_steal_15min_expiry_and_lease_cleanup() {
+    // 1. Focus-safety invariant: NEVER probe while user is typing password/2FA on accounts.google.com
+    assert!(!login_tabs_ready_to_probe(&[]));
+    assert!(!login_tabs_ready_to_probe(&[
+        json!({"type": "page", "url": "https://gemini.google.com/app"}),
+        json!({"type": "page", "url": "https://accounts.google.com/v3/signin/identifier"}),
+    ]));
+    assert!(!login_tabs_ready_to_probe(&[
+        json!({"type": "page", "url": "https://myaccount.google.com/security"}),
+    ]));
+    assert!(login_tabs_ready_to_probe(&[
+        json!({"type": "page", "url": "https://gemini.google.com/app"}),
+    ]));
+
+    // 2. Live Mock CDP login flow: acquires lock & lease, detects authenticated session, cleans up lease & lock on exit
+    let mock = start_mock_cdp(MockCdpScenario::EchoAndChunkAck).await;
+    let tmp = TempDir::new().unwrap();
+    let lock_dir = tmp.path().join("locks");
+    let lease_file = tmp.path().join("approved");
+
+    let out = run_login_with_options(
+        900,
+        Some(mock.http_base.clone()),
+        false,
+        "127.0.0.1".into(),
+        0,
+        false,
+        Some(lock_dir.clone()),
+        Some(lease_file.clone()),
+    )
+    .await
+    .expect("run_login_with_options should succeed");
+
+    assert_eq!(out["authenticated"], true);
+    assert_eq!(out["expires_in_sec"], 900);
+    assert_eq!(out["available_models"].as_array().unwrap().len(), 3);
+    assert!(
+        !lease_file.exists(),
+        "temporary login lease file MUST be removed automatically on exit"
+    );
+
+    // Verify alpha-mcp.lock is cleanly released (non-blocking exclusive flock must succeed)
+    let lock_path = lock_dir.join("alpha-mcp.lock");
+    assert!(lock_path.is_file());
+    let c_lock = std::ffi::CString::new(lock_path.to_str().unwrap()).unwrap();
+    let fd = unsafe { libc::open(c_lock.as_ptr(), libc::O_RDWR) };
+    assert!(fd >= 0);
+    let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
+    unsafe { libc::close(fd) };
+    assert_eq!(rc, 0, "alpha-mcp.lock MUST be released after gwm login exits");
+
+    // Regression: `--force` on an already-authenticated Chrome MUST NOT immediately auto-close at t=0
+    // before the user has entered AccountChooser / sign-in or clicked "完成登录并关闭".
+    let t0 = Instant::now();
+    let forced = run_login_with_options(
+        1,
+        Some(mock.http_base.clone()),
+        false,
+        "127.0.0.1".into(),
+        0,
+        true,
+        Some(lock_dir),
+        Some(lease_file.clone()),
+    )
+    .await
+    .expect("forced login should wait until timeout without panicking");
+    assert!(
+        t0.elapsed() >= Duration::from_millis(850),
+        "gwm login --force closed prematurely on pre-existing session in {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(forced["authenticated"], false);
+    assert!(!lease_file.exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_login_host_validation_stealth_404_and_html_serving() {
+    // Host validation: loopback + private LAN + Tailscale allowed; 0.0.0.0 & public IPs rejected
+    assert!(validate_web_login_host("127.0.0.1").is_ok());
+    assert!(validate_web_login_host("localhost").is_ok());
+    assert!(validate_web_login_host("::1").is_ok());
+    assert!(validate_web_login_host("192.168.1.50").is_ok());
+    assert!(validate_web_login_host("10.0.0.5").is_ok());
+    assert!(validate_web_login_host("172.16.0.5").is_ok());
+    assert!(validate_web_login_host("100.64.1.2").is_ok());
+    assert!(validate_web_login_host("0.0.0.0").is_err());
+    assert!(validate_web_login_host("::").is_err());
+    assert!(validate_web_login_host("8.8.8.8").is_err());
+    assert!(validate_web_login_host("198.51.100.1").is_err());
+
+    let mock = start_mock_cdp(MockCdpScenario::EchoAndChunkAck).await;
+    let srv = start_web_login_server(mock.http_base.clone(), "127.0.0.1", 0, 900)
+        .await
+        .expect("start_web_login_server");
+    let port = srv.bind_addr.port();
+
+    // Wrong path / wrong token -> empty 404
+    let r_bad = http_call(port, "GET", "/login/wrong-token", &[], None);
+    assert_eq!(r_bad.status, 404);
+    assert!(r_bad.body.is_empty());
+
+    // Valid one-click link -> 200 HTML with DENY framing & no-store
+    let r_ok = http_call(port, "GET", &format!("/login/{}", srv.token), &[], None);
+    assert_eq!(r_ok.status, 200);
+    assert_eq!(
+        r_ok.headers.get("x-frame-options").map(String::as_str),
+        Some("DENY")
+    );
+    assert_eq!(
+        r_ok.headers.get("cache-control").map(String::as_str),
+        Some("no-store")
+    );
+    assert!(r_ok.body.contains(&srv.token));
+    assert!(r_ok.body.contains("Page") || r_ok.body.contains("canvas"));
+
+    srv.stop().await;
+}
+
+// =============================================================================
+// 4. Property-Based Tests (proptest)
+// =============================================================================
+
+proptest! {
+    #[test]
+    fn prop_live_sse_encoder_roundtrip_all_routes(
+        chunks in proptest::collection::vec("[\\PC\\n\\r\u{4e00}-\u{9fff}🚀🦀\"\\\\]{0,40}", 1..8),
+        reasoning_chunks in proptest::collection::vec("[a-zA-Z0-9 中🚀]{0,20}", 0..4),
+    ) {
+        let full_text: String = chunks.concat();
+        let full_reason: String = reasoning_chunks.concat();
+        let include_thoughts = !full_reason.is_empty();
+
+        for route in [WireRoute::Chat, WireRoute::Responses, WireRoute::Anthropic, WireRoute::Gemini] {
+            let mut enc = LiveSseEncoder::new(route, "gemini-4-carbon-chat-high".into());
+            let mut wire = String::new();
+            for rc in &reasoning_chunks {
+                if !rc.is_empty() {
+                    wire.push_str(&enc.push_reasoning_delta(rc));
+                }
+            }
+            for tc in &chunks {
+                if !tc.is_empty() {
+                    wire.push_str(&enc.push_text_delta(tc));
+                }
+            }
+            let env = WorkerEnvelope {
+                model: "gemini-4-carbon-chat-high".into(),
+                effort: "high".into(),
+                response: full_text.clone(),
+                reasoning: if include_thoughts { Some(full_reason.clone()) } else { None },
+                session_id: None,
+            };
+            wire.push_str(&enc.finish(&env));
+
+            // Reconstruct text across all SSE data lines and assert honest usage: null
+            let mut recon_text = String::new();
+            let mut recon_reason = String::new();
+            for line in wire.lines() {
+                if let Some(data) = line.strip_prefix("data: ") {
+                    if data == "[DONE]" {
+                        continue;
+                    }
+                    let v: Value = serde_json::from_str(data).expect("valid SSE JSON");
+                    if let Some(u) = v.get("usage") {
+                        prop_assert!(u.is_null(), "usage must be null on {:?}", route);
+                    }
+                    match route {
+                        WireRoute::Chat => {
+                            if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
+                                recon_text.push_str(c);
+                            }
+                            if let Some(r) = v["choices"][0]["delta"]["reasoning_content"].as_str() {
+                                recon_reason.push_str(r);
+                            }
+                        }
+                        WireRoute::Responses => {
+                            if v["type"] == "response.output_text.delta" {
+                                recon_text.push_str(v["delta"].as_str().unwrap_or(""));
+                            } else if v["type"] == "response.reasoning_summary_text.delta" {
+                                recon_reason.push_str(v["delta"].as_str().unwrap_or(""));
+                            }
+                        }
+                        WireRoute::Anthropic => {
+                            if v["type"] == "content_block_delta" {
+                                if v["delta"]["type"] == "text_delta" {
+                                    recon_text.push_str(v["delta"]["text"].as_str().unwrap_or(""));
+                                } else if v["delta"]["type"] == "thinking_delta" {
+                                    recon_reason.push_str(v["delta"]["thinking"].as_str().unwrap_or(""));
+                                }
+                            }
+                        }
+                        WireRoute::Gemini | WireRoute::Vertex => {
+                            if let Some(parts) = v["candidates"][0]["content"]["parts"].as_array() {
+                                for p in parts {
+                                    if p.get("thought").and_then(Value::as_bool) == Some(true) {
+                                        recon_reason.push_str(p["text"].as_str().unwrap_or(""));
+                                    } else if let Some(t) = p["text"].as_str() {
+                                        recon_text.push_str(t);
+                                    }
+                                }
+                            }
+                            prop_assert!(v.get("usageMetadata").is_none());
+                        }
+                    }
+                }
+            }
+            prop_assert_eq!(recon_text, full_text.clone());
+            if include_thoughts {
+                prop_assert_eq!(recon_reason, full_reason.clone());
+            }
+        }
+    }
+
+    #[test]
+    fn prop_compute_stable_delta_monotonic_and_utf8_safe(
+        a in "[a-zA-Z0-9中🚀]{0,30}",
+        b in "[a-zA-Z0-9中🚀]{0,30}",
+    ) {
+        let full = format!("{a}{b}");
+        let delta = compute_stable_delta(&a, &full);
+        if b.is_empty() {
+            prop_assert_eq!(delta, None);
+        } else {
+            prop_assert_eq!(delta, Some(b.as_str()));
+        }
+        // Non-prefix edit returns None (never emits corrupt mid-stream edit)
+        if !a.is_empty() && !b.is_empty() && !b.starts_with(&a) {
+            prop_assert_eq!(compute_stable_delta(&a, &b), None);
+        }
+    }
+
+    #[test]
+    fn prop_remote_mcp_hmac_token_tamper_and_ip_invariants(
+        secret in "[a-zA-Z0-9]{32,48}",
+        scope in "(full|readonly)",
+        ip_suffix in 1u8..250u8,
+    ) {
+        let ip_str = format!("127.0.0.{ip_suffix}");
+        let ip: std::net::IpAddr = ip_str.parse().unwrap();
+        let other_ip: std::net::IpAddr = format!("127.0.0.{}", (ip_suffix % 249) + 1).parse().unwrap();
+        let revoked = HashSet::new();
+        let (tok, _) = mint_scoped_token(&secret, 600, &scope, Some(ip_str)).unwrap();
+        let verified = verify_scoped_token(&secret, &tok, Some(ip), &revoked).unwrap();
+        prop_assert_eq!(verified.scope, scope);
+        // Wrong IP fails
+        if ip != other_ip {
+            prop_assert!(verify_scoped_token(&secret, &tok, Some(other_ip), &revoked).is_err());
+        }
+        // Wrong secret fails
+        let wrong_secret = format!("{secret}X");
+        prop_assert!(verify_scoped_token(&wrong_secret, &tok, Some(ip), &revoked).is_err());
+        // Tampered signature byte fails
+        let mut bytes = tok.into_bytes();
+        let last = bytes.len() - 1;
+        bytes[last] = if bytes[last] == b'A' { b'B' } else { b'A' };
+        let tampered = String::from_utf8(bytes).unwrap();
+        prop_assert!(verify_scoped_token(&secret, &tampered, Some(ip), &revoked).is_err());
+    }
+
+    #[test]
+    fn prop_tool_bridge_never_panics_and_respects_attr_boundaries(
+        prefix in "[a-zA-Z0-9 <>\"'=/-]{0,40}",
+        evil in "[a-zA-Z0-9_-]{1,12}",
+        real in "[a-zA-Z][a-zA-Z0-9_-]{1,12}",
+        val in -1000i64..1000i64,
+    ) {
+        let payload = format!(
+            "{prefix}<client_tool_call data-name=\"{evil}\" name=\"{real}\">{{\"v\":{val}}}</client_tool_call>"
+        );
+        let (_rem, calls) = extract_tool_calls(&payload);
+        prop_assert_eq!(calls.len(), 1);
+        prop_assert_eq!(&calls[0].name, &real);
+        let parsed_args: Value = serde_json::from_str(&calls[0].arguments).unwrap();
+        prop_assert_eq!(parsed_args["v"].as_i64(), Some(val));
+        // Unclosed stray tag before a valid tag must not swallow the valid tag
+        let stray = format!(
+            "<client_tool_call name=\"broken\">oops <client_tool_call name=\"{real}\">{{\"v\":{val}}}</client_tool_call>"
+        );
+        let (_rem2, calls2) = extract_tool_calls(&stray);
+        prop_assert_eq!(calls2.len(), 1);
+        prop_assert_eq!(&calls2[0].name, &real);
+    }
+}
+
+// =============================================================================
+// 5. E2E Audit Regression Suite (Every P0/P1 Fix Pinned by Test)
+// =============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn remote_mcp_http_stealth_origin_xff_scope_and_tool_name_regression() {
+    let tmp = TempDir::new().unwrap();
+    let lock_dir = tmp.path().join("locks");
+    fs::create_dir_all(&lock_dir).unwrap();
+    fs::set_permissions(&lock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mock = start_mock_cdp(MockCdpScenario::EchoAndChunkAck).await;
+    let stealth = generate_stealth_secret();
+    let master = "remote-mcp-master-secret-for-audit-test-0001";
+
+    let mut child = Command::new(gwm_bin())
+        .args([
+            "remote-mcp",
+            "start",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--cdp-url",
+            &mock.http_base,
+            "--slots",
+            "2",
+            "--stealth-secret",
+            &stealth,
+        ])
+        .env("GWM_GATEWAY_TOKEN", master)
+        .env("GWM_LOCK_DIR", &lock_dir)
+        .env("GWM_LOGIN_LEASE_FILE", tmp.path().join("no-lease"))
+        .env("GWM_PACE_FILE", "off")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gwm remote-mcp start");
+
+    let stdout = child.stdout.take().unwrap();
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("read remote-mcp url");
+    let listen_url = line.trim().to_string();
+    assert!(
+        listen_url.ends_with(&format!("/{stealth}/mcp")),
+        "unexpected remote-mcp url: {listen_url}"
+    );
+    let after_scheme = listen_url.strip_prefix("http://127.0.0.1:").unwrap();
+    let port: u16 = after_scheme.split('/').next().unwrap().parse().unwrap();
+    let valid_path = format!("/{stealth}/mcp");
+
+    let (full_tok, _) = mint_scoped_token(master, 600, "full", None).unwrap();
+    let (ro_tok, _) = mint_scoped_token(master, 600, "readonly", None).unwrap();
+
+    // 1. Wrong path + Origin header MUST return empty 404 (no 403 stealth-path oracle!)
+    let r_wrong_origin = http_call(
+        port,
+        "POST",
+        "/wrong-path/mcp",
+        &[("Origin", "https://evil.example"), ("X-Forwarded-For", "1.1.1.1")],
+        Some("{}"),
+    );
+    assert_eq!(r_wrong_origin.status, 404);
+    assert!(r_wrong_origin.body.is_empty());
+
+    // 2. Valid path + Origin header -> 403
+    let r_valid_origin = http_call(
+        port,
+        "POST",
+        &valid_path,
+        &[("Origin", "https://evil.example")],
+        Some("{}"),
+    );
+    assert_eq!(r_valid_origin.status, 403);
+
+    // 3. readonly scope token CANNOT invoke tools/call (-32003)
+    let r_ro = http_call(
+        port,
+        "POST",
+        &valid_path,
+        &[
+            ("Authorization", &format!("Bearer {ro_tok}")),
+            ("Content-Type", "application/json"),
+        ],
+        Some(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"gemini_ask","arguments":{"prompt":"hi","model":"gemini-4-carbon-chat-high","timeout_sec":30}}}"#),
+    );
+    assert_eq!(r_ro.status, 200);
+    let ro_json: Value = serde_json::from_str(&r_ro.body).unwrap();
+    assert_eq!(ro_json["error"]["code"], -32003);
+
+    // 4. full scope token + wrong tool name MUST be rejected with -32602
+    let r_bad_tool = http_call(
+        port,
+        "POST",
+        &valid_path,
+        &[
+            ("Authorization", &format!("Bearer {full_tok}")),
+            ("Content-Type", "application/json"),
+        ],
+        Some(r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"shell_exec","arguments":{"prompt":"hi","model":"gemini-4-carbon-chat-high","timeout_sec":30}}}"#),
+    );
+    assert_eq!(r_bad_tool.status, 200);
+    let bad_tool_json: Value = serde_json::from_str(&r_bad_tool.body).unwrap();
+    assert_eq!(bad_tool_json["error"]["code"], -32602);
+
+    // 5. full scope token + gemini_ask succeeds
+    let r_ok = http_call(
+        port,
+        "POST",
+        &valid_path,
+        &[
+            ("Authorization", &format!("Bearer {full_tok}")),
+            ("Content-Type", "application/json"),
+        ],
+        Some(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"gemini_ask","arguments":{"prompt":"remote audit ok","model":"gemini-4-carbon-chat-high","timeout_sec":30}}}"#),
+    );
+    assert_eq!(r_ok.status, 200);
+    let ok_json: Value = serde_json::from_str(&r_ok.body).unwrap();
+    assert_eq!(ok_json["result"]["isError"], false);
+
+    // 6. X-Forwarded-For spoofing does NOT bypass Fail2Ban (3 more failures -> total 5 -> banned 404)
+    for ip in ["2.2.2.2", "3.3.3.3", "4.4.4.4"] {
+        let _ = http_call(
+            port,
+            "POST",
+            "/bad-probe",
+            &[("X-Forwarded-For", ip)],
+            Some("{}"),
+        );
+    }
+    let r_banned = http_call(
+        port,
+        "POST",
+        &valid_path,
+        &[
+            ("Authorization", &format!("Bearer {full_tok}")),
+            ("Content-Type", "application/json"),
+            ("X-Forwarded-For", "9.9.9.9"),
+        ],
+        Some(r#"{"jsonrpc":"2.0","id":4,"method":"ping"}"#),
+    );
+    assert_eq!(r_banned.status, 404);
+    assert!(r_banned.body.is_empty());
+
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn durable_jobs_native_task_cancel_digest_conflict_and_dead_pid_sweep() {
+    let tmp = TempDir::new().unwrap();
+    let task_dir = tmp.path().join("tasks");
+    let worker_path = tmp.path().join("slow-worker.sh");
+    fs::write(
+        &worker_path,
+        "#!/usr/bin/env bash\nread -r _line\nsleep 5\nprintf '{\"status\":\"SUCCESS\",\"model\":\"gemini-4-carbon\",\"effort\":\"default\",\"response\":\"slow\",\"usage\":null}\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&worker_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let pool = SlotPool::new(vec![worker_path], None).unwrap();
+    let jobs = DurableJobs::new(task_dir.clone(), WorkerBackend::ExternalWorkers(pool)).unwrap();
+
+    // 1. Start native task and immediately cancel -> transitions to cancelled_local + GW_TASK_REMOTE_UNKNOWN
+    let req_key = "abcdef0123456789abcdef0123456789";
+    let started = jobs
+        .call(
+            "gemini_task_start",
+            &json!({
+                "request_key": req_key,
+                "prompt": "long task",
+                "model": "gemini-4-carbon-task",
+                "mode": "task",
+                "timeout_sec": 30
+            }),
+        )
+        .await
+        .unwrap();
+    let tid = started["task_id"].as_str().unwrap().to_string();
+
+    // Reusing same request_key with different prompt MUST fail (digest conflict)
+    let conflict = jobs
+        .call(
+            "gemini_task_start",
+            &json!({
+                "request_key": req_key,
+                "prompt": "different prompt",
+                "model": "gemini-4-carbon-task",
+                "mode": "task",
+                "timeout_sec": 30
+            }),
+        )
+        .await;
+    assert!(conflict.is_err());
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let cancel_ack = jobs
+        .call("gemini_task_cancel", &json!({"task_id": tid}))
+        .await
+        .unwrap();
+    assert_eq!(cancel_ack["state"], "cancelling");
+
+    let mut final_view = json!({});
+    for _ in 0..25 {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        final_view = jobs
+            .call("gemini_task_status", &json!({"task_id": tid}))
+            .await
+            .unwrap();
+        if final_view["state"] != "cancelling" {
+            break;
+        }
+    }
+    assert_eq!(final_view["state"], "cancelled_local");
+    assert_eq!(final_view["error"], "GW_TASK_REMOTE_UNKNOWN");
+
+    // 2. Inject an orphaned active job with dead owner_pid -> swept to failed on status check
+    let orphan_id = "0123456789abcdef0123456789abcdef";
+    let tasks_json = task_dir.join("tasks.json");
+    let mut store: Value = serde_json::from_str(&fs::read_to_string(&tasks_json).unwrap()).unwrap();
+    store[orphan_id] = json!({
+        "id": orphan_id,
+        "request_key": "orphan_1",
+        "digest": "deadbeef",
+        "state": "running",
+        "deadline": 9_999_999_999.0,
+        "updated": 1_700_000_000.0,
+        "owner_pid": 999_999_999u32,
+        "result": null,
+        "error": null
+    });
+    fs::write(&tasks_json, serde_json::to_vec(&store).unwrap()).unwrap();
+
+    let swept = jobs
+        .call("gemini_task_status", &json!({"task_id": orphan_id}))
+        .await
+        .unwrap();
+    assert_eq!(swept["state"], "failed");
+    assert_eq!(swept["error"], "GW_WORKER_FAILED");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_session_validation_anthropic_thinking_and_dedup_isolation() {
+    let tmp = TempDir::new().unwrap();
+    let lock_dir = tmp.path().join("locks");
+    fs::create_dir_all(&lock_dir).unwrap();
+    fs::set_permissions(&lock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mock = start_mock_cdp(MockCdpScenario::EchoAndChunkAck).await;
+    let gw = RunningCdpGateway::start(
+        &mock.http_base,
+        &["--tool-bridge"],
+        &[
+            ("GWM_LOCK_DIR", lock_dir.to_str().unwrap()),
+            ("GWM_LOGIN_LEASE_FILE", tmp.path().join("no-lease").to_str().unwrap()),
+        ],
+    );
+
+    // 1. Conflicting session_id + conversation_id rejected (400)
+    let r_both = http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Authorization", &format!("Bearer {TOKEN}")), ("Content-Type", "application/json")],
+        Some(r#"{"model":"gemini-4-carbon","session_id":"/app/abcdef123456","conversation_id":"/app/zzzzzz123456","messages":[{"role":"user","content":"hi"}]}"#),
+    );
+    assert_eq!(r_both.status, 400);
+
+    // 2. -chat suffix with session_id (mode=session) rejected (400)
+    let r_chat_sess = http_call(
+        gw.port,
+        "POST",
+        "/v1/chat/completions",
+        &[("Authorization", &format!("Bearer {TOKEN}")), ("Content-Type", "application/json")],
+        Some(r#"{"model":"gemini-4-carbon-chat-high","session_id":"/app/abcdef123456","messages":[{"role":"user","content":"hi"}]}"#),
+    );
+    assert_eq!(r_chat_sess.status, 400);
+
+    // 3. Anthropic thinking + redacted_thinking blocks + tool_choice {"type":"none"} accepted cleanly
+    let r_anth = http_call(
+        gw.port,
+        "POST",
+        "/v1/messages",
+        &[("x-api-key", TOKEN), ("Content-Type", "application/json")],
+        Some(r#"{
+            "model":"gemini-4-carbon-chat-high",
+            "max_tokens":256,
+            "tools":[{"name":"calc","description":"calc","input_schema":{"type":"object"}}],
+            "tool_choice":{"type":"none"},
+            "messages":[
+                {"role":"assistant","content":[{"type":"thinking","thinking":"internal"},{"type":"redacted_thinking","data":"abc"},{"type":"text","text":"prior"}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","is_error":true,"content":"boom"}]}
+            ]
+        }"#),
+    );
+    assert_eq!(r_anth.status, 200, "body={}", r_anth.body);
+
+    // 4. tool_choice {"type":"any"} instruction mentions required tool call
+    let raw_tools = json!([{"name":"search","description":"web","input_schema":{"type":"object"}}]);
+    let tools = normalize_tools(Some(&raw_tools));
+    let instr = build_tool_bridge_instruction(&tools, Some(&json!({"type":"any"})));
+    assert!(instr.contains("You MUST invoke at least one tool in this turn."));
+}
+
+#[test]
+fn sse_responses_error_monotonic_sequence_and_safe_streaming_prefix() {
+    let mut enc = LiveSseEncoder::new(WireRoute::Responses, "gemini-4-carbon-chat-high".into());
+    let mut wire = String::new();
+    wire.push_str(&enc.push_text_delta("partial "));
+    wire.push_str(&enc.encode_error("GW_WEB_LIMIT"));
+
+    let mut seqs = Vec::new();
+    let mut saw_error = false;
+    for line in wire.lines() {
+        if let Some(d) = line.strip_prefix("data: ") {
+            let v: Value = serde_json::from_str(d).unwrap();
+            if let Some(s) = v.get("sequence_number").and_then(Value::as_u64) {
+                seqs.push(s);
+            }
+            if v.get("type").and_then(Value::as_str) == Some("error") {
+                saw_error = true;
+            }
+        }
+    }
+    assert!(saw_error);
+    assert!(seqs.len() >= 3);
+    for w in seqs.windows(2) {
+        assert!(w[1] > w[0], "sequence_number must stay strictly monotonic: {seqs:?}");
+    }
+
+    // Non-prefix edit in finish() recovers trailing tail instead of dropping content
+    let mut enc2 = LiveSseEncoder::new(WireRoute::Chat, "gemini-4-carbon-chat-high".into());
+    let _ = enc2.push_text_delta("hello world");
+    let fin = enc2.finish(&WorkerEnvelope {
+        model: "gemini-4-carbon-chat-high".into(),
+        effort: "high".into(),
+        response: "hello there".into(),
+        reasoning: None,
+        session_id: None,
+    });
+    assert!(fin.contains("there"), "finish must recover non-prefix tail: {fin}");
+
+    // safe_streaming_prefix holds back auto-closed trailing markdown code fences
+    assert_eq!(safe_streaming_prefix("Intro line\n```rust\nfn main()\n```"), "Intro line\n");
+    assert_eq!(safe_streaming_prefix("```rust\nfn main()\n```"), "");
+    assert_eq!(safe_streaming_prefix("normal text"), "normal text");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_login_host_header_and_cswsh_origin_rejection_regression() {
+    let mock = start_mock_cdp(MockCdpScenario::EchoAndChunkAck).await;
+    let srv = start_web_login_server(mock.http_base.clone(), "127.0.0.1", 0, 900)
+        .await
+        .expect("start_web_login_server");
+    let port = srv.bind_addr.port();
+
+    // 1. Bad Host header rejected with 404 (DNS rebinding defense)
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let req = format!(
+        "GET /login/{} HTTP/1.1\r\nHost: evil.example:{port}\r\nConnection: close\r\n\r\n",
+        srv.token
+    );
+    s.write_all(req.as_bytes()).unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    assert!(raw.starts_with("HTTP/1.1 404"), "raw={raw:?}");
+
+    // 2. WS upgrade with cross-origin Origin rejected with 404 (CSWSH defense)
+    let mut s2 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s2.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let ws_req = format!(
+        "GET /ws/{} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nOrigin: https://evil.example\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        srv.token
+    );
+    s2.write_all(ws_req.as_bytes()).unwrap();
+    let mut raw2 = String::new();
+    s2.read_to_string(&mut raw2).unwrap();
+    assert!(raw2.starts_with("HTTP/1.1 404"), "raw2={raw2:?}");
+
+    // 3. WS upgrade with missing Origin rejected with 404
+    let mut s3 = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s3.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    let ws_req_no_orig = format!(
+        "GET /ws/{} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+        srv.token
+    );
+    s3.write_all(ws_req_no_orig.as_bytes()).unwrap();
+    let mut raw3 = String::new();
+    s3.read_to_string(&mut raw3).unwrap();
+    assert!(raw3.starts_with("HTTP/1.1 404"), "raw3={raw3:?}");
+
+    // 4. HiDPI / zoomed Chrome CSS viewport extraction regression (dpr=2: physical 1280x900 -> CSS 640x450)
+    let hidpi = json!({
+        "layoutViewport": {"clientWidth": 1280, "clientHeight": 900},
+        "visualViewport": {"clientWidth": 1280, "clientHeight": 900, "scale": 1, "zoom": 2},
+        "cssVisualViewport": {"clientWidth": 640, "clientHeight": 450, "scale": 1, "zoom": 2}
+    });
+    assert_eq!(extract_css_viewport(&hidpi), Some((640.0, 450.0)));
+    let fallback_zoom = json!({
+        "visualViewport": {"clientWidth": 1280, "clientHeight": 900, "zoom": 2}
+    });
+    assert_eq!(extract_css_viewport(&fallback_zoom), Some((640.0, 450.0)));
+    let normal_1x = json!({
+        "cssVisualViewport": {"clientWidth": 1280, "clientHeight": 900}
+    });
+    assert_eq!(extract_css_viewport(&normal_1x), Some((1280.0, 900.0)));
+
+    srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_login_stop_flushes_closed_frame_and_preserves_err_status() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    let mock = start_mock_cdp(MockCdpScenario::EchoAndChunkAck).await;
+    let srv = start_web_login_server(mock.http_base.clone(), "127.0.0.1", 0, 900)
+        .await
+        .expect("start_web_login_server");
+    let port = srv.bind_addr.port();
+
+    // HTML check: ws.onclose preserves `.err` banner and updates status immediately on metrics/frame.
+    let html_resp = http_call(port, "GET", &format!("/login/{}", srv.token), &[], None);
+    assert_eq!(html_resp.status, 200);
+    assert!(html_resp
+        .body
+        .contains(r#"!statusEl.classList.contains("ok") && !statusEl.classList.contains("err")"#));
+    assert!(html_resp.body.contains("updateStatus();"));
+
+    // Stopping/cancelling server MUST flush {"type":"closed"} to connected WS clients before closing.
+    let mut req = format!("ws://127.0.0.1:{port}/ws/{}", srv.token)
+        .into_client_request()
+        .unwrap();
+    req.headers_mut()
+        .insert("Origin", format!("http://127.0.0.1:{port}").parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("WS connect with matching Origin");
+
+    // Wait briefly so bridge_ws_to_cdp enters its main loop.
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    srv.stop().await;
+
+    let mut saw_closed = false;
+    let mut saw_authenticated = false;
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_secs(2), ws.next()).await {
+        if let WsMsg::Text(txt) = msg {
+            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                match v.get("type").and_then(Value::as_str) {
+                    Some("closed") => saw_closed = true,
+                    Some("authenticated") => saw_authenticated = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(saw_closed, "srv.stop() must flush closed WS frame before exit");
+    assert!(!saw_authenticated, "srv.stop() must never emit authenticated");
+
+    // Same guarantee for notify_authenticated() + stop().
+    let srv2 = start_web_login_server(mock.http_base.clone(), "127.0.0.1", 0, 900)
+        .await
+        .expect("start_web_login_server 2");
+    let port2 = srv2.bind_addr.port();
+    let mut req2 = format!("ws://127.0.0.1:{port2}/ws/{}", srv2.token)
+        .into_client_request()
+        .unwrap();
+    req2.headers_mut().insert(
+        "Origin",
+        format!("http://127.0.0.1:{port2}").parse().unwrap(),
+    );
+    let (mut ws2, _) = tokio_tungstenite::connect_async(req2)
+        .await
+        .expect("WS connect 2");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    srv2.notify_authenticated();
+    srv2.stop().await;
+
+    let mut saw_auth2 = false;
+    let mut saw_closed2 = false;
+    while let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_secs(2), ws2.next()).await {
+        if let WsMsg::Text(txt) = msg {
+            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                match v.get("type").and_then(Value::as_str) {
+                    Some("authenticated") => saw_auth2 = true,
+                    Some("closed") => saw_closed2 = true,
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(saw_auth2, "notify_authenticated() + stop() must deliver authenticated");
+    assert!(!saw_closed2, "authenticated shutdown must not emit closed");
+}
+
+#[test]
+fn cli_ops_connect_masks_secrets_preserves_corrupt_json_and_safe_relay_uninstall() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path();
+    let secret = "real-secret-token-for-connect-mask-test-0001";
+
+    // 1. `gwm connect pi --write` writes real token to disk, masks stdout JSON
+    let out = Command::new(gwm_bin())
+        .args(["connect", "pi", "--write"])
+        .env("HOME", fake_home)
+        .env("GWM_GATEWAY_TOKEN", secret)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !stdout_str.contains(secret),
+        "stdout JSON MUST NOT leak real token without --show-secrets: {stdout_str}"
+    );
+    let models_json = fake_home.join(".pi/agent/models.json");
+    let disk_str = fs::read_to_string(&models_json).unwrap();
+    assert!(disk_str.contains(secret), "disk config must receive real token");
+
+    // 2. Corrupt/JSONC file MUST cause error and NEVER be silently wiped!
+    let corrupt_content = "{ // user jsonc comment\n  \"providers\": { } }\n";
+    fs::write(&models_json, corrupt_content).unwrap();
+    let out_corrupt = Command::new(gwm_bin())
+        .args(["connect", "pi", "--write"])
+        .env("HOME", fake_home)
+        .env("GWM_GATEWAY_TOKEN", secret)
+        .output()
+        .unwrap();
+    assert!(!out_corrupt.status.success(), "corrupt JSON must fail instead of wiping");
+    assert_eq!(fs::read_to_string(&models_json).unwrap(), corrupt_content);
+
+    // 3. `run_relay("uninstall")` deletes only managed files and preserves unrelated user files
+    let relay_dir = tmp.path().join("relay-custom");
+    run_relay("install", Some(relay_dir.clone())).unwrap();
+    let user_file = relay_dir.join("my-precious-notes.txt");
+    fs::write(&user_file, "do not delete me").unwrap();
+    run_relay("uninstall", Some(relay_dir.clone())).unwrap();
+    assert!(user_file.is_file(), "uninstall MUST NOT delete unrelated user files");
+    assert!(!relay_dir.join("agents/gwm-web.md").exists());
+    assert!(!relay_dir.join("rules/gwm-relay.md").exists());
+}

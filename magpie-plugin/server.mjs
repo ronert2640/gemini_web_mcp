@@ -1,7 +1,9 @@
+import { spawn } from "node:child_process"
 import crypto from "node:crypto"
 import fs from "node:fs"
 import http from "node:http"
 import path from "node:path"
+import readline from "node:readline"
 import { fileURLToPath } from "node:url"
 import {
   DEFAULT_LOCAL_HOST,
@@ -12,26 +14,14 @@ import {
   PACKAGE_VERSION,
   PROVIDER_ID,
   PROVIDER_NAME,
-  makeGwmError,
-} from "./lib/constants.mjs"
-import { CooperativeSlotPool, TaskDedup } from "./lib/slot-pool.mjs"
-import { StateStore, maskSecret } from "./lib/store.mjs"
-import {
   buildModelsListResponse,
-  buildProtocolErrorResponse,
-  executeProtocolRequest,
-  parseAnthropicRequest,
-  parseChatRequest,
-  parseExpectJsonHeader,
-  parseGeminiRequest,
-  parseResponsesRequest,
-  parseTimeoutHeader,
-} from "./lib/translator.mjs"
+  findGwmBinary,
+} from "./lib/constants.mjs"
+import { StateStore, maskSecret } from "./lib/store.mjs"
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const UI_HTML_PATH = path.join(HERE, "ui", "index.html")
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"])
-const GEMINI_ROUTE_RE = /^\/(?:(?:raw|text)\/)?v1beta\/models\/([^/:]+):(streamGenerateContent|generateContent)$/
 
 export function isLoopbackHost(host) {
   return LOOPBACK_HOSTS.has(String(host || "").toLowerCase())
@@ -42,32 +32,6 @@ function timingSafeEquals(a, b) {
   const bb = Buffer.from(String(b || ""), "utf8")
   if (ba.length === 0 || ba.length !== bb.length) return false
   return crypto.timingSafeEqual(ba, bb)
-}
-
-function readReqBody(req, maxBytes = 16 * 1024 * 1024) {
-  return new Promise((resolve, reject) => {
-    const chunks = []
-    let total = 0
-    let settled = false
-    const finish = (fn, val) => {
-      if (settled) return
-      settled = true
-      fn(val)
-    }
-    req.on("data", (chunk) => {
-      if (settled) return
-      total += chunk.length
-      if (total > maxBytes) {
-        req.destroy()
-        finish(reject, makeGwmError("GW_LIMIT", `Request body exceeded ${maxBytes} bytes`, 413))
-        return
-      }
-      chunks.push(chunk)
-    })
-    req.on("end", () => finish(resolve, Buffer.concat(chunks).toString("utf8")))
-    req.on("aborted", () => finish(reject, makeGwmError("GW_CANCELLED", "Request stream aborted", 499)))
-    req.on("error", (err) => finish(reject, err))
-  })
 }
 
 function ownOrigins(port) {
@@ -86,7 +50,7 @@ function corsHeaders(req, { port, allowNullOrigin = false, allowOrigin = false }
   if (ownOrigins(port).has(lower) || allowOrigin || (origin === "null" && allowNullOrigin)) {
     headers["Access-Control-Allow-Origin"] = origin
     headers["Access-Control-Allow-Headers"] =
-      "Authorization, Content-Type, X-Api-Key, X-Goog-Api-Key, X-UI-Token, Anthropic-Version, X-GW-Expect-Json, X-GW-Timeout-Sec"
+      "Authorization, Content-Type, X-Api-Key, X-Goog-Api-Key, X-UI-Token, Anthropic-Version, X-GW-Expect-Json, X-GW-Timeout-Sec, X-GW-Include-Thoughts, X-GW-Verified-Stream"
     headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
   }
   return headers
@@ -102,62 +66,274 @@ function sendJson(res, status, obj, extraHeaders = {}) {
   res.end(JSON.stringify(obj))
 }
 
-async function pipeWebResponse(res, webRes, extraHeaders = {}) {
-  if (res.destroyed || res.writableEnded) return
-  const headers = { ...extraHeaders }
-  webRes.headers.forEach((v, k) => {
-    headers[k] = v
-  })
-  res.writeHead(webRes.status, headers)
-  if (!webRes.body) {
-    if (!res.writableEnded) res.end()
-    return
-  }
-  const reader = webRes.body.getReader()
-  try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (value && !res.destroyed && !res.writableEnded) {
-        res.write(Buffer.from(value))
+function readReqBody(req, maxBytes = 16 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let total = 0
+    let failed = false
+    req.on("data", (chunk) => {
+      if (failed) return
+      total += chunk.length
+      if (total > maxBytes) {
+        failed = true
+        req.pause()
+        const err = new Error("payload_too_large")
+        err.status = 413
+        err.code = "GW_LIMIT"
+        reject(err)
+        return
       }
+      chunks.push(chunk)
+    })
+    req.on("end", () => {
+      if (!failed) resolve(Buffer.concat(chunks))
+    })
+    req.on("error", (err) => {
+      if (!failed) {
+        failed = true
+        reject(err)
+      }
+    })
+  })
+}
+
+/** Supervise the single-binary Rust `gwm gateway` on an internal ephemeral loopback port. */
+class RustGatewaySupervisor {
+  constructor({ gwmBin, runtimeDir, paceFile, loginLeasePath }) {
+    this.gwmBin = findGwmBinary(gwmBin)
+    this.runtimeDir = runtimeDir
+    this.paceFile = paceFile
+    this.loginLeasePath = loginLeasePath
+    this.child = null
+    this.baseUrl = null
+    this.sig = ""
+    this.starting = null
+    this.stopped = false
+  }
+
+  _signature(state) {
+    return JSON.stringify([state.cdpUrl, state.slots, state.toolBridge, state.timeoutSec, state.apiKey])
+  }
+
+  async ensureRunning(state) {
+    while (this.starting) {
+      await this.starting.catch(() => {})
     }
-  } catch {
-    // Client disconnect or stream abort during piping should never crash the server process.
-  } finally {
+    const sig = this._signature(state)
+    if (this.child && this.child.exitCode === null && this.baseUrl && this.sig === sig) {
+      return this.baseUrl
+    }
+    this.stopped = false
+    this.starting = this._startFresh(state, sig).finally(() => {
+      this.starting = null
+    })
+    return this.starting
+  }
+
+  async _startFresh(state, sig) {
+    await this._killChild()
+    if (this.stopped) throw new Error("supervisor stopped")
+    const args = [
+      "gateway",
+      "--host",
+      DEFAULT_LOCAL_HOST,
+      "--port",
+      "0",
+      "--cdp-url",
+      state.cdpUrl,
+      "--slots",
+      String(state.slots),
+      "--timeout-sec",
+      String(state.timeoutSec),
+    ]
+    if (state.toolBridge) args.push("--tool-bridge")
+
+    const env = {
+      ...process.env,
+      GWM_GATEWAY_TOKEN: state.apiKey,
+      GEMINI_WEB_GATEWAY_TOKEN: state.apiKey,
+    }
+    if (this.runtimeDir) env.GWM_LOCK_DIR = this.runtimeDir
+    if (this.paceFile) env.GWM_PACE_FILE = this.paceFile
+    if (this.loginLeasePath) env.GWM_LOGIN_LEASE_FILE = this.loginLeasePath
+
+    const child = spawn(this.gwmBin, args, { env, stdio: ["ignore", "pipe", "pipe"] })
+    this.child = child
+
+    // Drain stderr continuously in a bounded ring buffer so Rust child never blocks on pipe.
+    let stderrTail = ""
+    child.stderr?.on("data", (chunk) => {
+      stderrTail += chunk.toString("utf8")
+      if (stderrTail.length > 8192) stderrTail = stderrTail.slice(-8192)
+    })
+
+    let url
     try {
-      reader.releaseLock()
-    } catch {}
-    if (!res.destroyed && !res.writableEnded) {
-      try {
-        res.end()
-      } catch {}
+      url = await new Promise((resolve, reject) => {
+        const rl = readline.createInterface({ input: child.stdout })
+        const cleanup = () => {
+          clearTimeout(timer)
+          try {
+            rl.close()
+          } catch {}
+        }
+        const timer = setTimeout(() => {
+          cleanup()
+          reject(new Error(`gwm gateway startup timeout${stderrTail ? `: ${stderrTail.trim()}` : ""}`))
+        }, 5000)
+        rl.once("line", (line) => {
+          cleanup()
+          child.stdout?.resume()
+          const trimmed = line.trim()
+          if (trimmed.startsWith("http://")) resolve(trimmed)
+          else reject(new Error(`Unexpected gwm startup output: ${trimmed}`))
+        })
+        child.once("error", (err) => {
+          cleanup()
+          reject(err)
+        })
+        child.once("exit", (code) => {
+          cleanup()
+          reject(new Error(`gwm gateway exited early with code ${code}${stderrTail ? `: ${stderrTail.trim()}` : ""}`))
+        })
+      })
+    } catch (err) {
+      await this._killChild()
+      throw err
     }
+
+    if (this.stopped) {
+      await this._killChild()
+      throw new Error("supervisor stopped")
+    }
+
+    this.baseUrl = url
+    this.sig = sig
+    return url
+  }
+
+  async _killChild() {
+    const child = this.child
+    this.child = null
+    this.baseUrl = null
+    this.sig = ""
+    if (!child || child.exitCode !== null) return
+    await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL")
+        } catch {}
+        resolve()
+      }, 2000)
+      child.once("exit", () => {
+        clearTimeout(timer)
+        resolve()
+      })
+      try {
+        child.kill("SIGTERM")
+      } catch {
+        clearTimeout(timer)
+        resolve()
+      }
+    })
+  }
+
+  async stop() {
+    this.stopped = true
+    if (this.starting) {
+      await this.starting.catch(() => {})
+    }
+    await this._killChild()
   }
 }
 
-function matchApiRoute(pathname) {
-  const rawMode = pathname.startsWith("/raw/")
-  const stripped = pathname.replace(/^\/(?:raw|text)(?=\/)/, "")
-  if (stripped === "/v1/chat/completions") return { protocol: "chat", rawMode }
-  if (stripped === "/v1/responses") return { protocol: "responses", rawMode }
-  if (stripped === "/v1/messages") return { protocol: "anthropic", rawMode }
-  const gemini = GEMINI_ROUTE_RE.exec(pathname)
-  if (gemini) {
-    let modelFromPath
-    try {
-      modelFromPath = decodeURIComponent(gemini[1])
-    } catch {
-      throw makeGwmError("GW_INVALID_REQUEST", "Malformed URL encoding in model path", 400)
+async function proxyToUpstream(req, res, upstreamBase, pathnameAndQuery, apiKey, cors, bodyBuf = null) {
+  const target = new URL(pathnameAndQuery, upstreamBase)
+  const headers = {}
+  for (const [k, v] of Object.entries(req.headers)) {
+    const lk = k.toLowerCase()
+    if (lk === "host" || lk === "origin" || lk === "connection" || lk === "content-length") continue
+    if (v !== undefined) headers[k] = v
+  }
+  if (apiKey) {
+    headers.authorization = `Bearer ${apiKey}`
+  }
+
+  const ac = new AbortController()
+  res.on("close", () => {
+    if (!res.writableEnded) ac.abort()
+  })
+
+  try {
+    const init = { method: req.method, headers, signal: ac.signal }
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      init.body = bodyBuf ?? (await readReqBody(req))
     }
-    return {
-      protocol: "gemini",
-      rawMode,
-      modelFromPath,
-      stream: gemini[2] === "streamGenerateContent",
+    const upstreamRes = await fetch(target.href, init)
+    const outHeaders = { ...cors }
+    upstreamRes.headers.forEach((v, k) => {
+      if (k.toLowerCase() !== "transfer-encoding") outHeaders[k] = v
+    })
+    res.writeHead(upstreamRes.status, outHeaders)
+    if (!upstreamRes.body) {
+      if (!res.writableEnded) res.end()
+      return
+    }
+    const reader = upstreamRes.body.getReader()
+    let streamFailed = false
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value && !res.destroyed && !res.writableEnded) {
+          const ok = res.write(Buffer.from(value))
+          if (!ok) {
+            await new Promise((resolve) => {
+              const onDone = () => {
+                res.off("drain", onDone)
+                res.off("close", onDone)
+                resolve()
+              }
+              res.once("drain", onDone)
+              res.once("close", onDone)
+            })
+            if (res.destroyed || res.writableEnded) break
+          }
+        }
+      }
+    } catch (streamErr) {
+      streamFailed = true
+      try {
+        await reader.cancel()
+      } catch {}
+      if (!res.destroyed) res.destroy(streamErr)
+    } finally {
+      try {
+        reader.releaseLock()
+      } catch {}
+      if (!streamFailed && !res.destroyed && !res.writableEnded) res.end()
+    }
+  } catch (err) {
+    if (!res.headersSent) {
+      if (err?.status === 413) {
+        sendJson(
+          res,
+          413,
+          { error: { message: "GW_LIMIT", code: "GW_LIMIT" } },
+          { ...cors, "X-GW-Error-Tag": "GW_LIMIT" },
+        )
+        return
+      }
+      sendJson(
+        res,
+        503,
+        { error: { message: err?.message || "GW_BROWSER_UNAVAILABLE", code: "GW_BROWSER_UNAVAILABLE" } },
+        { ...cors, "X-GW-Error-Tag": "GW_BROWSER_UNAVAILABLE" },
+      )
+    } else if (!res.destroyed) {
+      res.destroy(err)
     }
   }
-  return null
 }
 
 export async function startServer({
@@ -173,22 +349,20 @@ export async function startServer({
   paceFile = null,
   loginLeasePath = undefined,
   dataDir = null,
-  driver = null,
-  taskDedupWindowSec = undefined,
-  fetchImpl = globalThis.fetch,
-  heartbeatMs = undefined,
+  gwmBin = null,
+  upstreamUrl = null,
   silentOnBusy = false,
   releaseOnStdinEnd = false,
 } = {}) {
   const store = new StateStore(dataDir || undefined)
-  const initialPatch = {}
-  if (cdpUrl) initialPatch.cdpUrl = cdpUrl
-  else if (cdpPort) initialPatch.cdpUrl = `http://127.0.0.1:${Number(cdpPort)}`
-  if (slots !== null && slots !== undefined) initialPatch.slots = Number(slots)
-  if (defaultMode === "task" || defaultMode === "chat") initialPatch.defaultMode = defaultMode
-  if (paceSec !== null && paceSec !== undefined) initialPatch.paceSec = Number(paceSec)
-  if (typeof toolBridge === "boolean") initialPatch.toolBridge = toolBridge
-  if (Object.keys(initialPatch).length > 0) store.update(initialPatch)
+  const patch = {}
+  if (cdpUrl) patch.cdpUrl = cdpUrl
+  else if (cdpPort) patch.cdpUrl = `http://127.0.0.1:${Number(cdpPort)}`
+  if (slots !== null && slots !== undefined) patch.slots = Number(slots)
+  if (defaultMode === "task" || defaultMode === "chat") patch.defaultMode = defaultMode
+  if (paceSec !== null && paceSec !== undefined) patch.paceSec = Number(paceSec)
+  if (typeof toolBridge === "boolean") patch.toolBridge = toolBridge
+  if (Object.keys(patch).length > 0) store.update(patch)
 
   const cfg = store.get()
   const listenPort = port !== null && port !== undefined ? Number(port) : Number(cfg.port ?? DEFAULT_LOCAL_PORT)
@@ -197,30 +371,10 @@ export async function startServer({
     throw new Error("Refusing to bind on a non-loopback address without API key authentication enabled")
   }
 
-  let activePool =
-    driver ||
-    new CooperativeSlotPool({
-      slots: cfg.slots,
-      cdpUrl: cfg.cdpUrl,
-      geminiUrl: cfg.geminiUrl,
-      paceSec: cfg.paceSec,
-      runtimeDir,
-      paceFile,
-      ...(loginLeasePath !== undefined ? { loginLeasePath } : {}),
-      ...(taskDedupWindowSec !== undefined ? { taskDedupWindowSec } : {}),
-    })
-
-  const taskDedup =
-    activePool?.taskDedup instanceof TaskDedup
-      ? activePool.taskDedup
-      : new TaskDedup(taskDedupWindowSec !== undefined ? { windowSec: taskDedupWindowSec } : {})
-
-  const syncPoolSettings = (state) => {
-    if (driver) return
-    activePool.slots = state.slots
-    activePool.cdpUrl = state.cdpUrl
-    activePool.geminiUrl = state.geminiUrl
-    activePool.paceSec = state.paceSec
+  const supervisor = upstreamUrl ? null : new RustGatewaySupervisor({ gwmBin, runtimeDir, paceFile, loginLeasePath })
+  const resolveUpstream = async () => {
+    if (upstreamUrl) return upstreamUrl
+    return supervisor.ensureRunning(store.get())
   }
 
   const recentLogs = []
@@ -236,28 +390,45 @@ export async function startServer({
     if (!state.requireApiKey) return true
     const auth = String(req.headers.authorization || "")
     const bearer = auth.toLowerCase().startsWith("bearer ") ? auth.slice(7).trim() : ""
-    const xApiKey = String(req.headers["x-api-key"] || "").trim()
-    const xGoogKey = String(req.headers["x-goog-api-key"] || "").trim()
-    const token = bearer || xApiKey || xGoogKey
+    const token = bearer || String(req.headers["x-api-key"] || "").trim() || String(req.headers["x-goog-api-key"] || "").trim()
     return timingSafeEquals(token, state.apiKey)
   }
 
-  const checkUiAuth = (req) => {
-    const token = String(req.headers["x-ui-token"] || "").trim()
-    return timingSafeEquals(token, store.uiToken)
-  }
+  const checkUiAuth = (req) => timingSafeEquals(String(req.headers["x-ui-token"] || "").trim(), store.uiToken)
 
   const probeHealthSafe = async () => {
     const state = store.get()
-    if (typeof activePool.probeHealth === "function") {
-      return activePool.probeHealth({ cdpUrl: state.cdpUrl, fetchImpl })
-    }
+    try {
+      const base = await resolveUpstream()
+      const r = await fetch(`${base}/health`, { signal: AbortSignal.timeout(2000) })
+      if (r.ok) {
+        const d = await r.json()
+        const slotsArr = Array.isArray(d.slots)
+          ? d.slots
+          : Array.isArray(d.slots_status)
+            ? d.slots_status
+            : Array.from({ length: state.slots }, (_, idx) => ({ slot: idx + 1, busy: false }))
+        const totalSlots = Number(
+          d.totalSlots ?? (!Array.isArray(d.slots) && d.slots !== undefined ? d.slots : slotsArr.length) ?? state.slots,
+        )
+        return {
+          cdpUrl: state.cdpUrl,
+          cdpReachable: Boolean(d.cdpReachable ?? true),
+          browser: d.browser ?? null,
+          loginLeaseActive: Boolean(d.loginLeaseActive),
+          globalExclusiveLocked: Boolean(d.globalExclusiveLocked),
+          totalSlots,
+          freeSlots: Number(d.freeSlots ?? totalSlots),
+          busySlots: Number(d.busySlots ?? 0),
+          slots: slotsArr,
+        }
+      }
+    } catch {}
     return {
       cdpUrl: state.cdpUrl,
-      cdpReachable: true,
+      cdpReachable: false,
       browser: null,
-      protocolVersion: null,
-      cdpError: null,
+      cdpError: "gwm gateway unreachable",
       loginLeaseActive: false,
       globalExclusiveLocked: false,
       totalSlots: state.slots,
@@ -272,16 +443,10 @@ export async function startServer({
     try {
       urlObj = new URL(req.url || "/", `http://${DEFAULT_LOCAL_HOST}:${actualPort}`)
     } catch {
-      return sendJson(
-        res,
-        400,
-        { error: { message: "Invalid request URL", code: "GW_INVALID_REQUEST" } },
-        { "X-GW-Error-Tag": "GW_INVALID_REQUEST" },
-      )
+      return sendJson(res, 400, { error: { message: "Invalid request URL", code: "GW_INVALID_REQUEST" } })
     }
     const pathname = urlObj.pathname
 
-    // Host header DNS-rebinding protection on loopback (reject empty or non-loopback Host)
     if (isLoopbackHost(host)) {
       const reqHost = String(req.headers.host || "").trim().toLowerCase()
       if (!reqHost || !ownHosts(actualPort).has(reqHost)) {
@@ -300,8 +465,7 @@ export async function startServer({
       const allowed =
         ownOrigins(actualPort).has(lowerOrigin) ||
         hasValidUiToken ||
-        (isHealth && (isLocalOrigin || origin === "null")) ||
-        (origin === "null" && isUiApi)
+        (isHealth && (isLocalOrigin || origin === "null"))
       if (!allowed) {
         return sendJson(res, 403, { error: { message: "Forbidden Origin", code: "GW_INVALID_REQUEST" } })
       }
@@ -309,7 +473,7 @@ export async function startServer({
 
     const cors = corsHeaders(req, {
       port: actualPort,
-      allowNullOrigin: isHealth || isUiApi,
+      allowNullOrigin: isHealth,
       allowOrigin: (isHealth && isLocalOrigin) || hasValidUiToken,
     })
 
@@ -319,49 +483,22 @@ export async function startServer({
       return
     }
 
-    if (req.method === "POST") {
-      const ct = String(req.headers["content-type"] || "").toLowerCase()
-      if (!ct.includes("application/json")) {
-        return sendJson(
-          res,
-          415,
-          { error: { message: "Content-Type must be application/json", code: "GW_INVALID_REQUEST" } },
-          cors,
-        )
-      }
-    }
-
-    // CSP-safe SVG probe for Magpie boot.js
     if (req.method === "GET" && pathname === "/health.svg") {
-      res.writeHead(200, {
-        "Content-Type": "image/svg+xml; charset=utf-8",
-        "Cache-Control": "no-store",
-        ...cors,
-      })
+      res.writeHead(200, { "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "no-store", ...cors })
       res.end('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>')
       return
     }
 
-    // STRICT GW-MCP-03 /health & /healthz:
-    // Probes ONLY /json/version and read-only lock status — NEVER inspects active task tabs!
     if (req.method === "GET" && (pathname === "/health" || pathname === "/healthz")) {
       const poolHealth = await probeHealthSafe()
       return sendJson(
         res,
         200,
-        {
-          ok: true,
-          service: PROVIDER_ID,
-          name: PROVIDER_NAME,
-          version: PACKAGE_VERSION,
-          port: actualPort,
-          ...poolHealth,
-        },
+        { ok: true, service: PROVIDER_ID, name: PROVIDER_NAME, version: PACKAGE_VERSION, port: actualPort, ...poolHealth },
         cors,
       )
     }
 
-    // Console UI HTML
     if (req.method === "GET" && (pathname === "/" || pathname === "/index.html")) {
       if (origin === "null") {
         return sendJson(res, 403, { error: { message: "Forbidden Origin", code: "GW_INVALID_REQUEST" } })
@@ -373,17 +510,15 @@ export async function startServer({
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
+        "X-Frame-Options": "DENY",
+        "Content-Security-Policy": "frame-ancestors 'none'",
       })
       res.end(html)
       return
     }
 
-    // Console UI API (requires per-start X-UI-Token)
     if (isUiApi) {
-      if (!checkUiAuth(req)) {
-        return sendJson(res, 401, { error: "unauthorized_ui" }, cors)
-      }
-
+      if (!checkUiAuth(req)) return sendJson(res, 401, { error: "unauthorized_ui" }, cors)
       if (req.method === "GET" && pathname === "/api/ui/status") {
         const poolHealth = await probeHealthSafe()
         const state = store.get()
@@ -404,101 +539,92 @@ export async function startServer({
               apiKeyMasked: maskSecret(state.apiKey),
             },
             pool: poolHealth,
-            settings: {
-              cdpUrl: state.cdpUrl,
-              slots: state.slots,
-              defaultMode: state.defaultMode,
-              paceSec: state.paceSec,
-              toolBridge: state.toolBridge,
-              requireApiKey: state.requireApiKey,
-              timeoutSec: state.timeoutSec,
-            },
+            settings: state,
             models: DEFAULT_MODELS,
             recentLogs,
           },
           cors,
         )
       }
-
       if (req.method === "POST" && pathname === "/api/ui/settings") {
         try {
-          const body = JSON.parse((await readReqBody(req)) || "{}")
-          const patch = {}
-          if (typeof body.cdpUrl === "string" && body.cdpUrl.trim()) patch.cdpUrl = body.cdpUrl.trim()
+          const rawBuf = await readReqBody(req)
+          const body = JSON.parse(rawBuf.toString("utf8") || "{}")
+          const next = {}
+          if (typeof body.cdpUrl === "string" && body.cdpUrl.trim()) {
+            const parsedCdp = new URL(body.cdpUrl.trim())
+            if (parsedCdp.protocol !== "http:" || !isLoopbackHost(parsedCdp.hostname)) {
+              return sendJson(res, 400, { ok: false, error: "cdpUrl must be loopback http://" }, cors)
+            }
+            next.cdpUrl = body.cdpUrl.trim()
+          }
           if (Number.isInteger(Number(body.slots)) && Number(body.slots) >= 1 && Number(body.slots) <= MAX_SLOTS) {
-            patch.slots = Number(body.slots)
+            next.slots = Number(body.slots)
           }
-          if (body.defaultMode === "task" || body.defaultMode === "chat") patch.defaultMode = body.defaultMode
+          if (body.defaultMode === "task" || body.defaultMode === "chat") next.defaultMode = body.defaultMode
           if (Number.isFinite(Number(body.paceSec)) && Number(body.paceSec) >= 0 && Number(body.paceSec) <= 120) {
-            patch.paceSec = Number(body.paceSec)
+            next.paceSec = Number(body.paceSec)
           }
-          if (typeof body.toolBridge === "boolean") patch.toolBridge = body.toolBridge
-          if (typeof body.requireApiKey === "boolean") patch.requireApiKey = body.requireApiKey
-          if (
-            Number.isInteger(Number(body.timeoutSec)) &&
-            Number(body.timeoutSec) >= 1 &&
-            Number(body.timeoutSec) <= MAX_TIMEOUT_SEC
-          ) {
-            patch.timeoutSec = Number(body.timeoutSec)
+          if (typeof body.toolBridge === "boolean") next.toolBridge = body.toolBridge
+          if (typeof body.requireApiKey === "boolean") {
+            if (!body.requireApiKey && !isLoopbackHost(host)) {
+              return sendJson(
+                res,
+                400,
+                { ok: false, error: "Cannot disable API key auth on a non-loopback bind host" },
+                cors,
+              )
+            }
+            next.requireApiKey = body.requireApiKey
           }
-          const updated = store.update(patch)
-          syncPoolSettings(updated)
+          if (Number.isInteger(Number(body.timeoutSec)) && Number(body.timeoutSec) >= 1 && Number(body.timeoutSec) <= MAX_TIMEOUT_SEC) {
+            next.timeoutSec = Number(body.timeoutSec)
+          }
+          const updated = store.update(next)
           pushLog({ type: "settings", message: "Updated settings" })
           return sendJson(res, 200, { ok: true, settings: updated }, cors)
         } catch (err) {
-          return sendJson(res, 400, { ok: false, error: err?.message || "Invalid JSON" }, cors)
+          const st = err?.status === 413 ? 413 : 400
+          return sendJson(res, st, { ok: false, error: err?.message || "Invalid JSON" }, cors)
         }
       }
-
       if (req.method === "POST" && pathname === "/api/ui/rotate-key") {
         const updated = store.rotateApiKey()
         pushLog({ type: "security", message: "Rotated API key" })
-        return sendJson(
-          res,
-          200,
-          { ok: true, apiKey: updated.apiKey, apiKeyMasked: maskSecret(updated.apiKey) },
-          cors,
-        )
+        return sendJson(res, 200, { ok: true, apiKey: updated.apiKey, apiKeyMasked: maskSecret(updated.apiKey) }, cors)
       }
-
       if (req.method === "POST" && pathname === "/api/ui/test") {
+        let body
         try {
-          const body = JSON.parse((await readReqBody(req)) || "{}")
+          const rawBuf = await readReqBody(req)
+          body = JSON.parse(rawBuf.toString("utf8") || "{}")
+        } catch (err) {
+          const st = err?.status === 413 ? 413 : 400
+          return sendJson(res, st, { ok: false, error: err?.message || "Invalid JSON" }, cors)
+        }
+        try {
           const prompt = String(body.prompt || "Reply with exactly: OK").trim()
           const model = String(body.model || DEFAULT_MODELS[0].id)
           const state = store.get()
-          const parsed = parseChatRequest(
-            { model, stream: false, messages: [{ role: "user", content: prompt }] },
-            { defaultMode: state.defaultMode },
-          )
+          const base = await resolveUpstream()
           const started = Date.now()
-          const webRes = await executeProtocolRequest(parsed, activePool, {
-            toolBridge: state.toolBridge,
-            timeoutSec: state.timeoutSec,
+          const r = await fetch(`${base}/v1/chat/completions`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json", Authorization: `Bearer ${state.apiKey}` },
+            body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: prompt }] }),
           })
-          const data = await webRes.json()
+          const data = await r.json().catch(() => ({}))
           const elapsedMs = Date.now() - started
-          pushLog({
-            type: "test",
-            model: parsed.model,
-            mode: parsed.mode,
-            effort: parsed.effort,
-            ok: webRes.ok,
-            elapsedMs,
-            usage: null,
-            message: webRes.ok ? `Test OK (${elapsedMs}ms)` : data?.error?.message || "Test failed",
-          })
-          return sendJson(res, webRes.status, { ok: webRes.ok, elapsedMs, data }, cors)
+          pushLog({ type: "test", model, ok: r.ok, elapsedMs, usage: null })
+          return sendJson(res, r.status, { ok: r.ok, elapsedMs, data }, cors)
         } catch (err) {
-          return sendJson(res, 500, { ok: false, error: err?.message || String(err) }, cors)
+          return sendJson(res, 502, { ok: false, error: err?.message || String(err) }, cors)
         }
       }
-
       return sendJson(res, 404, { error: "not_found" }, cors)
     }
 
-    // Model list
-    if (req.method === "GET" && (pathname === "/v1/models" || pathname === "/raw/v1/models")) {
+    if (req.method === "GET" && (pathname === "/v1/models" || pathname === "/raw/v1/models" || pathname === "/text/v1/models")) {
       if (!checkApiAuth(req)) {
         return sendJson(
           res,
@@ -510,18 +636,13 @@ export async function startServer({
       return sendJson(res, 200, buildModelsListResponse(), cors)
     }
 
-    // Protocol API routes (OpenAI Chat, OpenAI Responses, Anthropic Messages, Gemini stream/generateContent, /raw/*)
-    let route = null
-    if (req.method === "POST") {
-      try {
-        route = matchApiRoute(pathname)
-      } catch (err) {
-        const errRes = buildProtocolErrorResponse("gemini", err)
-        await pipeWebResponse(res, errRes, cors)
-        return
-      }
-    }
-    if (route) {
+    // Proxy all LLM API routes (/v1/*, /raw/*, /text/*, /v1beta/*) straight to the Rust `gwm gateway`
+    if (
+      pathname.startsWith("/v1/") ||
+      pathname.startsWith("/raw/") ||
+      pathname.startsWith("/text/") ||
+      pathname.startsWith("/v1beta/")
+    ) {
       if (!checkApiAuth(req)) {
         return sendJson(
           res,
@@ -530,80 +651,16 @@ export async function startServer({
           { ...cors, "X-GW-Error-Tag": "GW_UNAUTHORIZED" },
         )
       }
-
-      let body
       try {
-        body = JSON.parse((await readReqBody(req)) || "{}")
+        const base = await resolveUpstream()
+        await proxyToUpstream(req, res, base, `${pathname}${urlObj.search}`, store.get().apiKey, cors)
       } catch (err) {
-        const errRes = buildProtocolErrorResponse(
-          route.protocol,
-          err?.tag ? err : makeGwmError("GW_INVALID_REQUEST", "Invalid JSON body", 400),
+        sendJson(
+          res,
+          503,
+          { error: { message: err?.message || "GW_BROWSER_UNAVAILABLE", code: "GW_BROWSER_UNAVAILABLE" } },
+          { ...cors, "X-GW-Error-Tag": "GW_BROWSER_UNAVAILABLE" },
         )
-        await pipeWebResponse(res, errRes, cors)
-        return
-      }
-
-      const state = store.get()
-      let parsed
-      let hdrExpectJson
-      let reqTimeoutSec
-      try {
-        if (route.protocol === "anthropic") {
-          parsed = parseAnthropicRequest(body, { defaultMode: state.defaultMode, rawMode: route.rawMode })
-        } else if (route.protocol === "responses") {
-          parsed = parseResponsesRequest(body, { defaultMode: state.defaultMode, rawMode: route.rawMode })
-        } else if (route.protocol === "gemini") {
-          parsed = parseGeminiRequest(body, route.modelFromPath, {
-            defaultMode: state.defaultMode,
-            rawMode: route.rawMode,
-            stream: route.stream,
-          })
-        } else {
-          parsed = parseChatRequest(body, { defaultMode: state.defaultMode, rawMode: route.rawMode })
-        }
-        hdrExpectJson = parseExpectJsonHeader(req.headers["x-gw-expect-json"])
-        reqTimeoutSec = parseTimeoutHeader(req.headers["x-gw-timeout-sec"], state.timeoutSec, state.timeoutSec)
-      } catch (err) {
-        const errRes = buildProtocolErrorResponse(route.protocol, err, parsed)
-        await pipeWebResponse(res, errRes, cors)
-        return
-      }
-
-      const ac = new AbortController()
-      res.on("close", () => {
-        if (!res.writableEnded) ac.abort()
-      })
-
-      const expectJsonObject = hdrExpectJson !== undefined ? hdrExpectJson : parsed.expectJsonObject
-
-      const started = Date.now()
-      try {
-        const webRes = await executeProtocolRequest(parsed, activePool, {
-          toolBridge: state.toolBridge,
-          timeoutSec: reqTimeoutSec,
-          taskTimeoutSec: state.timeoutSec,
-          taskDedup,
-          expectJsonObject,
-          heartbeatMs,
-          signal: ac.signal,
-          onComplete({ model, mode, effort, slot }) {
-            pushLog({
-              type: "request",
-              protocol: parsed.protocol,
-              raw: route.rawMode,
-              model,
-              mode,
-              effort,
-              slot,
-              elapsedMs: Date.now() - started,
-              usage: null,
-            })
-          },
-        })
-        await pipeWebResponse(res, webRes, cors)
-      } catch (err) {
-        const errRes = buildProtocolErrorResponse(route.protocol, err, parsed)
-        await pipeWebResponse(res, errRes, cors)
       }
       return
     }
@@ -613,21 +670,8 @@ export async function startServer({
 
   const server = http.createServer((req, res) => {
     handleRequest(req, res).catch((err) => {
-      try {
-        if (!res.headersSent && !res.destroyed && !res.writableEnded) {
-          sendJson(
-            res,
-            400,
-            { error: { message: err?.message || "Invalid request", code: "GW_INVALID_REQUEST" } },
-            { "X-GW-Error-Tag": "GW_INVALID_REQUEST" },
-          )
-        } else if (!res.destroyed && !res.writableEnded) {
-          res.end()
-        }
-      } catch {
-        try {
-          res.destroy()
-        } catch {}
+      if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+        sendJson(res, 400, { error: { message: err?.message || "Invalid request", code: "GW_INVALID_REQUEST" } })
       }
     })
   })
@@ -646,19 +690,13 @@ export async function startServer({
     })
   } catch (err) {
     if (silentOnBusy && err?.code === "EADDRINUSE") {
-      return {
-        listening: false,
-        port: listenPort,
-        store,
-        driver: activePool,
-        stop: async () => {},
-      }
+      return { listening: false, port: listenPort, store, stop: async () => {} }
     }
     throw err
   }
 
   const stop = async () => {
-    taskDedup.cancelAll()
+    await supervisor?.stop?.()
     if (listening) {
       listening = false
       server.closeIdleConnections?.()
@@ -675,13 +713,7 @@ export async function startServer({
     })
   }
 
-  return {
-    listening,
-    port: actualPort,
-    store,
-    driver: activePool,
-    stop,
-  }
+  return { listening, port: actualPort, store, stop }
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
@@ -690,9 +722,13 @@ if (isMain) {
   const cdpPort = process.env.GWM_CDP_PORT ? Number(process.env.GWM_CDP_PORT) : undefined
   startServer({ port, cdpPort })
     .then((svc) => {
-      console.log(`[${PROVIDER_ID}] Gateway listening on http://${DEFAULT_LOCAL_HOST}:${svc.port}`)
-      console.log(`[${PROVIDER_ID}] CDP target: ${svc.store.get().cdpUrl} (slots=${svc.store.get().slots})`)
-      console.log(`[${PROVIDER_ID}] API Key: ${svc.store.get().apiKey}`)
+      console.log(`[${PROVIDER_ID}] Thin Console Proxy listening on http://${DEFAULT_LOCAL_HOST}:${svc.port}`)
+      console.log(`[${PROVIDER_ID}] Backed by Rust gwm binary -> CDP ${svc.store.get().cdpUrl}`)
+      const shutdown = () => {
+        svc.stop().catch(() => {}).finally(() => process.exit(0))
+      }
+      process.once("SIGINT", shutdown)
+      process.once("SIGTERM", shutdown)
     })
     .catch((err) => {
       console.error(`[${PROVIDER_ID}] Failed to start:`, err?.message || err)

@@ -8,61 +8,37 @@ permissions:
   contents: read
 
 jobs:
-  python:
-    name: Python (${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+  rust:
+    name: Rust Single-Binary (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12"]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Install Python package and test dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -e ".[dev]"
-      - name: Run Python unit, CLI, gateway, and hygiene tests
-        run: pytest tests/ -v
-      - name: Verify non-editable wheel install & packaged runtime assets
-        run: |
-          python -m venv /tmp/gwm-wheel-venv
-          /tmp/gwm-wheel-venv/bin/python -m pip install --upgrade pip
-          /tmp/gwm-wheel-venv/bin/python -m pip install .
-          /tmp/gwm-wheel-venv/bin/python -c 'from gwm.config import package_data_path, load_selectors; assert package_data_path("worker.mjs").is_file(); assert package_data_path("page.mjs").is_file(); assert "zh-CN" in load_selectors()["locales"]'
-          /tmp/gwm-wheel-venv/bin/gwm-py version
-          /tmp/gwm-wheel-venv/bin/gwm-gateway --help >/dev/null
-          /tmp/gwm-wheel-venv/bin/gwm-mcp --help >/dev/null
-
-  node:
-    name: Node.js Worker & Magpie Plugin
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - name: Run core worker tests
-        run: node --test tests/*.test.mjs
-      - name: Run Magpie plugin tests (if present)
-        run: |
-          if [ -d magpie-plugin/test ]; then
-            node --test magpie-plugin/test/*.test.mjs
-          fi
-
-  rust:
-    name: Rust Performance Core
-    runs-on: ubuntu-latest
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Build and test Rust crate (if present)
+      - name: Build release binary
+        run: cargo build --release --bin gwm
+      - name: Run full Rust unit, property, Mock CDP, E2E, and hygiene test suite
+        run: cargo test --release
+      - name: Check binary size and CLI help
         run: |
-          if [ -f rust/Cargo.toml ]; then
-            cargo test --manifest-path rust/Cargo.toml --release
-          fi
+          ls -lh target/release/gwm
+          ./target/release/gwm --help >/dev/null
+          ./target/release/gwm gateway --help >/dev/null
+          ./target/release/gwm mcp --help >/dev/null
+          ./target/release/gwm worker --help >/dev/null
+      - name: Validate shell templates & installer syntax
+        run: bash -n install.sh templates/*.sh.example
+
+  magpie-plugin:
+    name: Magpie Thin Plugin (Node 22)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run Magpie plugin tests
+        run: node --test magpie-plugin/test/*.test.mjs

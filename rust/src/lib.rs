@@ -1,9 +1,17 @@
+pub mod cdp;
 pub mod cli;
+pub mod cli_ops;
+pub mod config;
 pub mod dedup;
 pub mod framing;
 pub mod gateway;
+pub mod mcp;
 pub mod prompt_ref;
 pub mod protocol;
+pub mod remote_mcp;
 pub mod routing;
+pub mod selectors;
 pub mod slots;
 pub mod sse;
+pub mod tool_bridge;
+pub mod web_login;

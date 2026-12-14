@@ -10,18 +10,27 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::pipe;
-use tokio::sync::Notify;
+use tokio::sync::{mpsc, Notify};
 
+use crate::cdp::{
+    execute_cdp_request, probe_cdp_version, CdpRunOptions, CdpStreamEvent, WarmTabPool,
+};
+use crate::config::{
+    default_login_lease_path, default_runtime_lock_dir, ensure_private_dir, parse_cdp_url,
+};
 use crate::protocol::{
     cooldown_seconds, lookup_worker_tag, parse_strict_json, validate_envelope, GwError,
-    WorkerEnvelope, WorkerRequest, BUSY, INVALID_RESPONSE, LIMIT, MAX_WORKERS, STDERR_BYTES,
-    WORKER_BYTES, WORKER_FAILED,
+    WorkerEnvelope, WorkerRequest, BROWSER_UNAVAILABLE, BUSY, INVALID_RESPONSE, LIMIT, MAX_WORKERS,
+    STDERR_BYTES, WORKER_BYTES, WORKER_FAILED,
 };
+use crate::selectors::load_selectors;
 
 /// glibc `POSIX_SPAWN_SETSID` (available on Linux/glibc >= 2.26; avoids slow multi-thread `fork()`).
+#[cfg(target_os = "linux")]
 const POSIX_SPAWN_SETSID: libc::c_short = 0x80;
 
 /// Validate worker launcher paths: 1..=12, absolute, regular file, executable, unique inode.
@@ -163,10 +172,38 @@ pub fn admit_pace_with_clock<F: Fn() -> u64>(
 }
 
 pub fn default_pace_file() -> Option<PathBuf> {
-    std::env::var_os("GWM_PACE_FILE")
-        .or_else(|| std::env::var_os("GW_PACE_FILE"))
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    let val = std::env::var_os("GWM_PACE_FILE")
+        .or_else(|| std::env::var_os("GW_PACE_FILE"))?;
+    if val.is_empty() {
+        return None;
+    }
+    let s = val.to_string_lossy();
+    if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    Some(PathBuf::from(val))
+}
+
+/// Default pace file for native `LocalCdpPool`: uses `GWM_PACE_FILE`/`GW_PACE_FILE` if set,
+/// otherwise automatically falls back to `$GWM_STATE_DIR/pace` (unless explicitly `off`/`none`)
+/// so parallel local CLI invocations always stagger by 2s and share 60s 429 cooldowns.
+pub fn default_pace_file_for_local_cdp() -> Option<PathBuf> {
+    if let Some(raw) = std::env::var_os("GWM_PACE_FILE").or_else(|| std::env::var_os("GW_PACE_FILE")) {
+        if raw.is_empty() {
+            return None;
+        }
+        let s = raw.to_string_lossy();
+        if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("none") {
+            return None;
+        }
+        return Some(PathBuf::from(raw));
+    }
+    let state_dir = crate::config::default_state_dir();
+    if ensure_private_dir(&state_dir).is_ok() {
+        Some(state_dir.join("pace"))
+    } else {
+        None
+    }
 }
 
 /// Cooperative multi-slot worker pool coordinated via Linux `flock` on launcher inodes.
@@ -295,12 +332,54 @@ impl Drop for SlotLease {
     }
 }
 
-fn make_pipe() -> Result<(OwnedFd, OwnedFd), GwError> {
-    let mut fds = [0 as RawFd; 2];
-    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+fn move_fd_above_stdio(fd: RawFd) -> Result<RawFd, GwError> {
+    if fd >= 3 {
+        return Ok(fd);
+    }
+    let new_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    unsafe {
+        libc::close(fd);
+    }
+    if new_fd < 0 {
         return Err(GwError::bad_gateway(WORKER_FAILED));
     }
-    unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
+    Ok(new_fd)
+}
+
+fn make_pipe() -> Result<(OwnedFd, OwnedFd), GwError> {
+    let mut fds = [0 as RawFd; 2];
+    #[cfg(target_os = "linux")]
+    {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(GwError::bad_gateway(WORKER_FAILED));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(GwError::bad_gateway(WORKER_FAILED));
+        }
+        for &fd in &fds {
+            if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+                unsafe {
+                    libc::close(fds[0]);
+                    libc::close(fds[1]);
+                }
+                return Err(GwError::bad_gateway(WORKER_FAILED));
+            }
+        }
+    }
+    let r = move_fd_above_stdio(fds[0])?;
+    let w = match move_fd_above_stdio(fds[1]) {
+        Ok(fd) => fd,
+        Err(e) => {
+            unsafe {
+                libc::close(r);
+            }
+            return Err(e);
+        }
+    };
+    unsafe { Ok((OwnedFd::from_raw_fd(r), OwnedFd::from_raw_fd(w))) }
 }
 
 fn set_nonblocking(fd: RawFd) -> Result<(), GwError> {
@@ -360,19 +439,34 @@ fn spawn_worker_posix(
             return Err(GwError::bad_gateway(WORKER_FAILED));
         }
         // dup2 clears FD_CLOEXEC on the target fds (0, 1, 2); all other O_CLOEXEC fds auto-close on exec.
-        let _ = libc::posix_spawn_file_actions_adddup2(&mut actions, in_r.as_raw_fd(), 0);
-        let _ = libc::posix_spawn_file_actions_adddup2(&mut actions, out_w.as_raw_fd(), 1);
-        let _ = libc::posix_spawn_file_actions_adddup2(&mut actions, err_w.as_raw_fd(), 2);
-        let _ = libc::posix_spawnattr_setflags(&mut attr, POSIX_SPAWN_SETSID);
-
-        let r = libc::posix_spawn(
-            &mut pid,
-            c_path.as_ptr(),
-            &actions,
-            &attr,
-            argv.as_ptr(),
-            envp.as_ptr(),
-        );
+        let mut setup_err = false;
+        setup_err |= libc::posix_spawn_file_actions_adddup2(&mut actions, in_r.as_raw_fd(), 0) != 0;
+        setup_err |= libc::posix_spawn_file_actions_adddup2(&mut actions, out_w.as_raw_fd(), 1) != 0;
+        setup_err |= libc::posix_spawn_file_actions_adddup2(&mut actions, err_w.as_raw_fd(), 2) != 0;
+        #[cfg(target_os = "linux")]
+        {
+            setup_err |= libc::posix_spawnattr_setflags(&mut attr, POSIX_SPAWN_SETSID) != 0;
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            setup_err |= libc::posix_spawnattr_setflags(
+                &mut attr,
+                libc::POSIX_SPAWN_SETPGROUP as libc::c_short,
+            ) != 0;
+            setup_err |= libc::posix_spawnattr_setpgroup(&mut attr, 0) != 0;
+        }
+        let r = if setup_err {
+            -1
+        } else {
+            libc::posix_spawn(
+                &mut pid,
+                c_path.as_ptr(),
+                &actions,
+                &attr,
+                argv.as_ptr(),
+                envp.as_ptr(),
+            )
+        };
         libc::posix_spawnattr_destroy(&mut attr);
         libc::posix_spawn_file_actions_destroy(&mut actions);
         r
@@ -396,15 +490,20 @@ fn spawn_worker_posix(
     Ok((pid, stdin, stdout, stderr))
 }
 
+#[cfg(target_os = "linux")]
 fn try_open_pidfd(pid: libc::pid_t) -> Option<OwnedFd> {
     let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid, 0 as libc::c_uint) } as RawFd;
     if fd >= 0 {
-        // Set O_NONBLOCK so AsyncFd can poll it via epoll.
         let _ = set_nonblocking(fd);
         Some(unsafe { OwnedFd::from_raw_fd(fd) })
     } else {
         None
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn try_open_pidfd(_pid: libc::pid_t) -> Option<OwnedFd> {
+    None
 }
 
 /// Non-blocking `waitpid(WNOHANG)` retrying `EINTR`.
@@ -472,6 +571,7 @@ fn sync_reap_process_group(pid: libc::pid_t) {
 /// Wait for `pid` to exit using Linux `pidfd` + Tokio epoll (zero thread blocking, zero SIGCHLD lock).
 /// Loops with `WNOHANG` + `clear_ready()` to guard against spurious epoll readiness, and retries `EINTR`.
 async fn wait_pid_async(pid: libc::pid_t, pidfd: Option<OwnedFd>) -> Option<i32> {
+    #[cfg(target_os = "linux")]
     if let Some(pfd) = pidfd {
         if let Ok(async_fd) = unsafe { AsyncFd::register(pfd) } {
             loop {
@@ -490,6 +590,8 @@ async fn wait_pid_async(pid: libc::pid_t, pidfd: Option<OwnedFd>) -> Option<i32>
             }
         }
     }
+    #[cfg(not(target_os = "linux"))]
+    let _ = pidfd;
     // Fallback if pidfd unavailable.
     tokio::task::spawn_blocking(move || waitpid_blocking_eintr(pid))
         .await
@@ -498,6 +600,7 @@ async fn wait_pid_async(pid: libc::pid_t, pidfd: Option<OwnedFd>) -> Option<i32>
 }
 
 /// Wait for `pid` to become reapable via `async_fd` within `budget`, guarding against spurious readiness.
+#[cfg(target_os = "linux")]
 async fn wait_pidfd_timeout(
     pid: libc::pid_t,
     async_fd: &AsyncFd<OwnedFd>,
@@ -609,6 +712,7 @@ impl Drop for ChildCleanupGuard {
                             return;
                         }
                         // Give child a brief window to react cleanly to stdin EOF.
+                        #[cfg(target_os = "linux")]
                         if let Some(pfd) = pidfd {
                             if let Ok(async_fd) = unsafe { AsyncFd::register(pfd) } {
                                 if wait_pidfd_timeout(pid, &async_fd, Duration::from_millis(200))
@@ -639,6 +743,8 @@ impl Drop for ChildCleanupGuard {
                                 return;
                             }
                         }
+                        #[cfg(not(target_os = "linux"))]
+                        let _ = pidfd;
                         // Non-pidfd async fallback: EOF grace -> SIGTERM -> SIGKILL.
                         tokio::time::sleep(Duration::from_millis(200)).await;
                         if waitpid_nohang(pid).is_some() {
@@ -772,11 +878,11 @@ pub async fn run_worker_call(
         let stderr_res = stderr_res.unwrap();
 
         let exit_code = wait_pid_async(pid, guard.pidfd.take()).await;
-        // Child has exited and been reaped; disarm guard to close stdin and release slot lease.
-        guard.disarm();
 
         if exit_code == Some(75) {
+            // Write backoff cooldown BEFORE releasing SlotLease so concurrent waiters observe it.
             pool.record_failure(BUSY).await;
+            guard.disarm();
             return Err(GwError::rate_limited(BUSY));
         }
         if exit_code != Some(0) {
@@ -795,8 +901,11 @@ pub async fn run_worker_call(
             } else {
                 GwError::bad_gateway(WORKER_FAILED)
             };
+            guard.disarm();
             return Err(err);
         }
+        // Child exited cleanly; disarm guard to close stdin and release slot lease.
+        guard.disarm();
 
         if write_res.is_err() {
             return Err(GwError::bad_gateway(WORKER_FAILED));
@@ -819,5 +928,446 @@ pub async fn run_worker_call(
     match result {
         Ok(inner) => inner,
         Err(_) => Err(GwError::timeout()),
+    }
+}
+
+// =============================================================================
+// In-process Native Rust CDP Cooperative Slot Pool & Unified WorkerBackend
+// =============================================================================
+
+fn open_flock_file(path: &Path, shared: bool) -> Result<Option<RawFd>, GwError> {
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| GwError::bad_request())?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(GwError::bad_gateway(BROWSER_UNAVAILABLE));
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        unsafe {
+            libc::close(fd);
+        }
+        return Err(GwError::bad_request());
+    }
+    let op = if shared {
+        libc::LOCK_SH | libc::LOCK_NB
+    } else {
+        libc::LOCK_EX | libc::LOCK_NB
+    };
+    if unsafe { libc::flock(fd, op) } != 0 {
+        unsafe {
+            libc::close(fd);
+        }
+        let err = std::io::Error::last_os_error().raw_os_error();
+        if err == Some(libc::EWOULDBLOCK) || err == Some(libc::EAGAIN) {
+            return Ok(None);
+        }
+        return Err(GwError::bad_gateway(BROWSER_UNAVAILABLE));
+    }
+    Ok(Some(fd))
+}
+
+struct CdpSlotLease {
+    slot: usize,
+    global_fd: RawFd,
+    slot_fd: RawFd,
+    busy: Arc<AtomicUsize>,
+}
+
+impl Drop for CdpSlotLease {
+    fn drop(&mut self) {
+        self.busy.fetch_sub(1, Ordering::Relaxed);
+        unsafe {
+            libc::close(self.slot_fd);
+            libc::close(self.global_fd);
+        }
+    }
+}
+
+/// Cooperative in-process Rust CDP slot pool sharing `alpha-mcp*.lock`, `GWM_PACE_FILE`,
+/// `/run/gemini-console/approved` login lease, and optional `WarmTabPool`.
+#[derive(Clone)]
+pub struct LocalCdpPool {
+    pub cdp_url: String,
+    pub slots: usize,
+    pub runtime_dir: PathBuf,
+    pub lock_prefix: String,
+    pub login_lease_path: PathBuf,
+    pub pace_file: Option<PathBuf>,
+    pub selectors: serde_json::Value,
+    pub warm_pool: Option<WarmTabPool>,
+    busy: Arc<AtomicUsize>,
+    cursor: Arc<AtomicUsize>,
+}
+
+impl LocalCdpPool {
+    pub fn new(
+        cdp_url: String,
+        slots: usize,
+        pace_file: Option<PathBuf>,
+        selectors_path: Option<&Path>,
+        enable_warm_pool: bool,
+    ) -> Result<Self, GwError> {
+        let ep = parse_cdp_url(&cdp_url)?;
+        if !(1..=MAX_WORKERS).contains(&slots) {
+            return Err(GwError::bad_request());
+        }
+        let runtime_dir = default_runtime_lock_dir();
+        let _ = ensure_private_dir(&runtime_dir);
+        let selectors = load_selectors(selectors_path)?;
+        let warm_pool = if enable_warm_pool {
+            Some(WarmTabPool::new(Duration::from_secs(300)))
+        } else {
+            None
+        };
+        Ok(Self {
+            cdp_url: ep.http_base,
+            slots,
+            runtime_dir,
+            lock_prefix: "alpha-mcp".to_string(),
+            login_lease_path: default_login_lease_path(),
+            pace_file,
+            selectors,
+            warm_pool,
+            busy: Arc::new(AtomicUsize::new(0)),
+            cursor: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    pub fn worker_count(&self) -> usize {
+        self.slots
+    }
+
+    pub fn busy_count(&self) -> usize {
+        self.busy.load(Ordering::Relaxed)
+    }
+
+    pub fn global_lock_path(&self) -> PathBuf {
+        self.runtime_dir.join(format!("{}.lock", self.lock_prefix))
+    }
+
+    pub fn slot_lock_path(&self, slot: usize) -> PathBuf {
+        self.runtime_dir
+            .join(format!("{}-{slot}.lock", self.lock_prefix))
+    }
+
+    pub fn is_login_lease_active(&self) -> bool {
+        let Ok(c_path) = CString::new(self.login_lease_path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        let fd = unsafe {
+            libc::open(
+                c_path.as_ptr(),
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return false;
+        }
+        let mut buf = [0u8; 256];
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+        unsafe {
+            libc::close(fd);
+        }
+        if n > 0 {
+            let text = String::from_utf8_lossy(&buf[..n as usize]);
+            if let Some(pos) = text.find("expires_at=") {
+                let num: String = text[pos + "expires_at=".len()..]
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if let Ok(exp) = num.parse::<u64>() {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    if now > exp {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    async fn acquire_slot(&self, timeout: Duration) -> Result<CdpSlotLease, GwError> {
+        let _ = ensure_private_dir(&self.runtime_dir);
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            if std::time::Instant::now() >= deadline {
+                return Err(if self.is_login_lease_active() {
+                    GwError::rate_limited(BUSY)
+                } else {
+                    GwError::timeout()
+                });
+            }
+            if self.is_login_lease_active() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            let Some(global_fd) = open_flock_file(&self.global_lock_path(), true)? else {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            let start = self.cursor.fetch_add(1, Ordering::Relaxed) % self.slots;
+            let mut chosen: Option<(usize, RawFd)> = None;
+            for i in 0..self.slots {
+                let slot = ((start + i) % self.slots) + 1;
+                if let Some(sfd) = open_flock_file(&self.slot_lock_path(slot), false)? {
+                    chosen = Some((slot, sfd));
+                    break;
+                }
+            }
+            let Some((slot, slot_fd)) = chosen else {
+                unsafe {
+                    libc::close(global_fd);
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            };
+            match admit_pace_with_clock(self.pace_file.as_deref(), None, monotonic_ms) {
+                Ok(true) => {
+                    if self.is_login_lease_active() {
+                        unsafe {
+                            libc::close(slot_fd);
+                            libc::close(global_fd);
+                        }
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                    self.busy.fetch_add(1, Ordering::Relaxed);
+                    return Ok(CdpSlotLease {
+                        slot,
+                        global_fd,
+                        slot_fd,
+                        busy: self.busy.clone(),
+                    });
+                }
+                Ok(false) => {
+                    unsafe {
+                        libc::close(slot_fd);
+                        libc::close(global_fd);
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => {
+                    unsafe {
+                        libc::close(slot_fd);
+                        libc::close(global_fd);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
+
+    pub async fn record_failure(&self, tag: &str) {
+        if cooldown_seconds(tag).is_none() || self.pace_file.is_none() {
+            return;
+        }
+        for _ in 0..100 {
+            match admit_pace_with_clock(self.pace_file.as_deref(), Some(tag), monotonic_ms) {
+                Ok(true) | Err(_) => return,
+                Ok(false) => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    }
+
+    pub async fn run_call(
+        &self,
+        req: &WorkerRequest,
+        timeout: Duration,
+        stream_tx: Option<mpsc::UnboundedSender<CdpStreamEvent>>,
+    ) -> Result<WorkerEnvelope, GwError> {
+        let start = std::time::Instant::now();
+        let lease = self.acquire_slot(timeout).await?;
+        let remaining = timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            return Err(GwError::timeout());
+        }
+        let mut bounded_req = req.clone();
+        bounded_req.timeout_sec = remaining.as_secs().max(1);
+        let opts = CdpRunOptions::default_for(self.cdp_url.clone(), lease.slot, self.selectors.clone());
+        let res = execute_cdp_request(&bounded_req, &opts, self.warm_pool.as_ref(), stream_tx).await;
+        if let Err(ref err) = res {
+            self.record_failure(err.code).await;
+        }
+        let slot_for_warm = lease.slot;
+        drop(lease);
+
+        // Asynchronously warm next fresh blank tab in background if WarmTabPool is enabled.
+        if let Some(ref wp) = self.warm_pool {
+            let wp_c = wp.clone();
+            let opts_c = CdpRunOptions::default_for(
+                self.cdp_url.clone(),
+                slot_for_warm,
+                self.selectors.clone(),
+            );
+            tokio::spawn(async move {
+                wp_c.warm_slot(opts_c).await;
+            });
+        }
+        res
+    }
+
+    /// Strict GW-MCP-03 read-only health probe: `/json/version` + read-only `/proc/locks` (Linux).
+    pub async fn probe_health(&self) -> serde_json::Value {
+        let (cdp_reachable, browser, protocol_version, cdp_error) =
+            match probe_cdp_version(&self.cdp_url, Duration::from_millis(1500)).await {
+                Ok(v) => (
+                    true,
+                    v.get("Browser").and_then(|x| x.as_str()).map(String::from),
+                    v.get("Protocol-Version")
+                        .and_then(|x| x.as_str())
+                        .map(String::from),
+                    None,
+                ),
+                Err(e) => (false, None, None, Some(e.code.to_string())),
+            };
+        let login_lease = self.is_login_lease_active();
+        let (global_locked, slot_statuses) = self.probe_locks_readonly();
+        let free_slots = if login_lease || global_locked {
+            0
+        } else {
+            slot_statuses.iter().filter(|(_, busy)| !*busy).count()
+        };
+        let slots_json: Vec<serde_json::Value> = slot_statuses
+            .into_iter()
+            .map(|(slot, busy)| serde_json::json!({"slot": slot, "busy": busy}))
+            .collect();
+        serde_json::json!({
+            "cdpUrl": self.cdp_url,
+            "cdpReachable": cdp_reachable,
+            "browser": browser,
+            "protocolVersion": protocol_version,
+            "cdpError": cdp_error,
+            "loginLeaseActive": login_lease,
+            "globalExclusiveLocked": global_locked,
+            "totalSlots": self.slots,
+            "freeSlots": free_slots,
+            "busySlots": self.slots.saturating_sub(free_slots),
+            "slots": slots_json,
+        })
+    }
+
+    fn probe_locks_readonly(&self) -> (bool, Vec<(usize, bool)>) {
+        #[cfg(target_os = "linux")]
+        if let Ok(text) = std::fs::read_to_string("/proc/locks") {
+            let mut writes = HashSet::new();
+            let mut all_locks = HashSet::new();
+            for line in text.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() >= 6
+                    && parts[1] == "FLOCK"
+                    && parts[2] == "ADVISORY"
+                    && (parts[3] == "WRITE" || parts[3] == "READ")
+                {
+                    let key = parts[5].to_ascii_lowercase();
+                    all_locks.insert(key.clone());
+                    if parts[3] == "WRITE" {
+                        writes.insert(key);
+                    }
+                }
+            }
+            let fmt_key = |p: &Path| -> Option<String> {
+                let c = CString::new(p.as_os_str().as_bytes()).ok()?;
+                let mut st: libc::stat = unsafe { std::mem::zeroed() };
+                if unsafe { libc::lstat(c.as_ptr(), &mut st) } != 0 {
+                    return None;
+                }
+                let d = st.st_dev as u64;
+                let major = ((d >> 8) & 0xfff) | ((d >> 32) & !0xfff);
+                let minor = (d & 0xff) | ((d >> 12) & 0xffff_ff00);
+                Some(format!("{major:02x}:{minor:02x}:{}", st.st_ino))
+            };
+            let global_locked = fmt_key(&self.global_lock_path())
+                .map(|k| writes.contains(&k))
+                .unwrap_or(false);
+            let mut statuses = Vec::with_capacity(self.slots);
+            for slot in 1..=self.slots {
+                let busy = fmt_key(&self.slot_lock_path(slot))
+                    .map(|k| all_locks.contains(&k))
+                    .unwrap_or(false);
+                statuses.push((slot, busy));
+            }
+            return (global_locked, statuses);
+        }
+        // Fallback (macOS or /proc/locks unavailable): report based on in-process busy count.
+        let busy_n = self.busy_count();
+        let statuses = (1..=self.slots).map(|s| (s, s <= busy_n)).collect();
+        (false, statuses)
+    }
+
+    pub async fn shutdown(&self) {
+        if let Some(ref wp) = self.warm_pool {
+            wp.close_all().await;
+        }
+    }
+}
+
+/// Unified worker backend: either native in-process Rust CDP or external/SSH worker executables.
+#[derive(Clone)]
+pub enum WorkerBackend {
+    LocalCdp(LocalCdpPool),
+    ExternalWorkers(SlotPool),
+}
+
+impl WorkerBackend {
+    pub fn worker_count(&self) -> usize {
+        match self {
+            Self::LocalCdp(p) => p.worker_count(),
+            Self::ExternalWorkers(p) => p.worker_count(),
+        }
+    }
+
+    pub fn busy_count(&self) -> usize {
+        match self {
+            Self::LocalCdp(p) => p.busy_count(),
+            Self::ExternalWorkers(p) => p.busy_count(),
+        }
+    }
+
+    pub fn supports_live_streaming(&self) -> bool {
+        matches!(self, Self::LocalCdp(_))
+    }
+
+    pub async fn execute(
+        &self,
+        req: &WorkerRequest,
+        timeout: Duration,
+        stream_tx: Option<mpsc::UnboundedSender<CdpStreamEvent>>,
+    ) -> Result<WorkerEnvelope, GwError> {
+        match self {
+            Self::LocalCdp(pool) => pool.run_call(req, timeout, stream_tx).await,
+            Self::ExternalWorkers(pool) => {
+                let env = run_worker_call(pool, req, timeout).await?;
+                if let Some(tx) = stream_tx {
+                    let _ = tx.send(CdpStreamEvent::Complete(env.clone()));
+                }
+                Ok(env)
+            }
+        }
+    }
+
+    pub async fn drain_and_shutdown(&self) {
+        match self {
+            Self::LocalCdp(p) => p.shutdown().await,
+            Self::ExternalWorkers(p) => {
+                p.begin_shutdown();
+                p.drain_reapers().await;
+            }
+        }
+    }
+
+    pub async fn probe_health(&self) -> Option<serde_json::Value> {
+        match self {
+            Self::LocalCdp(p) => Some(p.probe_health().await),
+            Self::ExternalWorkers(_) => None,
+        }
     }
 }

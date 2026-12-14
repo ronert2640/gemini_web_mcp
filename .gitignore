@@ -1,0 +1,13 @@
+# Rust build artifacts
+/target/
+rust/target/
+
+# Node / JS
+node_modules/
+
+# OS / Editor / Temp
+.DS_Store
+*.swp
+*.swo
+*.gwm.bak
+*.log

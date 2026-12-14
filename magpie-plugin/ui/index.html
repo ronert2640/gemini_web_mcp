@@ -154,11 +154,17 @@
         `Free slots: ${p.freeSlots}/${p.totalSlots}` +
         (p.loginLeaseActive ? " · LOGIN LEASE ACTIVE" : "");
       const grid = document.getElementById("slotGrid");
-      grid.innerHTML = "";
+      grid.textContent = "";
       for (const s of p.slots || []) {
         const div = document.createElement("div");
         div.className = "slot";
-        div.innerHTML = `<span>slot-${s.slot}</span><span class="badge ${s.busy ? "warn" : "ok"}">${s.busy ? "busy" : "free"}</span>`;
+        const label = document.createElement("span");
+        label.textContent = `slot-${s.slot}`;
+        const badge = document.createElement("span");
+        badge.className = `badge ${s.busy ? "warn" : "ok"}`;
+        badge.textContent = s.busy ? "busy" : "free";
+        div.appendChild(label);
+        div.appendChild(badge);
         grid.appendChild(div);
       }
 

@@ -1,5 +1,5 @@
 [Unit]
-Description=Gemini Web MCP (gwm) Loopback HTTP/SSE Gateway
+Description=Gemini Web MCP (gwm) Loopback HTTP/SSE Gateway (Single-Binary Rust)
 After=network.target gwm-browser.service
 Wants=gwm-browser.service
 
@@ -8,15 +8,14 @@ Type=simple
 UMask=0077
 # Note: gateway.env must contain absolute paths (systemd EnvironmentFile= does not expand $HOME).
 EnvironmentFile=%h/.config/gwm/gateway.env
-# Python gateway (or swap ExecStart to Rust `gwm gateway --host 127.0.0.1 --port 8765 --allow-prompt-ref %h/.local/state/gwm/prompt-ref`,
-# which discovers workers via GWM_STATE_DIR/GWM_SLOTS from gateway.env or explicit --worker flags).
-ExecStart=/usr/local/bin/gwm-gateway --host 127.0.0.1 --port 8765 --allow-prompt-ref %h/.local/state/gwm/prompt-ref
+# Native local CDP by default (or automatically uses GWM_STATE_DIR/workers/worker-1..N if present for SSH mode).
+ExecStart=%h/.local/bin/gwm gateway --host 127.0.0.1 --port 8765 --allow-prompt-ref %h/.local/state/gwm/prompt-ref
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
-ReadWritePaths=%h/.local/state/gwm
+ReadWritePaths=%h/.local/state/gwm %t
 
 [Install]
 WantedBy=default.target
