@@ -4,7 +4,24 @@
 
 **Single-binary Rust loopback-only MCP bridge, multi-protocol lossless LLM harness gateway (OpenAI / Anthropic / Gemini), native Chrome DevTools Protocol (CDP) multi-slot engine, and thin Magpie plugin for Gemini Web.**
 
-`gwm` (`v0.2.0`) compiles the entire control plane, HTTP/SSE gateway, stdio MCP server, durable tasks, parallel multi-agent delegation, zero-dependency 1-click Web Login bridge, and Chrome DevTools Protocol driver into **one `3.71 MiB` Rust binary (`4.7 MiB` idle RSS)** with **zero Python and zero Node.js runtime dependencies** (optional thin Node 22 adapter retained only for the Magpie desktop plugin UI). It runs natively on **Linux and macOS**, supports both local Chromium and remote SSH/VPS browser hosts, streams tokens live by default, and enforces strict zero-cookie-extraction and honest `usage: null` accounting.
+### Why `gwm`?
+
+1. **Put Your Gemini Web Quota to Work Across Every Harness**: Plug your Gemini Web subscription directly into **AGY, Codex CLI, Pi Agent, Claude Code, OpenCode, Magpie, and MCP hosts** via lossless OpenAI / Anthropic / Gemini APIs with live streaming and cooperative multi-slot parallelism — no wasted web quota.
+2. **Real Chrome Manual Sign-In — Zero Cookie Extraction, Low Risk**: Sign in interactively yourself inside a dedicated real Chrome profile. `gwm` **never** extracts/decrypts cookies or Keychain secrets, never spoofs private reverse-engineered endpoints, and enables shared monotonic launch pacing + automatic 429 cooldown by default to stay close to normal human browser usage and minimize account-ban risk.
+3. **One Binary, Zero Runtime Dependencies, Ready in 3 Commands**: Compiles into **one `3.71 MiB` Rust binary (`4.7 MiB` idle RSS)** on **Linux & macOS** with zero Python/Node runtime required:
+
+```bash
+# 1. Install, initialize, and start dedicated Chrome + local gateway
+./install.sh && gwm init && gwm up
+
+# 2. Sign in once manually (opens Chrome locally; on headless Linux, gives a 1-click Web Login URL — zero device codes)
+gwm login                         # remote LAN server: gwm login --web --web-host <LAN-IP>
+
+# 3. Connect your favorite harness in one command (claude / codex / pi / opencode / agy / mcp)
+gwm connect claude --write        # or: gwm launch claude | gwm connect codex --write | gwm connect mcp --write
+```
+
+`gwm` (`v0.2.0`) runs natively on **Linux and macOS**, supports both local Chromium and remote SSH/VPS browser hosts, streams tokens live by default, and enforces strict zero-cookie-extraction and honest `usage: null` accounting (optional thin Node 22 adapter retained only for the Magpie desktop plugin UI).
 
 ---
 

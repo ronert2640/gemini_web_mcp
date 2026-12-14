@@ -4,7 +4,24 @@
 
 **面向 Gemini Web 的单一 Rust 二进制仅回环 MCP 桥接、多协议无损大模型网关（OpenAI / Anthropic / Gemini）、原生 Chrome DevTools Protocol (CDP) 多槽位引擎与轻量 Magpie 插件。**
 
-`gwm`（`v0.2.0`）将原本分离的 Python 控制面与 Node.js CDP 驱动完整收敛为**单个 `3.71 MiB` 的 Rust 二进制文件（空闲 RSS 仅 `4.7 MiB`）**，内置零依赖一键网页登录桥接，运行期**零 Python / 零 Node.js 依赖**（仅 Magpie 桌面端薄适配器保留轻量 Node 22 UI 壳）。原生支持 **Linux 与 macOS**，同时兼容本机直连 Chromium 与远程 SSH/VPS 浏览器宿主机，默认开启实时增量流式输出，并严守零 Cookie 抽取与诚实记账（`usage: null`）安全红线。
+### 解决什么痛点？
+
+1. **把 Gemini Web 额度直接接入各类 Harness，充分利用订阅额度**：将 Gemini Web 无损接入 **AGY / Codex CLI / Pi Agent / Claude Code / OpenCode / Magpie / MCP** 等主流编程客户端，原生兼容 OpenAI / Anthropic / Gemini 协议，默认实时流式输出 + 多槽位并行，不再浪费网页端额度。
+2. **真实 Chrome 手动登录，零 Cookie 抽取，避免逆向封号风险**：全程在独立真实 Chrome 配置目录中由本人手动登录，**绝不读取或解密浏览器 Cookie / Keychain**、不走逆向私有接口，默认启用跨进程单调节流与 429 自动冷却，贴近真实浏览器行为，最大程度降低风控与封号风险。
+3. **单文件零依赖，3 条命令即可开箱上手**：编译为单个 **`3.71 MiB` Rust 二进制**（空闲内存仅 `4.7 MiB`，零 Python / 零 Node 运行时依赖，原生支持 Linux 与 macOS）：
+
+```bash
+# 1. 一键安装、初始化并启动专用 Chrome + 本地网关
+./install.sh && gwm init && gwm up
+
+# 2. 手动登录 Google 账号（桌面直接打开 Chrome；无头 Linux 服务器自动生成 15 分钟一键网页登录链接，免设备码）
+gwm login                         # 远程内网服务器可用: gwm login --web --web-host <LAN-IP>
+
+# 3. 一键接入你的 Harness（支持 claude / codex / pi / opencode / agy / mcp）
+gwm connect claude --write        # 或: gwm launch claude | gwm connect codex --write | gwm connect mcp --write
+```
+
+`gwm`（`v0.2.0`）同时兼容本机直连 Chromium 与远程 SSH/VPS 浏览器宿主机，默认开启实时增量流式输出，严守零 Cookie 抽取与诚实记账（`usage: null`）安全红线（仅 Magpie 桌面端薄适配器保留轻量 Node 22 UI 壳）。
 
 ---
 
