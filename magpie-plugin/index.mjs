@@ -225,7 +225,12 @@ export const GwmPlugin = async (input = {}, options = {}) => {
               )
             }
             const activePort = svc.port || port
-            const target = `http://${DEFAULT_LOCAL_HOST}:${activePort}${parsedUrl.pathname}${parsedUrl.search}`
+            // Magpie always sends OpenAI harness fields (max_tokens, stream_options, temperature, etc.)
+            // to @ai-sdk/openai-compatible providers; route /v1/* through Rust gwm's lossless /raw/v1/* profile.
+            const forwardPath = parsedUrl.pathname.startsWith("/v1/")
+              ? `/raw${parsedUrl.pathname}`
+              : parsedUrl.pathname
+            const target = `http://${DEFAULT_LOCAL_HOST}:${activePort}${forwardPath}${parsedUrl.search}`
             const localApiKey = svc?.store?.get?.()?.apiKey || readStoredApiKey(options.dataDir || defaultDataDir())
             if (localApiKey) {
               headers.set("authorization", `Bearer ${localApiKey}`)

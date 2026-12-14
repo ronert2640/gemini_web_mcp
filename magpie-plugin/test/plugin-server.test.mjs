@@ -232,6 +232,28 @@ test("Thin server.mjs proxies API/SSE/health to upstream Rust gwm gateway with H
     assert.ok(upstreamCalls.some((c) => c.url === "/v1/chat/completions"))
     assert.ok(upstreamCalls.some((c) => c.url === "/v1/messages"))
     assert.ok(upstreamCalls.some((c) => c.url === "/health"))
+
+    // Regression: Magpie local provider loader routes /v1/* through lossless /raw/v1/* so
+    // Magpie-injected fields (max_tokens, stream_options) never trigger GW_INVALID_REQUEST.
+    const localLoaded = await plugin.auth.loader(() => ({ key: "local" }))
+    const localRes = await localLoaded.fetch(
+      new Request(`${VIRTUAL_BASE_URL}/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "gemini-4-hydrogen-chat-low",
+          max_tokens: 65536,
+          stream: true,
+          stream_options: { include_usage: true },
+          messages: [{ role: "user", content: "via magpie local" }],
+        }),
+      }),
+    )
+    assert.equal(localRes.status, 200)
+    assert.ok(
+      upstreamCalls.some((c) => c.url === "/raw/v1/chat/completions"),
+      "local Magpie loader must forward /v1/* to /raw/v1/* on Rust gwm gateway",
+    )
   } finally {
     await svc.stop()
     await new Promise((r) => mockRustGateway.close(r))
