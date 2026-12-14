@@ -34,6 +34,7 @@ gwm connect claude --write        # 或: gwm launch claude | gwm connect codex -
 | :--- | :--- | :--- | :--- |
 | **单一 Rust 二进制 `gwm`** | `rust/`（`Cargo.toml`） | Rust（原生异步） | 统一 `3.71 MiB` 单文件（空闲 RSS `4.7 MiB`）：内置 `gwm gateway`（OpenAI Chat/Responses、Anthropic `/v1/messages` + `count_tokens`、Gemini SSE、`/raw/*`、`--allow-prompt-ref`、`--tool-bridge`）、`gwm worker`（原生 Rust CDP + 内嵌 `page.js` 与中英 `selectors.json`）、`gwm login --web`（内置一键 CDP 网页登录桥接）、`gwm mcp`（`gemini_ask`、持久化 `gemini_task_*`）、`gwm agents`（`gemini_delegate` `1..12` 角色并行）、`gwm remote-mcp` 以及产品级 CLI（`up`/`down`/`status`/`login`/`init`/`doctor`/`connect`/`launch`/`relay`/`ask`）。 |
 | **轻量 Magpie 插件** | `magpie-plugin/` | Node.js 22 ESM | 薄壳 Magpie Provider（`GwmPlugin`，默认控制台端口 `14330`，支持 `local` 托管本地 Rust `gwm gateway` 与 `remote` 远程 SSH 网关转发），提供侧边栏 Console UI 与 `GW-MCP-03` 只读状态面板。 |
+| **Antigravity 原生插件** | `extensions/antigravity/` | 声明式插件包 | 一行 `agy plugin install` 直接为 Antigravity 装好 `gwm mcp`、内置 `gwm-worker` 子代理、安全规则与 `gwm` Skill（零 Node/Python 依赖）。 |
 | **一键安装与脱敏模板** | `install.sh`、`templates/` | Bash / systemd | 一键编译安装脚本 `./install.sh`，以及本地 Xvfb Chromium、远程 SSH 槽位启动器（`worker.sh.example` + 直接调用 `gwm worker` 的 `run-next.sh.example`）和安全加固 systemd 单元（`UMask=0077`）。 |
 
 ### 核心特性
@@ -270,14 +271,18 @@ codex exec --skip-git-repo-check --ephemeral --sandbox read-only \
   -m gemini-4-carbon-chat-high -
 ```
 
-### 3. Pi Agent 与 AGY CLI（Gemini SSE + Prompt-Ref 旁路）
+### 3. Pi Agent 与 AGY CLI（原生插件一键安装 / Gemini SSE + Prompt-Ref 旁路）
 
 ```bash
+# Antigravity 一行安装原生插件（自动挂载 gwm mcp + 内置 gwm-worker 子代理 + Skill）：
+agy plugin install https://github.com/ronert2640/gemini_web_mcp/tree/main/extensions/antigravity
+
+# 或生成网关接入配置：
 gwm connect pi
 gwm connect agy
 ```
 
-当单次 Prompt 超过 AGY 192 KB 内联上限时，将正文以 `0600` 权限写入 `$GWM_PROMPT_REF_DIR/<32位十六进制ID>`，再通过 `/raw/` 发送约 80 字节指针 `GW_PROMPT_REF:<id>:<sha256>`。
+详情见 [extensions/antigravity/README.md](extensions/antigravity/README.md)。当单次 Prompt 超过 AGY 192 KB 内联上限时，将正文以 `0600` 权限写入 `$GWM_PROMPT_REF_DIR/<32位十六进制ID>`，再通过 `/raw/` 发送约 80 字节指针 `GW_PROMPT_REF:<id>:<sha256>`。
 
 ### 4. Magpie 原生插件
 

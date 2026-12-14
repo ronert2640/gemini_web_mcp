@@ -296,7 +296,25 @@ fn hygiene_templates_installer_systemd_and_ci() {
         "magpie-plugin package.json version {pkg_ver} must match PACKAGE_VERSION in lib/constants.mjs"
     );
 
-    // 7. Standalone CI & legal files
+    // 7. Native Antigravity plugin bundle (`extensions/antigravity/`)
+    let agy_dir = root.join("extensions/antigravity");
+    let agy_manifest: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(agy_dir.join("plugin.json")).expect("missing extensions/antigravity/plugin.json"),
+    )
+    .expect("valid extensions/antigravity/plugin.json");
+    assert_eq!(agy_manifest["name"], "gwm");
+    let agy_mcp: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(agy_dir.join("mcp_config.json")).expect("missing mcp_config.json"),
+    )
+    .expect("valid mcp_config.json");
+    assert_eq!(agy_mcp["mcpServers"]["mcp"]["command"], "gwm");
+    let agy_worker = fs::read_to_string(agy_dir.join("agents/gwm-worker.md")).unwrap();
+    assert!(agy_worker.contains("name: gwm-worker") && agy_worker.contains("subagent: true"));
+    assert!(agy_dir.join("rules/AGENTS.md").is_file());
+    assert!(agy_dir.join("skills/gwm/SKILL.md").is_file());
+    assert!(agy_dir.join("README.md").is_file());
+
+    // 8. Standalone CI & legal files
     let ci_text = fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap();
     assert!(!ci_text.contains("working-directory:"));
     assert!(!ci_text.contains("paths:"));

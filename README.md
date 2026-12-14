@@ -34,6 +34,7 @@ gwm connect claude --write        # or: gwm launch claude | gwm connect codex --
 | :--- | :--- | :--- | :--- |
 | **Single-Binary Rust `gwm`** | `rust/` (`Cargo.toml`) | Rust (native async) | Unified `3.71 MiB` binary (`4.7 MiB` idle RSS): `gwm gateway` (OpenAI Chat/Responses, Anthropic `/v1/messages` + `count_tokens`, Gemini SSE, `/raw/*`, `--allow-prompt-ref`, `--tool-bridge`), `gwm worker` (native Rust CDP + embedded `page.js` + EN/zh-CN `selectors.json`), `gwm login --web` (1-click CDP screencast web login), `gwm mcp` (`gemini_ask`, durable `gemini_task_*`), `gwm agents` (`gemini_delegate` `1..12`-role parallel), `gwm remote-mcp`, and product CLI (`up`/`down`/`status`/`login`/`init`/`doctor`/`connect`/`launch`/`relay`/`ask`). |
 | **Thin Magpie Plugin** | `magpie-plugin/` | Node.js 22 ESM | Lightweight Magpie provider (`GwmPlugin`, default console port `14330`, `local` supervised Rust `gwm gateway` or `remote` SSH-tunneled gateway forwarding) with sidebar Console UI and `GW-MCP-03` read-only status panel. |
+| **Antigravity Native Plugin** | `extensions/antigravity/` | Declarative Plugin | One-command `agy plugin install` bundle mounting `gwm mcp`, bundled `gwm-worker` subagent, safety rules, and `gwm` skill with zero Node/Python runtime. |
 | **Templates & Installer** | `install.sh`, `templates/` | Bash / systemd | Single-command release installer (`./install.sh`) plus hardened, sanitized templates for local Xvfb Chromium, remote SSH slot launchers (`worker.sh.example` + `run-next.sh.example` invoking `gwm worker`), and systemd units (`UMask=0077`). |
 
 ### Key Capabilities
@@ -270,14 +271,18 @@ codex exec --skip-git-repo-check --ephemeral --sandbox read-only \
   -m gemini-4-carbon-chat-high -
 ```
 
-### 3. Pi Agent (`models.json`) & AGY CLI (Gemini SSE + Prompt-Ref)
+### 3. Pi Agent (`models.json`) & AGY CLI (Native Plugin / Gemini SSE + Prompt-Ref)
 
 ```bash
+# One-command Antigravity plugin install (mounts gwm mcp + bundled gwm-worker subagent + skill):
+agy plugin install https://github.com/ronert2640/gemini_web_mcp/tree/main/extensions/antigravity
+
+# Or generate direct gateway client config:
 gwm connect pi
 gwm connect agy
 ```
 
-For prompts exceeding AGY's 192 KB inline limit, write the prompt to `$GWM_PROMPT_REF_DIR/<32-hex-id>` (`chmod 0600`) and send the 80-byte pointer `GW_PROMPT_REF:<id>:<sha256>` via `/raw/`.
+See [extensions/antigravity/README.md](extensions/antigravity/README.md). For prompts exceeding AGY's 192 KB inline limit, write the prompt to `$GWM_PROMPT_REF_DIR/<32-hex-id>` (`chmod 0600`) and send the 80-byte pointer `GW_PROMPT_REF:<id>:<sha256>` via `/raw/`.
 
 ### 4. Magpie Native Plugin
 

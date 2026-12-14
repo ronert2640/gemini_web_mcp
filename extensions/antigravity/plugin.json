@@ -1,0 +1,24 @@
+{
+  "name": "gwm",
+  "displayName": "GWM Gemini Web Bridge",
+  "version": "0.2.0",
+  "description": "Use your Gemini Web subscription (Gemini 4 Carbon, Neon, Hydrogen) inside Antigravity via the single-binary Rust gwm MCP server and bundled gwm-worker subagent — real Chrome manual sign-in, zero cookie extraction.",
+  "author": {
+    "name": "gemini_web_mcp",
+    "url": "https://github.com/ronert2640/gemini_web_mcp"
+  },
+  "homepage": "https://github.com/ronert2640/gemini_web_mcp",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ronert2640/gemini_web_mcp"
+  },
+  "license": "MIT",
+  "keywords": [
+    "gemini-web",
+    "mcp",
+    "gwm",
+    "rust",
+    "subagent",
+    "antigravity"
+  ]
+}
