@@ -14,8 +14,9 @@
 # 1. 一键安装、初始化并启动专用 Chrome + 本地网关
 ./install.sh && gwm init && gwm up
 
-# 2. 手动登录 Google 账号（桌面直接打开 Chrome；无头 Linux 服务器自动生成 15 分钟一键网页登录链接，免设备码）
-gwm login                         # 远程内网服务器可用: gwm login --web --web-host <LAN-IP>
+# 2. 手动登录 Google 账号（远端无桌面/无开放端口服务器，直接手机扫码在手机浏览器登录，登完自动销毁隧道进程！）
+gwm login --tunnel                # 自动下载官方校验版 cloudflared 并生成二维码，零手动安装，登完即毁
+# 本地桌面或内网直连: gwm login  /  gwm login --web --web-host <LAN-IP>
 
 # 3. 一键接入你的 Harness（支持 claude / codex / pi / opencode / agy / mcp）
 gwm connect claude --write        # 或: gwm launch claude | gwm connect codex --write | gwm connect mcp --write
@@ -202,10 +203,10 @@ gwm up
 
 # 4. 在专用浏览器配置目录完成人工交互登录（绝不抽取 Cookie）
 gwm login
-# 无头 Linux / 内网服务器一键临时网页登录（免设备码，15 分钟自动过期）：
-# gwm login --web --web-host <LAN-IP>
+# 远端无桌面、无开放端口的服务器（自动下载校验版 cloudflared + 终端二维码，手机浏览器扫码即登，登完自动销毁进程）：
+# gwm login --tunnel
 # 已登录状态下切换 Google 账号：
-# gwm login --force --web --web-host <LAN-IP>
+# gwm login --force --tunnel        # 或内网直连: gwm login --force --web --web-host <LAN-IP>
 
 # 5. 运行全链路自检与实时页面选择器探测
 gwm doctor --probe-ui

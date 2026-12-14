@@ -14,8 +14,9 @@
 # 1. Install, initialize, and start dedicated Chrome + local gateway
 ./install.sh && gwm init && gwm up
 
-# 2. Sign in once manually (opens Chrome locally; on headless Linux, gives a 1-click Web Login URL — zero device codes)
-gwm login                         # remote LAN server: gwm login --web --web-host <LAN-IP>
+# 2. Sign in once manually (opens Chrome locally; on remote headless Linux with no open ports, scan QR code on your phone!)
+gwm login --tunnel                # auto-downloads official cloudflared, prints phone QR code, destroys tunnel right after login
+# Local desktop or LAN: gwm login  /  gwm login --web --web-host <LAN-IP>
 
 # 3. Connect your favorite harness in one command (claude / codex / pi / opencode / agy / mcp)
 gwm connect claude --write        # or: gwm launch claude | gwm connect codex --write | gwm connect mcp --write
@@ -202,10 +203,10 @@ gwm up
 
 # 4. Sign in once interactively inside the dedicated Chrome profile (zero cookie extraction)
 gwm login
-# On headless Linux / remote LAN servers (1-click 15-min auto-expiring Web Login, zero device codes):
-# gwm login --web --web-host <LAN-IP>
+# On remote headless Linux with NO open inbound ports (scan QR code on your phone browser, auto-destroys tunnel after login):
+# gwm login --tunnel
 # To switch Google accounts on an already signed-in Chrome:
-# gwm login --force --web --web-host <LAN-IP>
+# gwm login --force --tunnel        # or LAN: gwm login --force --web --web-host <LAN-IP>
 
 # 5. Verify permissions, loopback CDP, and live DOM selectors
 gwm doctor --probe-ui

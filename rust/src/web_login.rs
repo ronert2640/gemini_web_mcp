@@ -8,22 +8,30 @@
 //! - Binds strictly to loopback (`127.0.0.1`/`::1`) by default, or an explicit private LAN /
 //!   Tailscale IP (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`); rejects `0.0.0.0` & public IPs.
 
+use std::fs;
+use std::io::{BufRead, BufReader};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
+use qrcode::render::unicode::Dense1x2;
+use qrcode::QrCode;
 use serde_json::{json, Value};
 use subtle::ConstantTimeEq;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 
 use crate::cdp::{list_targets, probe_cdp_version, CdpSession, GEMINI_APP_URL};
-use crate::config::parse_cdp_url;
-use crate::protocol::{GwError, BROWSER_UNAVAILABLE};
+use crate::config::{ensure_private_dir, parse_cdp_url, which_in_path};
+use crate::protocol::{random_hex_8, sha256_hex, GwError, BROWSER_UNAVAILABLE, WORKER_FAILED};
 use crate::remote_mcp::generate_stealth_secret;
 
 /// Validate web-login bind host: loopback OR RFC1918 private LAN OR RFC6598 CGNAT/Tailscale.
@@ -84,6 +92,7 @@ pub struct RunningWebLogin {
     pub url: String,
     pub bind_addr: SocketAddr,
     pub token: String,
+    extra_host: Arc<StdRwLock<Option<String>>>,
     shutdown_tx: watch::Sender<LoginShutdown>,
     active_clients: Arc<AtomicUsize>,
     verify_rx: Option<mpsc::UnboundedReceiver<()>>,
@@ -93,6 +102,18 @@ pub struct RunningWebLogin {
 impl RunningWebLogin {
     pub fn take_verify_rx(&mut self) -> Option<mpsc::UnboundedReceiver<()>> {
         self.verify_rx.take()
+    }
+
+    /// Allow a single exact ephemeral Cloudflare Quick Tunnel hostname (`<sub.trycloudflare.com>`).
+    pub fn set_tunnel_host(&self, host: &str) -> Result<(), GwError> {
+        let lower = host.trim().to_ascii_lowercase();
+        if !is_valid_trycloudflare_host(&lower) {
+            return Err(GwError::bad_request());
+        }
+        if let Ok(mut g) = self.extra_host.write() {
+            *g = Some(lower);
+        }
+        Ok(())
     }
 
     pub fn notify_authenticated(&self) {
@@ -175,6 +196,8 @@ pub async fn start_web_login_server(
 
     let token_arc = Arc::new(token.clone());
     let cdp_arc = Arc::new(cdp_url);
+    let extra_host = Arc::new(StdRwLock::new(None::<String>));
+    let extra_host_srv = Arc::clone(&extra_host);
     let sd_rx_clone = shutdown_rx.clone();
     let active_clients = Arc::new(AtomicUsize::new(0));
     let active_clients_srv = Arc::clone(&active_clients);
@@ -191,11 +214,12 @@ pub async fn start_web_login_server(
                     let Ok((stream, _)) = accept else { break };
                     let tok = Arc::clone(&token_arc);
                     let cdp = Arc::clone(&cdp_arc);
+                    let eh = Arc::clone(&extra_host_srv);
                     let sd = sd_rx_clone.clone();
                     let vtx = verify_tx.clone();
                     let ac = Arc::clone(&active_clients_srv);
                     tokio::spawn(async move {
-                        handle_conn(stream, bind_addr, tok, cdp, timeout_sec, sd, vtx, ac).await;
+                        handle_conn(stream, bind_addr, eh, tok, cdp, timeout_sec, sd, vtx, ac).await;
                     });
                 }
             }
@@ -206,6 +230,7 @@ pub async fn start_web_login_server(
         url,
         bind_addr,
         token,
+        extra_host,
         shutdown_tx,
         active_clients,
         verify_rx: Some(verify_rx),
@@ -219,7 +244,18 @@ async fn write_404(stream: &mut TcpStream) {
     let _ = stream.shutdown().await;
 }
 
-fn is_allowed_web_login_host(req_host: &str, bind_addr: SocketAddr) -> bool {
+fn is_allowed_web_login_host(
+    req_host: &str,
+    bind_addr: SocketAddr,
+    extra_host: Option<&str>,
+) -> bool {
+    if let Some(eh) = extra_host {
+        if req_host.eq_ignore_ascii_case(eh)
+            || req_host.eq_ignore_ascii_case(&format!("{eh}:443"))
+        {
+            return true;
+        }
+    }
     let port = bind_addr.port();
     let expected_bind = match bind_addr.ip() {
         IpAddr::V6(v6) => format!("[{v6}]:{port}"),
@@ -269,9 +305,11 @@ async fn peek_http_headers(stream: &TcpStream) -> Option<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_conn(
     mut stream: TcpStream,
     bind_addr: SocketAddr,
+    extra_host: Arc<StdRwLock<Option<String>>>,
     token: Arc<String>,
     cdp_url: Arc<String>,
     timeout_sec: u64,
@@ -343,7 +381,8 @@ async fn handle_conn(
         drain_and_404(stream).await;
         return;
     };
-    if !is_allowed_web_login_host(&host_val, bind_addr) {
+    let extra_host_val = extra_host.read().ok().and_then(|g| g.clone());
+    if !is_allowed_web_login_host(&host_val, bind_addr, extra_host_val.as_deref()) {
         drain_and_404(stream).await;
         return;
     }
@@ -354,10 +393,14 @@ async fn handle_conn(
 
     if is_ws && ct_eq_str(path, &expected_ws) {
         // Strict CSWSH defense: require Origin header matching validated Host.
+        let norm_host = host_val.strip_suffix(":443").unwrap_or(&host_val);
         let origin_ok = req_origin
             .as_deref()
             .and_then(|o| o.strip_prefix("http://").or_else(|| o.strip_prefix("https://")))
-            .map(|oh| oh == host_val)
+            .map(|oh| {
+                let norm_oh = oh.strip_suffix(":443").unwrap_or(oh);
+                oh == host_val || norm_oh == norm_host
+            })
             .unwrap_or(false);
         if !origin_ok {
             drain_and_404(stream).await;
@@ -811,7 +854,13 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
   input {{ background: #111317; color: #f3f4f6; border: 1px solid #3f4756; border-radius: 6px; padding: 5px 8px; width: 220px; font-size: 12px; }}
   .stage {{ flex: 1; display: flex; align-items: center; justify-content: center; overflow: hidden; padding: 8px; min-height: 0; }}
   .frame-wrap {{ border: 1px solid #2e333d; border-radius: 6px; overflow: hidden; line-height: 0; background: #000; }}
-  canvas {{ display: block; border: 0; padding: 0; margin: 0; outline: none; cursor: default; }}
+  canvas {{ display: block; border: 0; padding: 0; margin: 0; outline: none; cursor: default; touch-action: none; user-select: none; -webkit-user-select: none; }}
+  @media (max-width: 720px) {{
+    .bar {{ gap: 6px; padding: 6px 8px; }}
+    button {{ padding: 6px 8px; font-size: 12px; }}
+    input {{ width: 100%; flex: 1 1 160px; font-size: 14px; padding: 6px 8px; }}
+    .stage {{ padding: 4px; }}
+  }}
 </style>
 </head>
 <body>
@@ -963,6 +1012,53 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
     }}, {{passive: false}});
     canvas.addEventListener("contextmenu", (e) => e.preventDefault());
 
+    // Mobile phone touchscreen support: single-finger tap -> click, vertical drag -> scroll.
+    let touchState = null;
+    canvas.addEventListener("touchstart", (e) => {{
+      if (e.touches.length !== 1) return;
+      e.preventDefault();
+      canvas.focus();
+      const t = e.touches[0];
+      touchState = {{
+        startX: t.clientX,
+        startY: t.clientY,
+        lastX: t.clientX,
+        lastY: t.clientY,
+        moved: false,
+      }};
+    }}, {{passive: false}});
+    canvas.addEventListener("touchmove", (e) => {{
+      if (!touchState || e.touches.length !== 1) return;
+      e.preventDefault();
+      const t = e.touches[0];
+      const totalDx = t.clientX - touchState.startX;
+      const totalDy = t.clientY - touchState.startY;
+      if (Math.hypot(totalDx, totalDy) > 10) {{
+        touchState.moved = true;
+      }}
+      if (touchState.moved) {{
+        const dx = touchState.lastX - t.clientX;
+        const dy = touchState.lastY - t.clientY;
+        const {{x, y}} = coords(t);
+        send({{type: "mouse", action: "mouseWheel", x, y, deltaX: Math.round(dx * 2), deltaY: Math.round(dy * 2), modifiers: 0}});
+      }}
+      touchState.lastX = t.clientX;
+      touchState.lastY = t.clientY;
+    }}, {{passive: false}});
+    canvas.addEventListener("touchend", (e) => {{
+      if (!touchState) return;
+      e.preventDefault();
+      const st = touchState;
+      touchState = null;
+      if (!st.moved && e.changedTouches.length > 0) {{
+        const t = e.changedTouches[0];
+        const {{x, y}} = coords(t);
+        send({{type: "mouse", action: "mousePressed", x, y, button: "left", buttons: 1, clickCount: 1, modifiers: 0}});
+        send({{type: "mouse", action: "mouseReleased", x, y, button: "left", buttons: 0, clickCount: 1, modifiers: 0}});
+      }}
+    }}, {{passive: false}});
+    canvas.addEventListener("touchcancel", () => {{ touchState = null; }});
+
     canvas.addEventListener("keydown", (e) => {{
       e.preventDefault();
       const text = e.key.length === 1 && !e.ctrlKey && !e.metaKey ? e.key : "";
@@ -992,4 +1088,376 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
 </body>
 </html>"#
     )
+}
+
+// =============================================================================
+// Auto-Managed Cloudflare Quick Tunnel (`gwm login --tunnel`) + Terminal QR Code
+// =============================================================================
+
+const CLOUDFLARED_VERSION: &str = "2026.12.0";
+
+struct CloudflaredRelease {
+    asset: &'static str,
+    sha256: &'static str,
+    is_tgz: bool,
+}
+
+fn cloudflared_release_for_target() -> Option<CloudflaredRelease> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Some(CloudflaredRelease {
+            asset: "cloudflared-linux-amd64",
+            sha256: "55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef",
+            is_tgz: false,
+        }),
+        ("linux", "aarch64") => Some(CloudflaredRelease {
+            asset: "cloudflared-linux-arm64",
+            sha256: "113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373",
+            is_tgz: false,
+        }),
+        ("macos", "aarch64") => Some(CloudflaredRelease {
+            asset: "cloudflared-darwin-arm64.tgz",
+            sha256: "898c3fbb9660b56c1badc03e9cb978e9c503c206dc9ce611126da681de726d60",
+            is_tgz: true,
+        }),
+        ("macos", "x86_64") => Some(CloudflaredRelease {
+            asset: "cloudflared-darwin-amd64.tgz",
+            sha256: "09d1bf18ac1659e14d008e4111be2e312b0227173ace39f96219c8e1fa3bf5a7",
+            is_tgz: true,
+        }),
+        _ => None,
+    }
+}
+
+/// Validate that `host` is strictly `<sub.trycloudflare.com>` (ASCII lowercase alphanumeric/hyphen).
+pub fn is_valid_trycloudflare_host(host: &str) -> bool {
+    let Some(sub) = host.strip_suffix(".trycloudflare.com") else {
+        return false;
+    };
+    !sub.is_empty()
+        && sub.len() <= 80
+        && !sub.starts_with('-')
+        && !sub.ends_with('-')
+        && !sub.contains('.')
+        && sub
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Extract a verified `<sub.trycloudflare.com>` hostname from a `cloudflared` stderr log line.
+pub fn extract_trycloudflare_host(line: &str) -> Option<String> {
+    let needle = "https://";
+    let mut rest = line;
+    while let Some(idx) = rest.find(needle) {
+        let after = &rest[idx + needle.len()..];
+        let end = after
+            .find(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '.')
+            .unwrap_or(after.len());
+        let candidate = after[..end].to_ascii_lowercase();
+        if is_valid_trycloudflare_host(&candidate) {
+            return Some(candidate);
+        }
+        rest = &after[end..];
+    }
+    None
+}
+
+/// Render a compact, phone-scannable UTF-8 half-block QR code for terminal output.
+pub fn render_terminal_qr(url: &str) -> String {
+    match QrCode::new(url.as_bytes()) {
+        Ok(code) => code
+            .render::<Dense1x2>()
+            .dark_color(Dense1x2::Dark)
+            .light_color(Dense1x2::Light)
+            .quiet_zone(true)
+            .build(),
+        Err(_) => String::new(),
+    }
+}
+
+/// Locate an existing `cloudflared` binary or auto-download the official SHA-256-verified
+/// release binary into `<state_dir>/bin/cloudflared` (`0700`) so users need zero manual setup.
+pub fn ensure_cloudflared_binary(state_dir: &Path, proxy_url: &str) -> Result<PathBuf, GwError> {
+    if let Some(sys_bin) = which_in_path("cloudflared") {
+        return Ok(sys_bin);
+    }
+
+    let bin_dir = state_dir.join("bin");
+    ensure_private_dir(&bin_dir).map_err(|_| GwError::bad_gateway(WORKER_FAILED))?;
+    let cached = bin_dir.join("cloudflared");
+    if let Ok(meta) = fs::symlink_metadata(&cached) {
+        let uid = unsafe { libc::geteuid() };
+        if !meta.file_type().is_symlink()
+            && meta.is_file()
+            && meta.uid() == uid
+            && (meta.permissions().mode() & 0o100) != 0
+        {
+            return Ok(cached);
+        }
+    }
+
+    let rel = cloudflared_release_for_target().ok_or_else(|| GwError::bad_gateway(WORKER_FAILED))?;
+    let url = format!(
+        "https://github.com/cloudflare/cloudflared/releases/download/{CLOUDFLARED_VERSION}/{}",
+        rel.asset
+    );
+    eprintln!(
+        "gwm login --tunnel: 首次使用，正在自动下载官方 cloudflared ({CLOUDFLARED_VERSION}) 并校验 SHA-256..."
+    );
+
+    let tmp_dl = bin_dir.join(format!("cloudflared.dl.{}", random_hex_8()));
+    let mut curl = Command::new("curl");
+    curl.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--tlsv1.2",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "180",
+        "-o",
+    ])
+    .arg(&tmp_dl)
+    .arg(&url)
+    .stdin(Stdio::null());
+    if !proxy_url.is_empty()
+        && std::env::var_os("HTTPS_PROXY").is_none()
+        && std::env::var_os("https_proxy").is_none()
+    {
+        curl.arg("--proxy").arg(proxy_url);
+    }
+    let st = curl
+        .status()
+        .map_err(|_| GwError::bad_gateway(WORKER_FAILED))?;
+    if !st.success() {
+        let _ = fs::remove_file(&tmp_dl);
+        eprintln!("gwm login --tunnel: 下载 cloudflared 失败（curl 退出码 {st}）。");
+        return Err(GwError::bad_gateway(WORKER_FAILED));
+    }
+
+    let bytes = fs::read(&tmp_dl).map_err(|_| {
+        let _ = fs::remove_file(&tmp_dl);
+        GwError::bad_gateway(WORKER_FAILED)
+    })?;
+    let actual_sha = sha256_hex(&bytes);
+    if !ct_eq_str(&actual_sha, rel.sha256) {
+        let _ = fs::remove_file(&tmp_dl);
+        eprintln!(
+            "gwm login --tunnel: cloudflared SHA-256 校验失败 (expected={}, actual={actual_sha})",
+            rel.sha256
+        );
+        return Err(GwError::bad_gateway(WORKER_FAILED));
+    }
+
+    if rel.is_tgz {
+        let extract_dir = bin_dir.join(format!("extract.{}", random_hex_8()));
+        ensure_private_dir(&extract_dir).map_err(|_| {
+            let _ = fs::remove_file(&tmp_dl);
+            GwError::bad_gateway(WORKER_FAILED)
+        })?;
+        let tar_st = Command::new("tar")
+            .args(["-xzf"])
+            .arg(&tmp_dl)
+            .arg("-C")
+            .arg(&extract_dir)
+            .arg("cloudflared")
+            .stdin(Stdio::null())
+            .status();
+        let _ = fs::remove_file(&tmp_dl);
+        let ok = tar_st.map(|s| s.success()).unwrap_or(false);
+        let extracted = extract_dir.join("cloudflared");
+        if !ok || !extracted.is_file() {
+            let _ = fs::remove_dir_all(&extract_dir);
+            return Err(GwError::bad_gateway(WORKER_FAILED));
+        }
+        let _ = fs::set_permissions(&extracted, fs::Permissions::from_mode(0o700));
+        fs::rename(&extracted, &cached).map_err(|_| {
+            let _ = fs::remove_dir_all(&extract_dir);
+            GwError::bad_gateway(WORKER_FAILED)
+        })?;
+        let _ = fs::remove_dir_all(&extract_dir);
+    } else {
+        fs::set_permissions(&tmp_dl, fs::Permissions::from_mode(0o700)).map_err(|_| {
+            let _ = fs::remove_file(&tmp_dl);
+            GwError::bad_gateway(WORKER_FAILED)
+        })?;
+        fs::rename(&tmp_dl, &cached).map_err(|_| {
+            let _ = fs::remove_file(&tmp_dl);
+            GwError::bad_gateway(WORKER_FAILED)
+        })?;
+    }
+
+    Ok(cached)
+}
+
+/// Ephemeral Cloudflare Quick Tunnel process guarded by RAII (`Drop` kills the entire process group).
+pub struct RunningCloudflareTunnel {
+    pub public_host: String,
+    pub public_url: String,
+    child: Option<std::process::Child>,
+}
+
+impl RunningCloudflareTunnel {
+    pub fn pid(&self) -> Option<u32> {
+        self.child.as_ref().map(|c| c.id())
+    }
+
+    /// Launch `cloudflared tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:<local_port>`
+    /// and wait for the ephemeral `https://<sub.trycloudflare.com>` endpoint.
+    /// Tries direct connection first (avoids shared-proxy HTTP 429 on `api.trycloudflare.com`),
+    /// falling back to configured proxy only if direct connection fails.
+    pub async fn start(
+        cloudflared_bin: &Path,
+        local_port: u16,
+        token: &str,
+        proxy_url: &str,
+    ) -> Result<Self, GwError> {
+        let has_proxy = !proxy_url.is_empty()
+            || std::env::var_os("HTTPS_PROXY").is_some()
+            || std::env::var_os("https_proxy").is_some();
+
+        match Self::start_attempt(cloudflared_bin, local_port, token, proxy_url, false).await {
+            Ok(t) => Ok(t),
+            Err(_) if has_proxy => {
+                eprintln!(
+                    "gwm login --tunnel: 直连 Cloudflare 失败，自动回退代理重试一次..."
+                );
+                Self::start_attempt(cloudflared_bin, local_port, token, proxy_url, true).await
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn start_attempt(
+        cloudflared_bin: &Path,
+        local_port: u16,
+        token: &str,
+        proxy_url: &str,
+        use_proxy: bool,
+    ) -> Result<Self, GwError> {
+        let mut cmd = Command::new(cloudflared_bin);
+        cmd.args([
+            "tunnel",
+            "--no-autoupdate",
+            "--protocol",
+            "http2",
+            "--url",
+            &format!("http://127.0.0.1:{local_port}"),
+        ])
+        .env("NO_PROXY", "127.0.0.1,localhost,::1")
+        .env("no_proxy", "127.0.0.1,localhost,::1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .process_group(0);
+
+        if use_proxy {
+            if !proxy_url.is_empty()
+                && std::env::var_os("HTTPS_PROXY").is_none()
+                && std::env::var_os("https_proxy").is_none()
+            {
+                cmd.env("HTTPS_PROXY", proxy_url)
+                    .env("https_proxy", proxy_url);
+            }
+        } else {
+            for k in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+            ] {
+                cmd.env_remove(k);
+            }
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|_| GwError::bad_gateway(WORKER_FAILED))?;
+
+        let (url_tx, url_rx) = oneshot::channel::<String>();
+        let stderr_tail = Arc::new(StdMutex::new(String::new()));
+        if let Some(se) = child.stderr.take() {
+            let tail_c = Arc::clone(&stderr_tail);
+            std::thread::spawn(move || {
+                let mut reader = BufReader::new(se);
+                let mut tx = Some(url_tx);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if let Some(host) = extract_trycloudflare_host(&line) {
+                                if let Some(sender) = tx.take() {
+                                    let _ = sender.send(host);
+                                }
+                            }
+                            if let Ok(mut s) = tail_c.lock() {
+                                s.push_str(&line);
+                                if s.len() > 8192 {
+                                    let cut = s.len() - 8192;
+                                    let safe_cut = s.ceil_char_boundary(cut);
+                                    s.drain(..safe_cut);
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        let mut tunnel = Self {
+            public_host: String::new(),
+            public_url: String::new(),
+            child: Some(child),
+        };
+
+        let host = match tokio::time::timeout(Duration::from_secs(20), url_rx).await {
+            Ok(Ok(h)) => h,
+            _ => {
+                let tail = stderr_tail.lock().map(|s| s.clone()).unwrap_or_default();
+                tunnel.stop();
+                if use_proxy {
+                    eprintln!(
+                        "gwm login --tunnel: Cloudflare Quick Tunnel 启动超时或失败: {}",
+                        tail.trim()
+                    );
+                }
+                return Err(GwError::bad_gateway(WORKER_FAILED));
+            }
+        };
+
+        tunnel.public_url = format!("https://{host}/login/{token}");
+        tunnel.public_host = host;
+        Ok(tunnel)
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let pid = child.id() as libc::pid_t;
+            unsafe {
+                libc::kill(-pid, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_secs(1);
+            while Instant::now() < deadline {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for RunningCloudflareTunnel {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }

@@ -41,7 +41,10 @@ use gwm::selectors::{load_selectors, BUNDLED_PAGE_JS};
 use gwm::slots::{SlotPool, WorkerBackend};
 use gwm::sse::{LiveSseEncoder, WireRoute};
 use gwm::tool_bridge::{build_tool_bridge_instruction, extract_tool_calls, normalize_tools};
-use gwm::web_login::{extract_css_viewport, start_web_login_server, validate_web_login_host};
+use gwm::web_login::{
+    extract_css_viewport, extract_trycloudflare_host, render_terminal_qr, start_web_login_server,
+    validate_web_login_host, RunningCloudflareTunnel,
+};
 
 const TOKEN: &str = "synthetic-full-refactor-bearer-token-0001";
 
@@ -1557,6 +1560,7 @@ async fn cli_ops_login_zero_focus_steal_15min_expiry_and_lease_cleanup() {
         "127.0.0.1".into(),
         0,
         false,
+        false,
         Some(lock_dir.clone()),
         Some(lease_file.clone()),
     )
@@ -1591,6 +1595,7 @@ async fn cli_ops_login_zero_focus_steal_15min_expiry_and_lease_cleanup() {
         "127.0.0.1".into(),
         0,
         true,
+        false,
         Some(lock_dir),
         Some(lease_file.clone()),
     )
@@ -2354,4 +2359,99 @@ fn cli_ops_connect_masks_secrets_preserves_corrupt_json_and_safe_relay_uninstall
     assert!(user_file.is_file(), "uninstall MUST NOT delete unrelated user files");
     assert!(!relay_dir.join("agents/gwm-web.md").exists());
     assert!(!relay_dir.join("rules/gwm-relay.md").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_login_tunnel_host_validation_qr_and_raii_process_cleanup() {
+    // 1. Strict trycloudflare.com hostname parsing
+    assert_eq!(
+        extract_trycloudflare_host("INF |  https://demo-alpha-123.trycloudflare.com  |"),
+        Some("demo-alpha-123.trycloudflare.com".into())
+    );
+    assert_eq!(extract_trycloudflare_host("https://evil.example/foo"), None);
+    assert_eq!(
+        extract_trycloudflare_host("https://a.b.trycloudflare.com"),
+        None
+    );
+
+    // 2. Terminal UTF-8 QR code rendering
+    let qr = render_terminal_qr("https://demo-alpha-123.trycloudflare.com/login/abcdef123456");
+    assert!(qr.lines().count() >= 15, "QR code should have multiple rows");
+
+    // 3. Exact single-host allowlist + CSWSH Origin match + mobile touch support in HTML
+    let mock = start_mock_cdp(MockCdpScenario::EchoAndChunkAck).await;
+    let srv = start_web_login_server(mock.http_base.clone(), "127.0.0.1", 0, 900)
+        .await
+        .expect("start_web_login_server");
+    let port = srv.bind_addr.port();
+    assert!(srv.set_tunnel_host("evil.example").is_err());
+    srv.set_tunnel_host("demo-alpha-123.trycloudflare.com")
+        .expect("valid trycloudflare host");
+
+    // Exact tunnel host -> 200 OK with mobile touch listeners
+    let mut s_ok = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s_ok.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    s_ok.write_all(
+        format!(
+            "GET /login/{} HTTP/1.1\r\nHost: demo-alpha-123.trycloudflare.com\r\nConnection: close\r\n\r\n",
+            srv.token
+        )
+        .as_bytes(),
+    )
+    .unwrap();
+    let mut raw_ok = String::new();
+    s_ok.read_to_string(&mut raw_ok).unwrap();
+    assert!(raw_ok.starts_with("HTTP/1.1 200"), "raw_ok={raw_ok:?}");
+    assert!(raw_ok.contains("touchstart") && raw_ok.contains("touchend"));
+
+    // Different trycloudflare subdomain MUST still be rejected with 404 (no wildcard!)
+    let mut s_other = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s_other
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    s_other
+        .write_all(
+            format!(
+                "GET /login/{} HTTP/1.1\r\nHost: other-sub.trycloudflare.com\r\nConnection: close\r\n\r\n",
+                srv.token
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+    let mut raw_other = String::new();
+    s_other.read_to_string(&mut raw_other).unwrap();
+    assert!(
+        raw_other.starts_with("HTTP/1.1 404"),
+        "other subdomain must be 404: {raw_other:?}"
+    );
+
+    // 4. RAII RunningCloudflareTunnel spawns fake cloudflared, captures URL, and destroys process on drop
+    let tmp = TempDir::new().unwrap();
+    let fake_cf = tmp.path().join("fake-cloudflared");
+    fs::write(
+        &fake_cf,
+        "#!/usr/bin/env bash\necho 'INF +-----------------------------------+' >&2\necho 'INF | https://demo-alpha-123.trycloudflare.com |' >&2\nsleep 60\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_cf, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let tunnel = RunningCloudflareTunnel::start(&fake_cf, port, &srv.token, "")
+        .await
+        .expect("fake tunnel should start");
+    assert_eq!(tunnel.public_host, "demo-alpha-123.trycloudflare.com");
+    assert_eq!(
+        tunnel.public_url,
+        format!("https://demo-alpha-123.trycloudflare.com/login/{}", srv.token)
+    );
+    let pid = tunnel.pid().expect("running pid") as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "tunnel child must be alive");
+
+    drop(tunnel);
+    assert_ne!(
+        unsafe { libc::kill(pid, 0) },
+        0,
+        "cloudflared child process MUST be destroyed immediately on drop"
+    );
+
+    srv.stop().await;
 }

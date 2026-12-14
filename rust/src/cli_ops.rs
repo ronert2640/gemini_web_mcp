@@ -26,7 +26,10 @@ use crate::config::{
 };
 use crate::protocol::{validate_token, GwError, MAX_WORKERS};
 use crate::selectors::load_selectors;
-use crate::web_login::{navigate_login_tab_to_account_chooser, start_web_login_server};
+use crate::web_login::{
+    ensure_cloudflared_binary, navigate_login_tab_to_account_chooser, render_terminal_qr,
+    start_web_login_server, RunningCloudflareTunnel,
+};
 
 fn format_http_base(host: &str, port: u16) -> String {
     let h = host.trim();
@@ -615,10 +618,14 @@ struct LoginSessionGuard {
     lock_fd: libc::c_int,
     created_lease_path: Option<PathBuf>,
     spawned_chrome: Option<std::process::Child>,
+    tunnel: Option<RunningCloudflareTunnel>,
 }
 
 impl Drop for LoginSessionGuard {
     fn drop(&mut self) {
+        if let Some(mut t) = self.tunnel.take() {
+            t.stop();
+        }
         if let Some(mut child) = self.spawned_chrome.take() {
             let pid = child.id() as libc::pid_t;
             // Graceful SIGTERM to the entire spawned process group so Chrome flushes
@@ -654,7 +661,8 @@ impl Drop for LoginSessionGuard {
 }
 
 /// Interactive login flow (`gwm login`): zero device-code friction, 15-minute default auto-expiry,
-/// RAII lock/lease cleanup on Ctrl-C/SIGTERM/timeout, focus-safe detection, and optional 1-click `--web` link.
+/// RAII lock/lease cleanup on Ctrl-C/SIGTERM/timeout, focus-safe detection, and optional 1-click `--web` / `--tunnel` link.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_login(
     timeout_sec: u64,
     cdp_override: Option<String>,
@@ -662,6 +670,7 @@ pub async fn run_login(
     web_host: String,
     web_port: u16,
     force: bool,
+    tunnel: bool,
 ) -> Result<Value, GwError> {
     run_login_with_options(
         timeout_sec,
@@ -670,6 +679,7 @@ pub async fn run_login(
         web_host,
         web_port,
         force,
+        tunnel,
         None,
         None,
     )
@@ -685,6 +695,7 @@ pub async fn run_login_with_options(
     web_host: String,
     web_port: u16,
     force: bool,
+    tunnel: bool,
     lock_dir_override: Option<PathBuf>,
     lease_path_override: Option<PathBuf>,
 ) -> Result<Value, GwError> {
@@ -751,6 +762,7 @@ pub async fn run_login_with_options(
         lock_fd,
         created_lease_path,
         spawned_chrome: None,
+        tunnel: None,
     };
 
     let cdp_ep = parse_cdp_url(&cfg.cdp_url)?;
@@ -782,8 +794,8 @@ pub async fn run_login_with_options(
     #[cfg(not(target_os = "linux"))]
     let headless_env = false;
 
-    // Auto-enable built-in 1-click Web Login when `--web` is passed OR on headless Linux with no DISPLAY.
-    let use_web_bridge = web || headless_env;
+    // Auto-enable built-in 1-click Web Login when `--web` / `--tunnel` is passed OR on headless Linux.
+    let use_web_bridge = web || tunnel || headless_env;
 
     if !cdp_already_up {
         if let Some(chrome) = discover_chrome_binary() {
@@ -891,20 +903,62 @@ pub async fn run_login_with_options(
         navigate_login_tab_to_account_chooser(&cfg.cdp_url).await;
     }
 
+    let mut tunnel_url_out: Option<String> = None;
     let mut web_server = if use_web_bridge {
-        let srv =
-            start_web_login_server(cfg.cdp_url.clone(), &web_host, web_port, effective_timeout)
-                .await?;
-        eprintln!("================================================================");
-        eprintln!("gwm login (免设备码临时登录链接，{effective_timeout}s 后自动失效，登录成功立即关闭):");
-        eprintln!("  {}", srv.url);
-        if srv.bind_addr.ip().is_loopback() && headless_env {
-            eprintln!(
-                "提示: 远程访问可通过 `ssh -L {0}:127.0.0.1:{0} <user>@<server>` 转发，或加 `--web-host <内网IP>` 直接打开。",
-                srv.bind_addr.port()
-            );
+        let effective_host = if tunnel { "127.0.0.1" } else { web_host.as_str() };
+        let srv = start_web_login_server(
+            cfg.cdp_url.clone(),
+            effective_host,
+            web_port,
+            effective_timeout,
+        )
+        .await?;
+        if tunnel {
+            let cf_bin = ensure_cloudflared_binary(&cfg.state_dir, &cfg.proxy_url)?;
+            eprintln!("gwm login --tunnel: 正在建立一次性 Cloudflare Quick Tunnel（无需开放端口）...");
+            let cf_tunnel = RunningCloudflareTunnel::start(
+                &cf_bin,
+                srv.bind_addr.port(),
+                &srv.token,
+                &cfg.proxy_url,
+            )
+            .await?;
+            srv.set_tunnel_host(&cf_tunnel.public_host)?;
+            let pub_url = cf_tunnel.public_url.clone();
+            let qr = render_terminal_qr(&pub_url);
+            guard.tunnel = Some(cf_tunnel);
+            tunnel_url_out = Some(pub_url.clone());
+
+            eprintln!("================================================================");
+            eprintln!("gwm login --tunnel (手机扫码或直接打开链接，{effective_timeout}s 后自动失效，登录完成立即销毁进程):");
+            eprintln!("  {pub_url}");
+            if !qr.is_empty() {
+                eprintln!();
+                eprintln!("{qr}");
+            }
+            eprintln!("安全提示: 192 位随机路径 + 仅允许本次单一域名访问，登录后立即 kill cloudflared 进程。");
+            eprintln!("================================================================");
+        } else {
+            let qr = if !srv.bind_addr.ip().is_loopback() {
+                render_terminal_qr(&srv.url)
+            } else {
+                String::new()
+            };
+            eprintln!("================================================================");
+            eprintln!("gwm login (免设备码临时登录链接，{effective_timeout}s 后自动失效，登录成功立即关闭):");
+            eprintln!("  {}", srv.url);
+            if !qr.is_empty() {
+                eprintln!();
+                eprintln!("{qr}");
+            }
+            if srv.bind_addr.ip().is_loopback() && headless_env {
+                eprintln!(
+                    "提示: 无开放端口的远端服务器可直接运行 `gwm login --tunnel` 手机扫码登录，或用 `ssh -L {0}:127.0.0.1:{0} <user>@<server>` 转发。",
+                    srv.bind_addr.port()
+                );
+            }
+            eprintln!("================================================================");
         }
-        eprintln!("================================================================");
         Some(srv)
     } else {
         eprintln!(
@@ -995,16 +1049,25 @@ pub async fn run_login_with_options(
         }
         srv.stop().await;
     }
+    let had_tunnel = guard.tunnel.is_some();
     drop(guard);
+    if had_tunnel {
+        eprintln!("gwm login --tunnel: 临时隧道与 cloudflared 进程已自动销毁。");
+    }
 
-    Ok(json!({
+    let mut out = json!({
         "authenticated": authenticated,
         "already_authenticated": false,
         "cancelled": cancelled,
         "cdp_url": cfg.cdp_url,
         "expires_in_sec": effective_timeout,
         "available_models": available_models,
-    }))
+    });
+    if let Some(turl) = tunnel_url_out {
+        out["tunnel_url"] = json!(turl);
+        out["tunnel_stopped"] = json!(true);
+    }
+    Ok(out)
 }
 
 /// Generate or non-destructively write/remove client configurations (`gwm connect`).

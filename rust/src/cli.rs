@@ -279,6 +279,9 @@ pub enum Commands {
         /// Force opening the login window/link even if already signed in (e.g. to switch Google accounts)
         #[arg(long)]
         force: bool,
+        /// Auto-expose temporary Web Login via an ephemeral Cloudflare Quick Tunnel (auto-downloads official cloudflared, prints phone-scannable QR code, kills tunnel immediately after login)
+        #[arg(long)]
+        tunnel: bool,
     },
 
     /// Print or non-destructively write client config (`codex`, `claude`, `pi`, `opencode`, `agy`, `mcp`)
@@ -863,6 +866,7 @@ pub fn run_sync() -> ExitCode {
             web_host,
             web_port,
             force,
+            tunnel,
         } => {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -875,6 +879,7 @@ pub fn run_sync() -> ExitCode {
                 web_host,
                 web_port,
                 force,
+                tunnel,
             )) {
                 Ok(out) => {
                     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
