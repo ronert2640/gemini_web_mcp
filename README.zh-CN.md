@@ -2,9 +2,9 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [安全策略](SECURITY.md) | [性能基准](docs/BENCHMARK_RUST.md) | [MIT 许可证](LICENSE)
 
-**面向 Gemini Web 的单一 Rust 二进制仅回环 MCP 桥接、多协议无损大模型网关（OpenAI / Anthropic / Gemini）、原生 Chrome DevTools Protocol (CDP) 多槽位引擎与轻量 Magpie 插件。**
+**把 Gemini 网页端订阅额度无损接入 Claude Code / Codex / Pi / AGY / Magpie：单一 Rust 二进制桥接 MCP 与主流协议，真实 Chrome 手工登录、零 Cookie 抽取、无逆向封号风险，3 条命令即刻开用。**
 
-![gwm 架构概览：Gemini 网页端 <-> gwm 桥接 <-> MCP 接入 Harness（Pi / AGY / Codex / Claude）或 Magpie](docs/assets/overview-zh.svg)
+![gwm 架构概览：Gemini 网页端 <-> gwm 桥接 <-> MCP 接入 Harness（Pi / AGY / Codex / Claude）或 Magpie](docs/assets/overview-zh.svg?v=2)
 
 ### 解决什么痛点？
 

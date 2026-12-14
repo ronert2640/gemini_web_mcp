@@ -2,9 +2,9 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [Security Policy](SECURITY.md) | [Benchmarks](docs/BENCHMARK_RUST.md) | [MIT License](LICENSE)
 
-**Single-binary Rust loopback-only MCP bridge, multi-protocol lossless LLM harness gateway (OpenAI / Anthropic / Gemini), native Chrome DevTools Protocol (CDP) multi-slot engine, and thin Magpie plugin for Gemini Web.**
+**Turn your Gemini Web subscription into a lossless OpenAI / Anthropic / Gemini API & MCP server for Claude Code, Codex, Pi, AGY & Magpie — real Chrome manual login, zero cookie extraction, low ban risk, single Rust binary.**
 
-![gwm Overview: Gemini Web <-> gwm Bridge <-> Harnesses (Pi / AGY / Codex / Claude) via MCP/API or Magpie](docs/assets/overview-en.svg)
+![gwm Overview: Gemini Web <-> gwm Bridge <-> Harnesses (Pi / AGY / Codex / Claude) via MCP/API or Magpie](docs/assets/overview-en.svg?v=2)
 
 ### Why `gwm`?
 
