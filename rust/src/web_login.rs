@@ -83,6 +83,8 @@ fn ct_eq_str(a: &str, b: &str) -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum LoginShutdown {
     Running,
+    /// Verified login succeeded; counting down to auto-close unless manually closed sooner.
+    Closing(Instant),
     Authenticated,
     Stopped,
 }
@@ -95,13 +97,14 @@ pub struct RunningWebLogin {
     extra_host: Arc<StdRwLock<Option<String>>>,
     shutdown_tx: watch::Sender<LoginShutdown>,
     active_clients: Arc<AtomicUsize>,
-    verify_rx: Option<mpsc::UnboundedReceiver<()>>,
+    close_rx: Option<mpsc::UnboundedReceiver<()>>,
     server_task: tokio::task::JoinHandle<()>,
 }
 
 impl RunningWebLogin {
-    pub fn take_verify_rx(&mut self) -> Option<mpsc::UnboundedReceiver<()>> {
-        self.verify_rx.take()
+    /// Receiver notified immediately when the user clicks the "关闭链接" button on the web page.
+    pub fn take_close_rx(&mut self) -> Option<mpsc::UnboundedReceiver<()>> {
+        self.close_rx.take()
     }
 
     /// Allow a single exact ephemeral Cloudflare Quick Tunnel hostname (`<sub.trycloudflare.com>`).
@@ -116,12 +119,21 @@ impl RunningWebLogin {
         Ok(())
     }
 
+    /// Notify connected browsers that login was verified and auto-close countdown has started.
+    pub fn notify_closing_countdown(&self, seconds: u64) {
+        let dl = Instant::now() + Duration::from_secs(seconds.max(1));
+        let _ = self.shutdown_tx.send(LoginShutdown::Closing(dl));
+    }
+
     pub fn notify_authenticated(&self) {
         let _ = self.shutdown_tx.send(LoginShutdown::Authenticated);
     }
 
     pub async fn stop(self) {
-        if *self.shutdown_tx.borrow() == LoginShutdown::Running {
+        if matches!(
+            *self.shutdown_tx.borrow(),
+            LoginShutdown::Running | LoginShutdown::Closing(_)
+        ) {
             let _ = self.shutdown_tx.send(LoginShutdown::Stopped);
         }
         let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
@@ -136,7 +148,10 @@ impl RunningWebLogin {
 
 impl Drop for RunningWebLogin {
     fn drop(&mut self) {
-        if *self.shutdown_tx.borrow() == LoginShutdown::Running {
+        if matches!(
+            *self.shutdown_tx.borrow(),
+            LoginShutdown::Running | LoginShutdown::Closing(_)
+        ) {
             let _ = self.shutdown_tx.send(LoginShutdown::Stopped);
         }
         self.server_task.abort();
@@ -192,7 +207,7 @@ pub async fn start_web_login_server(
     };
     let url = format!("http://{host_disp}:{}/login/{token}", bind_addr.port());
     let (shutdown_tx, mut shutdown_rx) = watch::channel(LoginShutdown::Running);
-    let (verify_tx, verify_rx) = mpsc::unbounded_channel::<()>();
+    let (close_tx, close_rx) = mpsc::unbounded_channel::<()>();
 
     let token_arc = Arc::new(token.clone());
     let cdp_arc = Arc::new(cdp_url);
@@ -206,7 +221,10 @@ pub async fn start_web_login_server(
         loop {
             tokio::select! {
                 _ = shutdown_rx.changed() => {
-                    if *shutdown_rx.borrow() != LoginShutdown::Running {
+                    if matches!(
+                        *shutdown_rx.borrow(),
+                        LoginShutdown::Authenticated | LoginShutdown::Stopped
+                    ) {
                         break;
                     }
                 }
@@ -216,10 +234,10 @@ pub async fn start_web_login_server(
                     let cdp = Arc::clone(&cdp_arc);
                     let eh = Arc::clone(&extra_host_srv);
                     let sd = sd_rx_clone.clone();
-                    let vtx = verify_tx.clone();
+                    let ctx = close_tx.clone();
                     let ac = Arc::clone(&active_clients_srv);
                     tokio::spawn(async move {
-                        handle_conn(stream, bind_addr, eh, tok, cdp, timeout_sec, sd, vtx, ac).await;
+                        handle_conn(stream, bind_addr, eh, tok, cdp, timeout_sec, sd, ctx, ac).await;
                     });
                 }
             }
@@ -233,7 +251,7 @@ pub async fn start_web_login_server(
         extra_host,
         shutdown_tx,
         active_clients,
-        verify_rx: Some(verify_rx),
+        close_rx: Some(close_rx),
         server_task,
     })
 }
@@ -314,7 +332,7 @@ async fn handle_conn(
     cdp_url: Arc<String>,
     timeout_sec: u64,
     shutdown_rx: watch::Receiver<LoginShutdown>,
-    verify_tx: mpsc::UnboundedSender<()>,
+    close_tx: mpsc::UnboundedSender<()>,
     active_clients: Arc<AtomicUsize>,
 ) {
     let Some(head) = peek_http_headers(&stream).await else {
@@ -409,7 +427,7 @@ async fn handle_conn(
         let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
             return;
         };
-        bridge_ws_to_cdp(ws, &cdp_url, shutdown_rx, verify_tx, active_clients).await;
+        bridge_ws_to_cdp(ws, &cdp_url, shutdown_rx, close_tx, active_clients).await;
         return;
     }
 
@@ -546,7 +564,7 @@ async fn bridge_ws_to_cdp(
     ws: tokio_tungstenite::WebSocketStream<TcpStream>,
     cdp_url: &str,
     mut shutdown_rx: watch::Receiver<LoginShutdown>,
-    verify_tx: mpsc::UnboundedSender<()>,
+    close_tx: mpsc::UnboundedSender<()>,
     active_clients: Arc<AtomicUsize>,
 ) {
     active_clients.fetch_add(1, Ordering::AcqRel);
@@ -693,12 +711,45 @@ async fn bridge_ws_to_cdp(
         }
     });
 
+    // If login was already verified before this WS connected, push the remaining countdown immediately.
+    let initial_state = *shutdown_rx.borrow();
+    if let LoginShutdown::Closing(dl) = initial_state {
+        let rem = dl
+            .saturating_duration_since(Instant::now())
+            .as_secs()
+            .max(1);
+        let _ = browser_tx
+            .send(WsMsg::Text(
+                json!({
+                    "type": "countdown",
+                    "seconds": rem,
+                    "message": format!("已检测到登录成功，将在 {rem}s 后自动关闭")
+                })
+                .to_string()
+                .into(),
+            ))
+            .await;
+    }
+
     // Main loop: forward browser input -> CDP & frames -> browser
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => {
                 let state = *shutdown_rx.borrow();
                 match state {
+                    LoginShutdown::Closing(dl) => {
+                        let rem = dl
+                            .saturating_duration_since(Instant::now())
+                            .as_secs()
+                            .max(1);
+                        let _ = browser_tx.send(WsMsg::Text(
+                            json!({
+                                "type": "countdown",
+                                "seconds": rem,
+                                "message": format!("已检测到登录成功，将在 {rem}s 后自动关闭")
+                            }).to_string().into()
+                        )).await;
+                    }
                     LoginShutdown::Authenticated => {
                         let _ = browser_tx.send(WsMsg::Text(
                             json!({"type": "authenticated", "message": "登录成功！临时登录链接已自动关闭。"}).to_string().into()
@@ -709,7 +760,7 @@ async fn bridge_ws_to_cdp(
                     }
                     LoginShutdown::Stopped => {
                         let _ = browser_tx.send(WsMsg::Text(
-                            json!({"type": "closed", "message": "临时登录链接已超时或手动关闭。"}).to_string().into()
+                            json!({"type": "closed", "message": "临时登录链接已关闭。"}).to_string().into()
                         )).await;
                         let _ = browser_tx.flush().await;
                         let _ = browser_tx.close().await;
@@ -804,18 +855,8 @@ async fn bridge_ws_to_cdp(
                             }
                         }
                     }
-                    Some("nav") => match ev.get("action").and_then(Value::as_str) {
-                        Some("reload") => send_cdp("Page.reload", json!({})),
-                        Some("gemini") => send_cdp("Page.navigate", json!({"url": GEMINI_APP_URL})),
-                        Some("switchAccount") => send_cdp(
-                            "Page.navigate",
-                            json!({"url": GOOGLE_ACCOUNT_CHOOSER_URL}),
-                        ),
-                        Some("back") => send_cdp("Runtime.evaluate", json!({"expression": "history.back()"})),
-                        _ => {}
-                    },
-                    Some("verify") => {
-                        let _ = verify_tx.send(());
+                    Some("close") => {
+                        let _ = close_tx.send(());
                     }
                     _ => {}
                 }
@@ -847,17 +888,18 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
   .status {{ font-size: 12px; color: #9ca3af; margin-right: auto; }}
   .status.ok {{ color: #34d399; font-weight: 600; }}
   .status.err {{ color: #f87171; }}
-  button {{ background: #2b313c; color: #f3f4f6; border: 1px solid #3f4756; border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 12px; }}
-  button:hover {{ background: #384050; }}
-  button.primary {{ background: #2563eb; border-color: #2563eb; }}
-  button.okbtn {{ background: #059669; border-color: #059669; }}
+  button {{ background: #dc2626; color: #f3f4f6; border: 1px solid #ef4444; border-radius: 6px; padding: 6px 14px; cursor: pointer; font-size: 13px; font-weight: 600; }}
+  button:hover {{ background: #b91c1c; }}
+  button.counting {{ background: #059669; border-color: #10b981; }}
+  button.counting:hover {{ background: #047857; }}
+  button:disabled {{ opacity: 0.6; cursor: default; }}
   input {{ background: #111317; color: #f3f4f6; border: 1px solid #3f4756; border-radius: 6px; padding: 5px 8px; width: 220px; font-size: 12px; }}
   .stage {{ flex: 1; display: flex; align-items: center; justify-content: center; overflow: hidden; padding: 8px; min-height: 0; }}
   .frame-wrap {{ border: 1px solid #2e333d; border-radius: 6px; overflow: hidden; line-height: 0; background: #000; }}
   canvas {{ display: block; border: 0; padding: 0; margin: 0; outline: none; cursor: default; touch-action: none; user-select: none; -webkit-user-select: none; }}
   @media (max-width: 720px) {{
     .bar {{ gap: 6px; padding: 6px 8px; }}
-    button {{ padding: 6px 8px; font-size: 12px; }}
+    button {{ padding: 6px 12px; font-size: 13px; }}
     input {{ width: 100%; flex: 1 1 160px; font-size: 14px; padding: 6px 8px; }}
     .stage {{ padding: 4px; }}
   }}
@@ -867,13 +909,8 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
   <div class="bar">
     <span class="title">gwm 临时登录</span>
     <span id="status" class="status">正在连接 Chrome…</span>
-    <button id="backBtn" type="button">后退</button>
-    <button id="reloadBtn" type="button">刷新</button>
-    <button id="geminiBtn" type="button">Gemini 主页</button>
-    <button id="switchBtn" class="primary" type="button">切换 Google 账号</button>
-    <button id="doneBtn" class="okbtn" type="button">完成登录并关闭</button>
-    <input id="pasteInput" type="text" placeholder="在此粘贴邮箱/密码/验证码后点输入">
-    <button id="pasteBtn" type="button">输入到页面</button>
+    <input id="pasteInput" type="text" placeholder="输入或粘贴文字后按回车">
+    <button id="closeBtn" type="button">关闭链接</button>
   </div>
   <div class="stage" id="stage">
     <div class="frame-wrap">
@@ -888,9 +925,12 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
     const ctx = canvas.getContext("2d");
     const statusEl = document.getElementById("status");
     const pasteInput = document.getElementById("pasteInput");
+    const closeBtn = document.getElementById("closeBtn");
     // Exact CSS viewport dimensions expected by CDP Input.dispatchMouseEvent (distinct from HiDPI screenshot pixels).
     let cssW = 1280, cssH = 900;
     let imgW = 1280, imgH = 900;
+    let closeCountdown = null;
+    let closeTimer = null;
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(`${{proto}}//${{location.host}}/ws/${{TOKEN}}`);
 
@@ -906,9 +946,28 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
 
     const fmt = (s) => `${{Math.floor(s/60)}}:${{String(s%60).padStart(2,"0")}}`;
     const updateStatus = () => {{
+      if (closeCountdown !== null) return;
       if (!statusEl.classList.contains("ok") && !statusEl.classList.contains("err")) {{
         statusEl.textContent = `已连接 Chrome (${{Math.round(cssW)}}×${{Math.round(cssH)}}) · 剩余 ${{fmt(rem)}}`;
       }}
+    }};
+    const startCloseCountdown = (secs) => {{
+      closeCountdown = Math.max(1, Math.round(secs || 10));
+      closeBtn.className = "counting";
+      closeBtn.textContent = `关闭链接 (${{closeCountdown}}s)`;
+      statusEl.className = "status ok";
+      statusEl.textContent = `已检测到登录成功，将在 ${{closeCountdown}}s 后自动关闭`;
+      if (closeTimer) clearInterval(closeTimer);
+      closeTimer = setInterval(() => {{
+        if (closeCountdown > 1) {{
+          closeCountdown -= 1;
+          closeBtn.textContent = `关闭链接 (${{closeCountdown}}s)`;
+          statusEl.textContent = `已检测到登录成功，将在 ${{closeCountdown}}s 后自动关闭`;
+        }} else {{
+          clearInterval(closeTimer);
+          closeBtn.textContent = "关闭链接 (0s)";
+        }}
+      }}, 1000);
     }};
     const timer = setInterval(() => {{
       if (rem > 0) rem -= 1;
@@ -953,14 +1012,22 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
           ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
         }};
         img.src = "data:image/jpeg;base64," + msg.data;
+      }} else if (msg.type === "countdown") {{
+        startCloseCountdown(msg.seconds || 10);
       }} else if (msg.type === "authenticated") {{
         clearInterval(timer);
+        if (closeTimer) clearInterval(closeTimer);
+        closeBtn.disabled = true;
+        closeBtn.textContent = "已关闭";
         statusEl.className = "status ok";
         statusEl.textContent = msg.message || "登录成功！临时链接已关闭。";
       }} else if (msg.type === "closed") {{
         clearInterval(timer);
+        if (closeTimer) clearInterval(closeTimer);
+        closeBtn.disabled = true;
+        closeBtn.textContent = "已关闭";
         statusEl.className = "status err";
-        statusEl.textContent = msg.message || "临时登录链接已超时或关闭。";
+        statusEl.textContent = msg.message || "临时登录链接已关闭。";
       }} else if (msg.type === "error") {{
         statusEl.className = "status err";
         statusEl.textContent = msg.message || "连接错误";
@@ -968,8 +1035,11 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
     }};
     ws.onclose = () => {{
       clearInterval(timer);
+      if (closeTimer) clearInterval(closeTimer);
+      closeBtn.disabled = true;
+      closeBtn.textContent = "已关闭";
       if (!statusEl.classList.contains("ok") && !statusEl.classList.contains("err")) {{
-        statusEl.textContent = "连接已关闭（如已登录完成可直接关闭此页面）";
+        statusEl.textContent = "连接已关闭";
       }}
     }};
 
@@ -1069,20 +1139,17 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
       send({{type: "key", action: "keyUp", key: e.key, code: e.code, keyCode: e.keyCode || 0, modifiers: mods(e)}});
     }});
 
-    document.getElementById("backBtn").onclick = () => send({{type: "nav", action: "back"}});
-    document.getElementById("reloadBtn").onclick = () => send({{type: "nav", action: "reload"}});
-    document.getElementById("geminiBtn").onclick = () => send({{type: "nav", action: "gemini"}});
-    document.getElementById("switchBtn").onclick = () => send({{type: "nav", action: "switchAccount"}});
-    document.getElementById("doneBtn").onclick = () => {{
-      statusEl.textContent = "正在验证登录状态…";
-      send({{type: "verify"}});
-    }};
-    document.getElementById("pasteBtn").onclick = () => {{
-      const t = pasteInput.value;
-      if (t) {{ send({{type: "insertText", text: t}}); pasteInput.value = ""; canvas.focus(); }}
+    closeBtn.onclick = () => {{
+      closeBtn.disabled = true;
+      closeBtn.textContent = "正在关闭…";
+      send({{type: "close"}});
     }};
     pasteInput.addEventListener("keydown", (e) => {{
-      if (e.key === "Enter") {{ e.preventDefault(); document.getElementById("pasteBtn").click(); }}
+      if (e.key === "Enter") {{
+        e.preventDefault();
+        const t = pasteInput.value;
+        if (t) {{ send({{type: "insertText", text: t}}); pasteInput.value = ""; canvas.focus(); }}
+      }}
     }});
   </script>
 </body>

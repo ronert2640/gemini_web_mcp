@@ -969,62 +969,85 @@ pub async fn run_login_with_options(
         None
     };
 
-    let mut verify_rx = web_server.as_mut().and_then(|s| s.take_verify_rx());
+    let mut close_rx = web_server.as_mut().and_then(|s| s.take_close_rx());
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     let deadline = Instant::now() + Duration::from_secs(effective_timeout);
+    let mut closing_deadline: Option<Instant> = None;
     let mut authenticated = false;
     let mut cancelled = false;
+    let mut manual_closed = false;
     let mut available_models = Vec::new();
     let mut last_probe: Option<Instant> = None;
-    // With `--force` on an already-authenticated Chrome, require either seeing the user enter
-    // Google's sign-in / AccountChooser flow OR clicking "完成登录并关闭" before auto-closing.
+    // With `--force` on an already-authenticated Chrome, require seeing the user enter
+    // Google's sign-in / AccountChooser flow before starting the 10s auto-close countdown.
     let mut force_saw_transition = !force || !cdp_already_up;
 
-    while Instant::now() < deadline {
-        // Light read-only `/json/list` check: NEVER open/close tabs while user is typing on accounts.google.com.
-        let ready_to_probe = match list_targets(&cdp_ep, Duration::from_secs(2)).await {
-            Ok(targets) => {
-                let r = login_tabs_ready_to_probe(&targets);
-                if !r {
-                    force_saw_transition = true;
+    loop {
+        let active_deadline = closing_deadline.unwrap_or(deadline);
+        if Instant::now() >= active_deadline {
+            break;
+        }
+
+        // Only check real login state while not yet authenticated (auto-countdown requires verified login).
+        if !authenticated {
+            // Light read-only `/json/list` check: NEVER open/close tabs while user is typing on accounts.google.com.
+            let ready_to_probe = match list_targets(&cdp_ep, Duration::from_secs(2)).await {
+                Ok(targets) => {
+                    let r = login_tabs_ready_to_probe(&targets);
+                    if !r {
+                        force_saw_transition = true;
+                    }
+                    r
                 }
-                r
-            }
-            Err(_) => false,
-        };
-        let throttle_ok = last_probe
-            .map(|t| t.elapsed() >= Duration::from_secs(10))
-            .unwrap_or(true);
-        if ready_to_probe && force_saw_transition && throttle_ok {
-            last_probe = Some(Instant::now());
-            if let Ok(probe) =
-                probe_account_capabilities(&cfg.cdp_url, 1, cfg.selectors_file.as_deref()).await
-            {
-                if probe.authenticated && probe.has_editor {
-                    authenticated = true;
-                    available_models = probe.available_models;
-                    break;
+                Err(_) => false,
+            };
+            let throttle_ok = last_probe
+                .map(|t| t.elapsed() >= Duration::from_secs(10))
+                .unwrap_or(true);
+            if ready_to_probe && force_saw_transition && throttle_ok {
+                last_probe = Some(Instant::now());
+                if let Ok(probe) =
+                    probe_account_capabilities(&cfg.cdp_url, 1, cfg.selectors_file.as_deref()).await
+                {
+                    if probe.authenticated && probe.has_editor {
+                        authenticated = true;
+                        available_models = probe.available_models;
+                        if let Some(ref srv) = web_server {
+                            // Do NOT close immediately: start a 10s countdown displayed on the "关闭链接" button.
+                            const AUTO_CLOSE_COUNTDOWN_SECS: u64 = 10;
+                            closing_deadline =
+                                Some(Instant::now() + Duration::from_secs(AUTO_CLOSE_COUNTDOWN_SECS));
+                            srv.notify_closing_countdown(AUTO_CLOSE_COUNTDOWN_SECS);
+                            eprintln!(
+                                "gwm login: 已检测到登录成功，将在 {AUTO_CLOSE_COUNTDOWN_SECS}s 后自动关闭链接（也可直接点击页面「关闭链接」立即关闭）。"
+                            );
+                        } else {
+                            break;
+                        }
+                    }
                 }
             }
         }
 
-        let rem = deadline.saturating_duration_since(Instant::now());
-        let step = rem.min(Duration::from_secs(2));
-        if step.is_zero() {
+        let target_deadline = closing_deadline.unwrap_or(deadline);
+        let rem = target_deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
             break;
         }
+        let step = rem.min(Duration::from_secs(if closing_deadline.is_some() { 1 } else { 2 }));
         tokio::select! {
             _ = tokio::time::sleep(step) => {}
             Some(()) = async {
-                if let Some(ref mut rx) = verify_rx {
+                if let Some(ref mut rx) = close_rx {
                     rx.recv().await
                 } else {
                     std::future::pending::<Option<()>>().await
                 }
             } => {
-                force_saw_transition = true;
-                last_probe = None;
+                // User manually clicked "关闭链接": close immediately regardless of auth state.
+                manual_closed = true;
+                break;
             }
             _ = tokio::signal::ctrl_c() => {
                 cancelled = true;
@@ -1059,6 +1082,7 @@ pub async fn run_login_with_options(
         "authenticated": authenticated,
         "already_authenticated": false,
         "cancelled": cancelled,
+        "manual_closed": manual_closed,
         "cdp_url": cfg.cdp_url,
         "expires_in_sec": effective_timeout,
         "available_models": available_models,

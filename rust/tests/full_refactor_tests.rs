@@ -2279,10 +2279,12 @@ async fn web_login_stop_flushes_closed_frame_and_preserves_err_status() {
     assert!(saw_closed, "srv.stop() must flush closed WS frame before exit");
     assert!(!saw_authenticated, "srv.stop() must never emit authenticated");
 
-    // Same guarantee for notify_authenticated() + stop().
-    let srv2 = start_web_login_server(mock.http_base.clone(), "127.0.0.1", 0, 900)
+    // Same guarantee for notify_closing_countdown(10) (keeps WS open), manual close ("close"),
+    // and notify_authenticated() + stop().
+    let mut srv2 = start_web_login_server(mock.http_base.clone(), "127.0.0.1", 0, 900)
         .await
         .expect("start_web_login_server 2");
+    let mut close_rx2 = srv2.take_close_rx().expect("close_rx");
     let port2 = srv2.bind_addr.port();
     let mut req2 = format!("ws://127.0.0.1:{port2}/ws/{}", srv2.token)
         .into_client_request()
@@ -2295,6 +2297,43 @@ async fn web_login_stop_flushes_closed_frame_and_preserves_err_status() {
         .await
         .expect("WS connect 2");
     tokio::time::sleep(Duration::from_millis(80)).await;
+
+    // 1. Auto-close 10s countdown pushes `countdown` frame WITHOUT closing the WS
+    srv2.notify_closing_countdown(10);
+    let mut saw_countdown = false;
+    let cd_deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < cd_deadline {
+        let Ok(Some(Ok(msg))) = tokio::time::timeout(Duration::from_millis(500), ws2.next()).await
+        else {
+            break;
+        };
+        if let WsMsg::Text(txt) = msg {
+            if let Ok(v) = serde_json::from_str::<Value>(&txt) {
+                if v.get("type").and_then(Value::as_str) == Some("countdown") {
+                    let secs = v.get("seconds").and_then(Value::as_u64).unwrap_or(0);
+                    assert!((8..=10).contains(&secs), "unexpected countdown seconds={secs}");
+                    saw_countdown = true;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(saw_countdown, "notify_closing_countdown(10) must push countdown message");
+
+    // 2. Manual click on "关闭链接" sends {"type":"close"} and wakes close_rx immediately
+    ws2.send(WsMsg::Text(json!({"type": "close"}).to_string().into()))
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), close_rx2.recv())
+            .await
+            .ok()
+            .flatten()
+            .is_some(),
+        "manual close click must notify close_rx immediately"
+    );
+
+    // 3. Final notify_authenticated() + stop() flushes `authenticated` frame
     srv2.notify_authenticated();
     srv2.stop().await;
 
@@ -2388,7 +2427,7 @@ async fn web_login_tunnel_host_validation_qr_and_raii_process_cleanup() {
     srv.set_tunnel_host("demo-alpha-123.trycloudflare.com")
         .expect("valid trycloudflare host");
 
-    // Exact tunnel host -> 200 OK with mobile touch listeners
+    // Exact tunnel host -> 200 OK with mobile touch listeners and ONLY ONE button ("关闭链接")
     let mut s_ok = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s_ok.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
     s_ok.write_all(
@@ -2403,6 +2442,13 @@ async fn web_login_tunnel_host_validation_qr_and_raii_process_cleanup() {
     s_ok.read_to_string(&mut raw_ok).unwrap();
     assert!(raw_ok.starts_with("HTTP/1.1 200"), "raw_ok={raw_ok:?}");
     assert!(raw_ok.contains("touchstart") && raw_ok.contains("touchend"));
+    assert_eq!(
+        raw_ok.matches("<button ").count(),
+        1,
+        "page must contain ONLY ONE button (关闭链接)"
+    );
+    assert!(raw_ok.contains(r#"id="closeBtn""#) && raw_ok.contains("关闭链接"));
+    assert!(!raw_ok.contains("backBtn") && !raw_ok.contains("switchBtn") && !raw_ok.contains("doneBtn"));
 
     // Different trycloudflare subdomain MUST still be rejected with 404 (no wildcard!)
     let mut s_other = TcpStream::connect(("127.0.0.1", port)).unwrap();
