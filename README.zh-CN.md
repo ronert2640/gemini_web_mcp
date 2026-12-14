@@ -4,6 +4,8 @@
 
 **面向 Gemini Web 的单一 Rust 二进制仅回环 MCP 桥接、多协议无损大模型网关（OpenAI / Anthropic / Gemini）、原生 Chrome DevTools Protocol (CDP) 多槽位引擎与轻量 Magpie 插件。**
 
+![gwm 架构概览：Gemini 网页端 <-> gwm 桥接 <-> MCP 接入 Harness（Pi / AGY / Codex / Claude）或 Magpie](docs/assets/overview-zh.svg)
+
 ### 解决什么痛点？
 
 1. **把 Gemini Web 额度直接接入各类 Harness，充分利用订阅额度**：将 Gemini Web 无损接入 **AGY / Codex CLI / Pi Agent / Claude Code / OpenCode / Magpie / MCP** 等主流编程客户端，原生兼容 OpenAI / Anthropic / Gemini 协议，默认实时流式输出 + 多槽位并行，不再浪费网页端额度。

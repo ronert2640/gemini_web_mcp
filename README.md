@@ -4,6 +4,8 @@
 
 **Single-binary Rust loopback-only MCP bridge, multi-protocol lossless LLM harness gateway (OpenAI / Anthropic / Gemini), native Chrome DevTools Protocol (CDP) multi-slot engine, and thin Magpie plugin for Gemini Web.**
 
+![gwm Overview: Gemini Web <-> gwm Bridge <-> Harnesses (Pi / AGY / Codex / Claude) via MCP/API or Magpie](docs/assets/overview-en.svg)
+
 ### Why `gwm`?
 
 1. **Put Your Gemini Web Quota to Work Across Every Harness**: Plug your Gemini Web subscription directly into **AGY, Codex CLI, Pi Agent, Claude Code, OpenCode, Magpie, and MCP hosts** via lossless OpenAI / Anthropic / Gemini APIs with live streaming and cooperative multi-slot parallelism — no wasted web quota.

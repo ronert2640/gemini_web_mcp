@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 296" width="960" height="296" role="img" aria-label="gwm Overview: Gemini Web (Carbon/Neon/Hydrogen) ↔ gwm Bridge ↔ Harnesses (Pi/AGY/Codex/Claude) via MCP/API or Magpie">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="gemStroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+    <linearGradient id="gwmStroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="harnStroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#a78bfa"/>
+      <stop offset="100%" stop-color="#60a5fa"/>
+    </linearGradient>
+    <linearGradient id="magStroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+    <filter id="glow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#020617" flood-opacity="0.45"/>
+    </filter>
+    <marker id="arrR" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrL" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrR2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="arrL2" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#fbbf24"/>
+    </marker>
+  </defs>
+
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
+  </style>
+
+  <!-- Canvas -->
+  <rect x="2" y="2" width="956" height="292" rx="18" fill="url(#bg)" stroke="#1e293b" stroke-width="1.5"/>
+  <circle cx="480" cy="148" r="145" fill="#0ea5e9" opacity="0.04"/>
+
+  <!-- LEFT CARD: Gemini Web -->
+  <g filter="url(#glow)">
+    <rect x="30" y="48" width="252" height="200" rx="14" fill="#131c31" stroke="url(#gemStroke)" stroke-width="1.6"/>
+  </g>
+  <rect x="48" y="66" width="136" height="22" rx="11" fill="#1e3a8a" fill-opacity="0.55" stroke="#60a5fa" stroke-opacity="0.45"/>
+  <text x="116" y="81" text-anchor="middle" fill="#93c5fd" font-size="11" font-weight="600" class="sans">Real Chrome Sign-In</text>
+
+  <text x="48" y="116" fill="#f8fafc" font-size="19" font-weight="700" class="sans">Gemini Web</text>
+  <text x="48" y="137" fill="#94a3b8" font-size="12" class="mono">gemini.google.com</text>
+
+  <!-- Model pills -->
+  <rect x="48" y="154" width="70" height="26" rx="7" fill="#1e293b" stroke="#3b82f6" stroke-opacity="0.5"/>
+  <text x="83" y="171" text-anchor="middle" fill="#dbeafe" font-size="11.5" font-weight="600" class="mono">Carbon</text>
+
+  <rect x="124" y="154" width="58" height="26" rx="7" fill="#1e293b" stroke="#6366f1" stroke-opacity="0.5"/>
+  <text x="153" y="171" text-anchor="middle" fill="#e0e7ff" font-size="11.5" font-weight="600" class="mono">Neon</text>
+
+  <rect x="188" y="154" width="76" height="26" rx="7" fill="#1e293b" stroke="#38bdf8" stroke-opacity="0.5"/>
+  <text x="226" y="171" text-anchor="middle" fill="#e0f2fe" font-size="11.5" font-weight="600" class="mono">Hydrogen</text>
+
+  <text x="48" y="206" fill="#cbd5e1" font-size="11.5" class="sans">• Zero cookie extraction · Low risk</text>
+  <text x="48" y="226" fill="#94a3b8" font-size="11.5" class="sans">• Temporary Chat / Native Tasks</text>
+
+  <!-- ARROW 1: Gemini <-> gwm -->
+  <line x1="292" y1="148" x2="354" y2="148" stroke="#38bdf8" stroke-width="2.2" marker-start="url(#arrL)" marker-end="url(#arrR)"/>
+  <text x="323" y="134" text-anchor="middle" fill="#7dd3fc" font-size="11" font-weight="600" class="mono">CDP</text>
+  <text x="323" y="168" text-anchor="middle" fill="#94a3b8" font-size="10.5" class="sans">Loopback</text>
+
+  <!-- CENTER CARD: gwm Bridge -->
+  <g filter="url(#glow)">
+    <rect x="364" y="38" width="224" height="220" rx="16" fill="#0f1f2e" stroke="url(#gwmStroke)" stroke-width="2"/>
+  </g>
+  <rect x="388" y="56" width="176" height="22" rx="11" fill="#064e3b" fill-opacity="0.6" stroke="#34d399" stroke-opacity="0.5"/>
+  <text x="476" y="71" text-anchor="middle" fill="#6ee7b7" font-size="11" font-weight="600" class="sans">3.7 MiB Single Rust Binary</text>
+
+  <text x="476" y="110" text-anchor="middle" fill="#ffffff" font-size="22" font-weight="800" class="sans">gwm Bridge</text>
+  <text x="476" y="130" text-anchor="middle" fill="#67e8f9" font-size="11.5" class="mono">gemini-web-mcp</text>
+
+  <rect x="382" y="146" width="188" height="26" rx="7" fill="#132a3a" stroke="#22d3ee" stroke-opacity="0.35"/>
+  <text x="476" y="163" text-anchor="middle" fill="#cffafe" font-size="10.5" font-weight="600" class="sans">MCP (Stdio / Streamable HTTP)</text>
+
+  <rect x="382" y="180" width="188" height="26" rx="7" fill="#132a3a" stroke="#22d3ee" stroke-opacity="0.35"/>
+  <text x="476" y="197" text-anchor="middle" fill="#cffafe" font-size="10.5" font-weight="600" class="mono">OpenAI / Anthropic / Gemini</text>
+
+  <rect x="382" y="214" width="188" height="26" rx="7" fill="#132a3a" stroke="#34d399" stroke-opacity="0.35"/>
+  <text x="476" y="231" text-anchor="middle" fill="#a7f3d0" font-size="10.5" font-weight="600" class="sans">Warm Pool · Slots · QR Login</text>
+
+  <!-- BRANCH ARROWS: gwm <-> Harness OR Magpie -->
+  <path d="M 596 122 C 626 122, 628 96, 658 96" fill="none" stroke="#38bdf8" stroke-width="2.2" marker-start="url(#arrL)" marker-end="url(#arrR)"/>
+  <text x="628" y="84" text-anchor="middle" fill="#93c5fd" font-size="10.5" font-weight="600" class="mono">MCP / API</text>
+
+  <rect x="611" y="138" width="32" height="20" rx="10" fill="#1e293b" stroke="#475569"/>
+  <text x="627" y="152" text-anchor="middle" fill="#cbd5e1" font-size="10" font-weight="700" class="sans">OR</text>
+
+  <path d="M 596 178 C 626 178, 628 214, 658 214" fill="none" stroke="#fbbf24" stroke-width="2.2" marker-start="url(#arrL2)" marker-end="url(#arrR2)"/>
+  <text x="628" y="232" text-anchor="middle" fill="#fde68a" font-size="10.5" font-weight="600" class="sans">Plugin</text>
+
+  <!-- RIGHT TOP CARD: Harness -->
+  <g filter="url(#glow)">
+    <rect x="668" y="34" width="262" height="122" rx="14" fill="#151930" stroke="url(#harnStroke)" stroke-width="1.6"/>
+  </g>
+  <text x="686" y="61" fill="#f8fafc" font-size="16" font-weight="700" class="sans">Harnesses (MCP / API)</text>
+  <text x="686" y="79" fill="#94a3b8" font-size="11" class="sans">One-command setup via gwm connect</text>
+
+  <rect x="686" y="92" width="46" height="24" rx="6" fill="#1e293b" stroke="#818cf8" stroke-opacity="0.55"/>
+  <text x="709" y="108" text-anchor="middle" fill="#e0e7ff" font-size="11.5" font-weight="600" class="mono">Pi</text>
+
+  <rect x="738" y="92" width="50" height="24" rx="6" fill="#1e293b" stroke="#818cf8" stroke-opacity="0.55"/>
+  <text x="763" y="108" text-anchor="middle" fill="#e0e7ff" font-size="11.5" font-weight="600" class="mono">AGY</text>
+
+  <rect x="794" y="92" width="56" height="24" rx="6" fill="#1e293b" stroke="#60a5fa" stroke-opacity="0.55"/>
+  <text x="822" y="108" text-anchor="middle" fill="#dbeafe" font-size="11.5" font-weight="600" class="mono">Codex</text>
+
+  <rect x="856" y="92" width="58" height="24" rx="6" fill="#1e293b" stroke="#60a5fa" stroke-opacity="0.55"/>
+  <text x="885" y="108" text-anchor="middle" fill="#dbeafe" font-size="11.5" font-weight="600" class="mono">Claude</text>
+
+  <text x="686" y="139" fill="#a5b4fc" font-size="11" class="sans">Local direct · or Remote SSH MCP</text>
+
+  <!-- RIGHT BOTTOM CARD: Magpie -->
+  <g filter="url(#glow)">
+    <rect x="668" y="170" width="262" height="92" rx="14" fill="#1d1812" stroke="url(#magStroke)" stroke-width="1.6"/>
+  </g>
+  <text x="686" y="198" fill="#fef3c7" font-size="16" font-weight="700" class="sans">Connect via Magpie</text>
+  <text x="686" y="219" fill="#cbd5e1" font-size="11.5" class="mono">gwm-magpie-plugin · 21 Models</text>
+  <text x="686" y="242" fill="#fdba74" font-size="11" class="sans">Scoped keys · Local or Remote VPS Relay</text>
+</svg>
