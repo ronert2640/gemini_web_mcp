@@ -17,10 +17,40 @@ mkdir -p "$INSTALL_DIR"
 install -m 0755 "${SCRIPT_DIR}/target/release/gwm" "${INSTALL_DIR}/gwm"
 
 echo "[gwm] Installed: ${INSTALL_DIR}/gwm ($(du -h "${INSTALL_DIR}/gwm" | cut -f1))"
+
+# On headless Linux, install xvfb automatically when possible so Chrome runs in full X11 mode
+# via xvfb-run instead of --headless=new (which exposes HeadlessChrome and triggers Google Sign-In blocks).
+if [ "$(uname -s)" = "Linux" ] && [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ] && ! command -v xvfb-run >/dev/null 2>&1; then
+  SUDO=""
+  if [ "$(id -u)" -eq 0 ]; then
+    SUDO=""
+  elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+    SUDO="sudo"
+  else
+    SUDO="UNAVAILABLE"
+  fi
+  if [ "$SUDO" != "UNAVAILABLE" ]; then
+    echo "[gwm] Headless Linux detected without xvfb-run; installing xvfb for full X11 Chrome login..."
+    if command -v apt-get >/dev/null 2>&1; then
+      $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -qq && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb || true
+    elif command -v dnf >/dev/null 2>&1; then
+      $SUDO dnf install -y xorg-x11-server-Xvfb || true
+    elif command -v yum >/dev/null 2>&1; then
+      $SUDO yum install -y xorg-x11-server-Xvfb || true
+    elif command -v pacman >/dev/null 2>&1; then
+      $SUDO pacman -Sy --noconfirm xorg-server-xvfb || true
+    elif command -v apk >/dev/null 2>&1; then
+      $SUDO apk add --no-cache xvfb-run xvfb || true
+    fi
+  else
+    echo "[gwm] Tip: Headless Linux detected without xvfb-run. Install xvfb (e.g. 'sudo apt-get install -y xvfb') so Chrome runs in full X11 mode instead of HeadlessChrome during Google Sign-In."
+  fi
+fi
+
 echo ""
 echo "Next steps:"
 echo "  1. Ensure ${INSTALL_DIR} is in your PATH"
 echo "  2. gwm init --slots 5 --port 8765"
-echo "  3. gwm up && gwm login"
+echo "  3. gwm up && gwm login          # remote headless Linux: gwm login --tunnel"
 echo "  4. gwm doctor --probe-ui"
 echo "  5. gwm connect claude --write   # or codex / pi / opencode / mcp"

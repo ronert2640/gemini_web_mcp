@@ -11,7 +11,7 @@
 3. **单文件零依赖，3 条命令即可开箱上手**：编译为单个 **`3.71 MiB` Rust 二进制**（空闲内存仅 `4.7 MiB`，零 Python / 零 Node 运行时依赖，原生支持 Linux 与 macOS）：
 
 ```bash
-# 1. 一键安装、初始化并启动专用 Chrome + 本地网关
+# 1. 一键安装、初始化并启动专用 Chrome + 本地网关（无桌面 Linux 会自动安装 xvfb 并以完整 X11 Chrome 模式运行，避免 HeadlessChrome 触发 Google“浏览器不安全”拦截）
 ./install.sh && gwm init && gwm up
 
 # 2. 手动登录 Google 账号（远端无桌面/无开放端口服务器，直接手机扫码在手机浏览器登录，登完自动销毁隧道进程！）
@@ -45,7 +45,7 @@ gwm connect claude --write        # 或: gwm launch claude | gwm connect codex -
   - **默认开启实时增量流式**：在原生 CDP 路径下边生成边推增量 delta（`X-GW-Include-Thoughts: 1` 同步流式推送思考过程）；当命中 `X-GW-Expect-Json: 1`、`X-GW-Verified-Stream: 1`、`--tool-bridge` 或 `mode="task"` 时自动切回严格校验后输出 SSE。
 - **无损 Harness 网关（`/raw/` + `/text/` + Prompt-Ref 旁路）**：自动剥离 Pi 空白系统提示词、Codex `<environment_context>`、AGY `<USER_REQUEST>` 外壳并逐字节透传；多轮对话采用随机 Nonce 分隔符帧（`<<<GW_MSG_{nonce} role=...>>>`）；暴露完整 21 个模型变体目录；支持 `--allow-prompt-ref <dir>`（`GW_PROMPT_REF:<id>:<sha256>`）配合 `O_NOFOLLOW`、`0700`/UID 校验、SHA-256 与即读即删。
 - **双通道原生 Rust CDP + 暖标签页池 + 默认节流**：内置中英双语 `selectors.json`（支持 `GWM_SELECTORS_FILE` 热覆盖）与 `page.js`，通过 `Network.enable` 精准被动监听顶层文档 / `StreamGenerate` HTTP 429 与未登录跳转（绝不读取 Cookie），`LocalCdpPool` 默认启用 `$GWM_STATE_DIR/pace` 共享节流防突发 429（设 `GWM_PACE_FILE=off` 可关闭），支持暖标签页池（`--warm-pool`）、24,000 UTF-16 安全分片与 UUID 确认、临时对话 5 次指数退避重试（原生 Task 与 Session 永不自动重放）、可选 `session_id` 会话复用以及含超时路径在内的 12 秒 `/json/list` 消失验证关闭（`GW_CLEANUP_FAILED`）。
-- **开箱即用 CLI + 内置一键临时网页登录**：提供 `gwm init`、`gwm up`、`gwm login`（在无头 Linux 或 `--web` 下自动启用 15 分钟自动失效的零依赖临时网页登录，支持 `--web-host <内网IP>` 与 `--force` 切号，内置 192 位隐身路径、CSWSH Origin/Host 校验、HiDPI 精准鼠标映射及「切换 Google 账号」/「完成登录并关闭」按钮，免设备码、免 VNC/nginx）、`gwm status`、`gwm doctor --probe-ui`、`gwm connect <claude|codex|pi|opencode|agy|mcp> --write`、`gwm launch claude`、`gwm relay install` 与可选安全加固 `gwm remote-mcp`（192 位隐身路径 + HMAC-SHA256 `gwm1.` 令牌 + 5 次失败 15 分钟 Fail2Ban）。
+- **开箱即用 CLI + 内置一键临时网页/扫码登录**：提供 `gwm init`、`gwm up`（无桌面 Linux 自动优先通过 `xvfb-run` 以完整 X11 Chrome 模式启动，避免 `HeadlessChrome` 被 Google 拦截）、`gwm login`（支持 `--tunnel` 自动拉起官方校验版 `cloudflared` 临时隧道并输出终端二维码供手机扫码登录，或 `--web --web-host <LAN-IP>` 内网直连；内置 192 位隐身路径、CSWSH Origin/Host 校验、HiDPI 精准鼠标/触屏映射，页面极简仅保留「关闭链接」单按钮——验真登录后 10 秒倒计时自动关闭并销毁隧道，手动点击立即关闭；免设备码、免 VNC/nginx）、`gwm status`、`gwm doctor --probe-ui`、`gwm connect <claude|codex|pi|opencode|agy|mcp> --write`、`gwm launch claude`、`gwm relay install` 与可选安全加固 `gwm remote-mcp`（192 位隐身路径 + HMAC-SHA256 `gwm1.` 令牌 + 5 次失败 15 分钟 Fail2Ban）。
 - **诚实记账与零 Cookie 抽取**：全链路严格返回 `usage: null`，`EXECUTABLE = false`（`--tool-bridge` 仅合成供客户端人工批准的 XML 调用块），绝不抽取或解密浏览器 Cookie / Keychain。
 
 ---
@@ -187,7 +187,8 @@ flowchart TD
 
 - **Linux 或 macOS**
 - **Rust 工具链（`cargo`）**用于源码编译（运行期零 Python / 零 Node.js 依赖）
-- **Chromium 或 Google Chrome**（无头 Linux 服务器搭配 `xvfb-run`）
+- **Chromium 或 Google Chrome**
+- **无桌面 Linux 服务器建议安装 `xvfb`**（`./install.sh` 会在具备权限时自动安装；也可手动执行 `sudo apt-get install -y xvfb` 或 `sudo dnf install -y xorg-x11-server-Xvfb`）。`gwm up` 检测到 `xvfb-run` 后会自动以**完整 X11 Chrome 模式**启动，不会暴露 `HeadlessChrome` UA，避免 Google 登录报“此浏览器或应用可能不安全”。
 
 ### 方式 A：本地开发机（Linux / macOS）
 

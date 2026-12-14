@@ -11,7 +11,7 @@
 3. **One Binary, Zero Runtime Dependencies, Ready in 3 Commands**: Compiles into **one `3.71 MiB` Rust binary (`4.7 MiB` idle RSS)** on **Linux & macOS** with zero Python/Node runtime required:
 
 ```bash
-# 1. Install, initialize, and start dedicated Chrome + local gateway
+# 1. Install, initialize, and start dedicated Chrome + local gateway (auto-installs xvfb on headless Linux so Chrome runs in full X11 mode instead of HeadlessChrome)
 ./install.sh && gwm init && gwm up
 
 # 2. Sign in once manually (opens Chrome locally; on remote headless Linux with no open ports, scan QR code on your phone!)
@@ -45,7 +45,7 @@ gwm connect claude --write        # or: gwm launch claude | gwm connect codex --
   - **Live Incremental SSE by Default** on native CDP (`X-GW-Include-Thoughts: 1` streams reasoning deltas); automatically switches to verified-completion SSE when `X-GW-Expect-Json: 1`, `X-GW-Verified-Stream: 1`, `--tool-bridge`, or `mode="task"` applies.
 - **Lossless Harness Parity (`/raw/` + `/text/` + Prompt-Ref Sidecar)**: Strips harness boilerplate (blank Pi system prompts, Codex `<environment_context>` blocks, AGY `<USER_REQUEST>` wrappers) for byte-for-byte passthrough, frames multi-turn transcripts with random-nonce delimiters (`<<<GW_MSG_{nonce} role=...>>>`), exposes `/v1/models`, `/text/v1/models`, and `/raw/v1/models` (21 model variants), and supports opt-in `--allow-prompt-ref <dir>` (`GW_PROMPT_REF:<id>:<sha256>`) with `O_NOFOLLOW`, `0700`/UID checks, SHA-256 verification, and single-use unlink.
 - **Dual-Channel Native Rust CDP + Warm Tab Pool + Default Pacing**: Embeds EN + zh-CN `selectors.json` (overridable via `GWM_SELECTORS_FILE`) and `page.js`, passively observes top-level Document / `StreamGenerate` HTTP 429 and auth redirects via `Network.enable` (zero cookie reading), enables `$GWM_STATE_DIR/pace` shared launch pacing by default for `LocalCdpPool` (set `GWM_PACE_FILE=off` to opt out), supports Warm Tab Pool pre-warming (`--warm-pool`), 24,000 UTF-16 safe chunking with UUID acknowledgements, 5x chat transient retry (never replaying persistent `mode="task"` or `mode="session"`), optional `session_id` reuse, and 12-second verified tab close (`GW_CLEANUP_FAILED`) even on `GW_TIMEOUT`.
-- **One-Command Ergonomics + Built-In 1-Click Web Login**: `gwm init`, `gwm up`, `gwm login` (auto-enables a zero-dependency, 15-minute auto-expiring interactive CDP screencast page on headless Linux via `--web` / `--web-host <LAN-IP>` / `--force` with 192-bit stealth token, CSWSH Origin/Host validation, HiDPI-accurate mouse mapping, and built-in Google account switcher — zero device codes, zero VNC/nginx), `gwm status`, `gwm doctor --probe-ui`, `gwm connect <claude|codex|pi|opencode|agy|mcp> --write`, `gwm launch claude`, `gwm relay install`, and opt-in hardened `gwm remote-mcp` (192-bit stealth path + HMAC-SHA256 `gwm1.` scoped tokens + 5-fail/15m Fail2Ban).
+- **One-Command Ergonomics + Built-In 1-Click Web / QR Tunnel Login**: `gwm init`, `gwm up` (automatically uses `xvfb-run` full X11 Chrome mode on headless Linux when `xvfb` is installed, avoiding `HeadlessChrome` sign-in blocks), `gwm login` (supports `--tunnel` to auto-download SHA-256-verified `cloudflared` and render a mobile-scannable terminal QR code with automatic process cleanup, or `--web --web-host <LAN-IP>`; enforces a 192-bit stealth token, CSWSH Origin/Host validation, HiDPI-accurate mouse/touch mapping, and a minimal single-button UI that starts a 10s auto-close countdown after verified sign-in — zero device codes, zero VNC/nginx), `gwm status`, `gwm doctor --probe-ui`, `gwm connect <claude|codex|pi|opencode|agy|mcp> --write`, `gwm launch claude`, `gwm relay install`, and opt-in hardened `gwm remote-mcp` (192-bit stealth path + HMAC-SHA256 `gwm1.` scoped tokens + 5-fail/15m Fail2Ban).
 - **Honest Accounting & Zero Credential Extraction**: Always emits `usage: null` (never fabricates tokens), `EXECUTABLE = false` (opt-in `--tool-bridge` is strictly client-approval XML synthesis), and never extracts or decrypts browser cookies.
 
 ---
@@ -187,7 +187,8 @@ flowchart TD
 
 - **Linux or macOS**
 - **Rust toolchain (`cargo`)** to build from source (no Python or Node.js required at runtime)
-- **Chromium or Google Chrome** (+ `xvfb-run` on headless Linux servers)
+- **Chromium or Google Chrome**
+- **`xvfb` on headless Linux servers** (auto-installed by `./install.sh` when root/sudo is available, or install manually via `sudo apt-get install -y xvfb` / `sudo dnf install -y xorg-x11-server-Xvfb`). When `xvfb-run` is present, `gwm up` launches **full X11 Chrome** instead of `--headless=new` (`HeadlessChrome` UA triggers Google's "This browser or app may not be secure" block).
 
 ### Path A: Local Workstation (Linux / macOS)
 
