@@ -1655,7 +1655,12 @@ fn stream_inference(
                                 return;
                             }
                         }
-                        Some(CdpStreamEvent::Complete(_)) | None => {}
+                        Some(CdpStreamEvent::Complete(_)) => {}
+                        None => {
+                            // Stop polling a closed delta channel so `biased;` select never
+                            // spins on `Ready(None)` and starves `work_fut` completion.
+                            delta_rx = None;
+                        }
                     }
                 }
                 res = &mut work_fut => {

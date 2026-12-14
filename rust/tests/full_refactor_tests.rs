@@ -2536,3 +2536,56 @@ async fn probe_account_capabilities_rejects_unsigned_guest_gemini_page() {
     );
     assert!(probe.available_models.is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn gateway_live_sse_error_does_not_livelock_on_closed_delta_channel() {
+    // Regression: when execute_cdp_request returns early with an error (dropping `stream_tx`)
+    // while `run_call` awaits `record_failure`, `stream_inference`'s `biased;` select MUST clear
+    // `delta_rx = None` on `Ready(None)` instead of busy-looping and starving `work_fut`.
+    let tmp = TempDir::new().unwrap();
+    let lock_dir = tmp.path().join("locks");
+    let pace_file = tmp.path().join("pace");
+    fs::create_dir_all(&lock_dir).unwrap();
+    fs::set_permissions(&lock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mock = start_mock_cdp(MockCdpScenario::PassiveNetwork429).await;
+    let gw = RunningCdpGateway::start(
+        &mock.http_base,
+        &[],
+        &[
+            ("GWM_LOCK_DIR", lock_dir.to_str().unwrap()),
+            ("GWM_PACE_FILE", pace_file.to_str().unwrap()),
+            ("GWM_LOGIN_LEASE_FILE", tmp.path().join("no-lease").to_str().unwrap()),
+        ],
+    );
+
+    let t0 = Instant::now();
+    let resp = http_call(
+        gw.port,
+        "POST",
+        "/raw/v1/chat/completions",
+        &[
+            ("Authorization", &format!("Bearer {TOKEN}")),
+            ("Content-Type", "application/json"),
+        ],
+        Some(
+            &json!({
+                "model": "gemini-4-carbon-chat-low",
+                "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+            .to_string(),
+        ),
+    );
+    assert_eq!(resp.status, 200);
+    assert!(
+        resp.body.contains("GW_WEB_LIMIT"),
+        "expected SSE GW_WEB_LIMIT error event, got: {}",
+        resp.body
+    );
+    assert!(
+        t0.elapsed() < Duration::from_secs(10),
+        "live SSE error must return promptly without biased-select livelock (took {:?})",
+        t0.elapsed()
+    );
+}
