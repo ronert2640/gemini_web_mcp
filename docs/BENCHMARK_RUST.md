@@ -11,9 +11,9 @@ All measurements were executed **100% offline** — zero live Chromium or extern
 | Metric | Legacy Python + Node.js 22 Stack | Unified Rust `gwm` v0.2.0 | Delta / Improvement |
 | :--- | :---: | :---: | :---: |
 | **Runtime Dependencies** | Python 3.11+ (`aiohttp`) + Node.js 22 | **Zero** (single native binary) | 100% eliminated |
-| **Artifact Footprint** | Python venv + Node 22 binary (~110+ MiB) | **`3.42 MiB`** (`3,591,008` bytes, LTO thin, stripped) | **>30× smaller** |
+| **Artifact Footprint** | Python venv + Node 22 binary (~110+ MiB) | **`3.71 MiB`** (`3,892,416` bytes, LTO thin, stripped) | **>29× smaller** |
 | **Idle Daemon RSS (`VmRSS` / `VmHWM`)** | `37.2 MiB` (Python gateway) + `~55 MiB` (Node worker) | **`4.69 MiB`** (`4,800 kB`, 5 threads) | **7.9× vs Python / ~19.6× vs Python+Node** |
-| **Remote VPS Host Dependency** | Node.js 22 + `worker.mjs`/`page.mjs`/`selectors.json` | Same **`3.42 MiB` `gwm`** binary (`gwm worker`) | Zero Node on VPS |
+| **Remote VPS Host Dependency** | Node.js 22 + `worker.mjs`/`page.mjs`/`selectors.json` | Same **`3.71 MiB` `gwm`** binary (`gwm worker`) | Zero Node on VPS |
 
 Test host: Linux `6.8.0` (x86_64), `rustc 1.96.1` / `cargo 1.96.1`, `[profile.release]` (`opt-level = 3`, `lto = "thin"`, `codegen-units = 1`, `strip = "symbols"`).
 
@@ -53,7 +53,7 @@ node --test magpie-plugin/test/*.test.mjs
 1. **Host/Control-Plane Gains (8×–44× speedup, ~8×–20× memory reduction)**:
    - Eliminating per-request Node.js process startup (`~80–120 ms` V8 cold start per turn) via the in-process `LocalCdpPool` + `WarmTabPool` removes all interpreter spawn latency on local CDP requests.
    - Zero-copy JSON parsing/framing and template SSE encoding keep `1.5 MiB` prompt overhead under `0.5 ms` with zero GIL contention.
-   - Loopback-only `tokio-tungstenite` (`default-features = false, features = ["connect"]`) + `hyper` HTTP/1.1 avoids OpenSSL/rustls entirely, holding the full binary to `3.42 MiB` and idle RSS to `4.69 MiB`.
+   - Loopback-only `tokio-tungstenite` (`default-features = false, features = ["connect"]`) + `hyper` HTTP/1.1 avoids OpenSSL/rustls entirely, holding the full binary (including built-in 1-click Web Login) to `3.71 MiB` and idle RSS to `4.69 MiB`.
 2. **OS & Upstream Production Ceilings**:
    - Cooperative `flock` + `GWM_PACE_FILE` is bounded by Linux/macOS VFS syscalls (`~17 µs`).
    - Live Gemini Web generation takes `5,000–60,000 ms` upstream, and `GWM_PACE_FILE` enforces `2,000 ms` nominal launch spacing (`60,000 ms` on HTTP 429 cooldown). Rust cannot accelerate Google's server-side inference — its real-world impact is **minimal RAM (`4.7 MiB`)**, **instant TTFT streaming via live incremental SSE**, **passive HTTP 429 fast-fail**, **zero runtime dependencies**, and **crash-safe slot/tab cleanup**.
@@ -62,9 +62,9 @@ node --test magpie-plugin/test/*.test.mjs
 
 ## 4. Verification Summary
 
-- **Rust Test Suite (`cargo test --release`)**:
+- **Rust Test Suite (`cargo test --release`, 67/67 passed)**:
   - `property_and_unit.rs`: 29 deterministic + `proptest` suites (routing invariants, `/raw/` stripping, nonce framing, UTF-16 splitting, prompt-ref `O_NOFOLLOW`/hardlink/SHA-256 security, `GWM_PACE_FILE`, `SlotPool`, `TaskDedupGuard`, `EXECUTABLE == false`).
   - `gateway_e2e.rs`: 9 full HTTP/SSE/CLI/SIGTERM/disconnect process integration tests.
-  - `full_refactor_tests.rs`: 16 Mock CDP HTTP+WebSocket, live incremental SSE, passive `Network.enable` 429 fast-fail, 24k emoji chunking + UUID ACK, 5x chat retry vs. no task replay, `WarmTabPool`, `GW-MCP-03` `/health` isolation, Anthropic `/v1/messages` + `count_tokens`, `--tool-bridge`, native `DurableJobs`, `MultiAgents`, `gwm mcp`, `remote_mcp` HMAC/Fail2Ban, `cli_ops`, and 3 additional `proptest` suites.
+  - `full_refactor_tests.rs`: 26 Mock CDP HTTP+WebSocket, live incremental SSE, passive `Network.enable` 429 fast-fail, 24k emoji chunking + UUID ACK, 5x chat retry vs. no task replay, `WarmTabPool`, `GW-MCP-03` `/health` isolation, Anthropic `/v1/messages` + `count_tokens`, `--tool-bridge`, native `DurableJobs`, `MultiAgents`, `gwm mcp`, `remote_mcp` HTTP stealth/Fail2Ban/scope checks, `web_login` CSWSH/HiDPI/close-flush checks, `cli_ops`, and 4 `proptest` suites.
   - `repo_hygiene.rs`: 3 repo-wide security/hygiene gates (zero secrets/private IPs/legacy prefixes, bilingual Mermaid validation, shell template `bash -n` & systemd `UMask=0077` checks).
-- **Thin Magpie Plugin (`node --test magpie-plugin/test/*.test.mjs`)**: 3/3 passed (ESM contract, URL normalization, thin proxy forwarding with Host/Origin/UI-token CSRF protection & `usage: null`).
+- **Thin Magpie Plugin (`node --test magpie-plugin/test/*.test.mjs`)**: 3/3 passed (ESM contract, URL normalization & remote origin pinning, thin proxy forwarding with Host/Origin/UI-token/framing CSRF protection & `usage: null`).

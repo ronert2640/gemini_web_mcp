@@ -4,7 +4,7 @@
 
 **面向 Gemini Web 的单一 Rust 二进制仅回环 MCP 桥接、多协议无损大模型网关（OpenAI / Anthropic / Gemini）、原生 Chrome DevTools Protocol (CDP) 多槽位引擎与轻量 Magpie 插件。**
 
-`gwm`（`v0.2.0`）将原本分离的 Python 控制面与 Node.js CDP 驱动完整收敛为**单个约 3.4 MiB 的 Rust 二进制文件（空闲 RSS 仅 4.7 MiB）**，运行期**零 Python / 零 Node.js 依赖**（仅 Magpie 桌面端薄适配器保留轻量 Node 22 UI 壳）。原生支持 **Linux 与 macOS**，同时兼容本机直连 Chromium 与远程 SSH/VPS 浏览器宿主机，默认开启实时增量流式输出，并严守零 Cookie 抽取与诚实记账（`usage: null`）安全红线。
+`gwm`（`v0.2.0`）将原本分离的 Python 控制面与 Node.js CDP 驱动完整收敛为**单个 `3.71 MiB` 的 Rust 二进制文件（空闲 RSS 仅 `4.7 MiB`）**，内置零依赖一键网页登录桥接，运行期**零 Python / 零 Node.js 依赖**（仅 Magpie 桌面端薄适配器保留轻量 Node 22 UI 壳）。原生支持 **Linux 与 macOS**，同时兼容本机直连 Chromium 与远程 SSH/VPS 浏览器宿主机，默认开启实时增量流式输出，并严守零 Cookie 抽取与诚实记账（`usage: null`）安全红线。
 
 ---
 
@@ -12,13 +12,13 @@
 
 | 组件 | 路径 | 语言 | 核心职责 |
 | :--- | :--- | :--- | :--- |
-| **单一 Rust 二进制 `gwm`** | `rust/`（`Cargo.toml`） | Rust（原生异步） | 统一 `3.4 MiB` 单文件（空闲 RSS `4.7 MiB`）：内置 `gwm gateway`（OpenAI Chat/Responses、Anthropic `/v1/messages` + `count_tokens`、Gemini SSE、`/raw/*`、`--allow-prompt-ref`、`--tool-bridge`）、`gwm worker`（原生 Rust CDP + 内嵌 `page.js` 与中英 `selectors.json`）、`gwm mcp`（`gemini_ask`、持久化 `gemini_task_*`）、`gwm agents`（`gemini_delegate` `1..12` 角色并行）、`gwm remote-mcp` 以及产品级 CLI（`up`/`down`/`status`/`login`/`init`/`doctor`/`connect`/`launch`/`relay`/`ask`）。 |
+| **单一 Rust 二进制 `gwm`** | `rust/`（`Cargo.toml`） | Rust（原生异步） | 统一 `3.71 MiB` 单文件（空闲 RSS `4.7 MiB`）：内置 `gwm gateway`（OpenAI Chat/Responses、Anthropic `/v1/messages` + `count_tokens`、Gemini SSE、`/raw/*`、`--allow-prompt-ref`、`--tool-bridge`）、`gwm worker`（原生 Rust CDP + 内嵌 `page.js` 与中英 `selectors.json`）、`gwm login --web`（内置一键 CDP 网页登录桥接）、`gwm mcp`（`gemini_ask`、持久化 `gemini_task_*`）、`gwm agents`（`gemini_delegate` `1..12` 角色并行）、`gwm remote-mcp` 以及产品级 CLI（`up`/`down`/`status`/`login`/`init`/`doctor`/`connect`/`launch`/`relay`/`ask`）。 |
 | **轻量 Magpie 插件** | `magpie-plugin/` | Node.js 22 ESM | 薄壳 Magpie Provider（`GwmPlugin`，默认控制台端口 `14330`，支持 `local` 托管本地 Rust `gwm gateway` 与 `remote` 远程 SSH 网关转发），提供侧边栏 Console UI 与 `GW-MCP-03` 只读状态面板。 |
 | **一键安装与脱敏模板** | `install.sh`、`templates/` | Bash / systemd | 一键编译安装脚本 `./install.sh`，以及本地 Xvfb Chromium、远程 SSH 槽位启动器（`worker.sh.example` + 直接调用 `gwm worker` 的 `run-next.sh.example`）和安全加固 systemd 单元（`UMask=0077`）。 |
 
 ### 核心特性
 
-- **零外部运行时依赖单文件（`3.4 MiB`，空闲 RSS `4.7 MiB`）**：用原生 Rust（`tokio` + `hyper` + `tokio-tungstenite`）统一控制面与 CDP 驱动，本地与远程 VPS 均彻底摆脱 Python virtualenv 和 Node.js 22 依赖。
+- **零外部运行时依赖单文件（`3.71 MiB`，空闲 RSS `4.7 MiB`）**：用原生 Rust（`tokio` + `hyper` + `tokio-tungstenite`）统一控制面与 CDP 驱动，本地与远程 VPS 均彻底摆脱 Python virtualenv 和 Node.js 22 依赖。
 - **全协议网关 + 默认实时增量流式（Live SSE）**：
   - OpenAI Chat Completions（`/v1/chat/completions`、`/raw/v1/chat/completions`）
   - OpenAI Responses（`/v1/responses`、`/raw/v1/responses`）
@@ -26,8 +26,8 @@
   - Gemini 原生协议（`streamGenerateContent?alt=sse`、`generateContent`、`x-goog-api-key`）
   - **默认开启实时增量流式**：在原生 CDP 路径下边生成边推增量 delta（`X-GW-Include-Thoughts: 1` 同步流式推送思考过程）；当命中 `X-GW-Expect-Json: 1`、`X-GW-Verified-Stream: 1`、`--tool-bridge` 或 `mode="task"` 时自动切回严格校验后输出 SSE。
 - **无损 Harness 网关（`/raw/` + `/text/` + Prompt-Ref 旁路）**：自动剥离 Pi 空白系统提示词、Codex `<environment_context>`、AGY `<USER_REQUEST>` 外壳并逐字节透传；多轮对话采用随机 Nonce 分隔符帧（`<<<GW_MSG_{nonce} role=...>>>`）；暴露完整 21 个模型变体目录；支持 `--allow-prompt-ref <dir>`（`GW_PROMPT_REF:<id>:<sha256>`）配合 `O_NOFOLLOW`、`0700`/UID 校验、SHA-256 与即读即删。
-- **双通道原生 Rust CDP + 暖标签页池**：内置中英双语 `selectors.json`（支持 `GWM_SELECTORS_FILE` 热覆盖）与 `page.js`，通过 `Network.enable` 被动监听 HTTP 429 与未登录跳转（绝不读取 Cookie），支持暖标签页池（`--warm-pool`）、24,000 UTF-16 安全分片与 UUID 确认、临时对话 5 次指数退避重试（原生 Task 永不自动重放）、可选 `session_id` 会话复用以及 12 秒 `/json/list` 消失验证关闭（`GW_CLEANUP_FAILED`）。
-- **开箱即用 CLI 体验**：提供 `gwm init`、`gwm up`、`gwm login`、`gwm status`、`gwm doctor --probe-ui`、`gwm connect <claude|codex|pi|opencode|agy|mcp> --write`、`gwm launch claude`、`gwm relay install` 与可选安全加固 `gwm remote-mcp`（192 位隐身路径 + HMAC-SHA256 `gwm1.` 令牌 + 5 次失败 15 分钟 Fail2Ban）。
+- **双通道原生 Rust CDP + 暖标签页池 + 默认节流**：内置中英双语 `selectors.json`（支持 `GWM_SELECTORS_FILE` 热覆盖）与 `page.js`，通过 `Network.enable` 精准被动监听顶层文档 / `StreamGenerate` HTTP 429 与未登录跳转（绝不读取 Cookie），`LocalCdpPool` 默认启用 `$GWM_STATE_DIR/pace` 共享节流防突发 429（设 `GWM_PACE_FILE=off` 可关闭），支持暖标签页池（`--warm-pool`）、24,000 UTF-16 安全分片与 UUID 确认、临时对话 5 次指数退避重试（原生 Task 与 Session 永不自动重放）、可选 `session_id` 会话复用以及含超时路径在内的 12 秒 `/json/list` 消失验证关闭（`GW_CLEANUP_FAILED`）。
+- **开箱即用 CLI + 内置一键临时网页登录**：提供 `gwm init`、`gwm up`、`gwm login`（在无头 Linux 或 `--web` 下自动启用 15 分钟自动失效的零依赖临时网页登录，支持 `--web-host <内网IP>` 与 `--force` 切号，内置 192 位隐身路径、CSWSH Origin/Host 校验、HiDPI 精准鼠标映射及「切换 Google 账号」/「完成登录并关闭」按钮，免设备码、免 VNC/nginx）、`gwm status`、`gwm doctor --probe-ui`、`gwm connect <claude|codex|pi|opencode|agy|mcp> --write`、`gwm launch claude`、`gwm relay install` 与可选安全加固 `gwm remote-mcp`（192 位隐身路径 + HMAC-SHA256 `gwm1.` 令牌 + 5 次失败 15 分钟 Fail2Ban）。
 - **诚实记账与零 Cookie 抽取**：全链路严格返回 `usage: null`，`EXECUTABLE = false`（`--tool-bridge` 仅合成供客户端人工批准的 XML 调用块），绝不抽取或解密浏览器 Cookie / Keychain。
 
 ---
@@ -47,7 +47,7 @@ flowchart LR
         MAGPIE["Magpie IDE / Agent"]
     end
 
-    subgraph RustBin["单一 Rust 二进制 gwm (3.4 MiB, 空闲 4.7 MiB RSS)"]
+    subgraph RustBin["单一 Rust 二进制 gwm (3.71 MiB, 空闲 4.7 MiB RSS)"]
         GW["gwm gateway (/v1, /raw, /text, /v1/messages, /v1beta, /mcp)"]
         REF["Prompt-Ref 旁路目录 (0700, O_NOFOLLOW, SHA-256)"]
         MCP["gwm mcp 与 gwm agents (gemini_ask, 持久化任务, gemini_delegate)"]
@@ -174,7 +174,7 @@ flowchart TD
 ### 方式 A：本地开发机（Linux / macOS）
 
 ```bash
-# 1. 一键编译安装单一 Rust 二进制（约 3.4 MiB -> ~/.local/bin/gwm）
+# 1. 一键编译安装单一 Rust 二进制（3.71 MiB -> ~/.local/bin/gwm）
 ./install.sh
 
 # 2. 初始化 0700 状态/配置目录与 0600 网关令牌
@@ -185,6 +185,10 @@ gwm up
 
 # 4. 在专用浏览器配置目录完成人工交互登录（绝不抽取 Cookie）
 gwm login
+# 无头 Linux / 内网服务器一键临时网页登录（免设备码，15 分钟自动过期）：
+# gwm login --web --web-host <LAN-IP>
+# 已登录状态下切换 Google 账号：
+# gwm login --force --web --web-host <LAN-IP>
 
 # 5. 运行全链路自检与实时页面选择器探测
 gwm doctor --probe-ui
@@ -283,7 +287,7 @@ gwm connect agy
 | `GWM_GATEWAY_PORT` | `8765` | 回环 HTTP/SSE 网关端口（`1..65535`）。 |
 | `GWM_GATEWAY_TOKEN` | *（必填）* | 32 位以上可见 ASCII 鉴权令牌（兼容别名：`GEMINI_WEB_GATEWAY_TOKEN`）。 |
 | `GWM_SLOTS` | `5` | 并行浏览器槽位数量（`1..12`）。 |
-| `GWM_PACE_FILE` | `$GWM_STATE_DIR/pace` | 跨进程共享 `0600` 单调时钟节流与冷却文件（兼容别名：`GW_PACE_FILE`）。 |
+| `GWM_PACE_FILE` | `$GWM_STATE_DIR/pace` | 跨进程共享 `0600` 单调时钟节流与冷却文件，`LocalCdpPool` 默认自动开启（设 `off` 或 `none` 可关闭；兼容别名：`GW_PACE_FILE`）。 |
 | `GWM_PROXY_URL` | *（空）* | 可选本地 Chromium 代理地址（支持 `http://`、`https://`、`socks5://`、`socks5h://`）。 |
 | `GWM_TIMEOUT_SEC` | `600` | 默认单请求超时秒数（`1..7200`），可通过 `X-GW-Timeout-Sec` 按请求下调。 |
 | `GWM_PROMPT_REF_DIR` | *（未启用）* | 可选私有 `0700` 目录，用于在 `/raw/` 路由上解析 `GW_PROMPT_REF:<id>:<sha256>`。 |
@@ -321,4 +325,4 @@ cargo run --release --example microbench
 node --test magpie-plugin/test/*.test.mjs
 ```
 
-详尽的体积（`3.42 MiB`）、空闲常驻内存（`4.69 MiB`）与微基准数据见 [docs/BENCHMARK_RUST.md](docs/BENCHMARK_RUST.md)。
+详尽的体积（`3.71 MiB`）、空闲常驻内存（`4.69 MiB`）与微基准数据见 [docs/BENCHMARK_RUST.md](docs/BENCHMARK_RUST.md)。

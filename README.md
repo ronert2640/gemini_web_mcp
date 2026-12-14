@@ -4,7 +4,7 @@
 
 **Single-binary Rust loopback-only MCP bridge, multi-protocol lossless LLM harness gateway (OpenAI / Anthropic / Gemini), native Chrome DevTools Protocol (CDP) multi-slot engine, and thin Magpie plugin for Gemini Web.**
 
-`gwm` (`v0.2.0`) compiles the entire control plane, HTTP/SSE gateway, stdio MCP server, durable tasks, parallel multi-agent delegation, and Chrome DevTools Protocol driver into **one ~3.4 MiB Rust binary (`4.7 MiB` idle RSS)** with **zero Python and zero Node.js runtime dependencies** (optional thin Node 22 adapter retained only for the Magpie desktop plugin UI). It runs natively on **Linux and macOS**, supports both local Chromium and remote SSH/VPS browser hosts, streams tokens live by default, and enforces strict zero-cookie-extraction and honest `usage: null` accounting.
+`gwm` (`v0.2.0`) compiles the entire control plane, HTTP/SSE gateway, stdio MCP server, durable tasks, parallel multi-agent delegation, zero-dependency 1-click Web Login bridge, and Chrome DevTools Protocol driver into **one `3.71 MiB` Rust binary (`4.7 MiB` idle RSS)** with **zero Python and zero Node.js runtime dependencies** (optional thin Node 22 adapter retained only for the Magpie desktop plugin UI). It runs natively on **Linux and macOS**, supports both local Chromium and remote SSH/VPS browser hosts, streams tokens live by default, and enforces strict zero-cookie-extraction and honest `usage: null` accounting.
 
 ---
 
@@ -12,13 +12,13 @@
 
 | Component | Path | Language | Purpose |
 | :--- | :--- | :--- | :--- |
-| **Single-Binary Rust `gwm`** | `rust/` (`Cargo.toml`) | Rust (native async) | Unified `3.4 MiB` binary (`4.7 MiB` idle RSS): `gwm gateway` (OpenAI Chat/Responses, Anthropic `/v1/messages` + `count_tokens`, Gemini SSE, `/raw/*`, `--allow-prompt-ref`, `--tool-bridge`), `gwm worker` (native Rust CDP + embedded `page.js` + EN/zh-CN `selectors.json`), `gwm mcp` (`gemini_ask`, durable `gemini_task_*`), `gwm agents` (`gemini_delegate` `1..12`-role parallel), `gwm remote-mcp`, and product CLI (`up`/`down`/`status`/`login`/`init`/`doctor`/`connect`/`launch`/`relay`/`ask`). |
+| **Single-Binary Rust `gwm`** | `rust/` (`Cargo.toml`) | Rust (native async) | Unified `3.71 MiB` binary (`4.7 MiB` idle RSS): `gwm gateway` (OpenAI Chat/Responses, Anthropic `/v1/messages` + `count_tokens`, Gemini SSE, `/raw/*`, `--allow-prompt-ref`, `--tool-bridge`), `gwm worker` (native Rust CDP + embedded `page.js` + EN/zh-CN `selectors.json`), `gwm login --web` (1-click CDP screencast web login), `gwm mcp` (`gemini_ask`, durable `gemini_task_*`), `gwm agents` (`gemini_delegate` `1..12`-role parallel), `gwm remote-mcp`, and product CLI (`up`/`down`/`status`/`login`/`init`/`doctor`/`connect`/`launch`/`relay`/`ask`). |
 | **Thin Magpie Plugin** | `magpie-plugin/` | Node.js 22 ESM | Lightweight Magpie provider (`GwmPlugin`, default console port `14330`, `local` supervised Rust `gwm gateway` or `remote` SSH-tunneled gateway forwarding) with sidebar Console UI and `GW-MCP-03` read-only status panel. |
 | **Templates & Installer** | `install.sh`, `templates/` | Bash / systemd | Single-command release installer (`./install.sh`) plus hardened, sanitized templates for local Xvfb Chromium, remote SSH slot launchers (`worker.sh.example` + `run-next.sh.example` invoking `gwm worker`), and systemd units (`UMask=0077`). |
 
 ### Key Capabilities
 
-- **Zero-Dependency Single Binary (`3.4 MiB`, `4.7 MiB` Idle RSS)**: Consolidates the legacy Python control plane and Node.js CDP driver into native Rust (`tokio` + `hyper` + `tokio-tungstenite`), eliminating Python/Node runtime overhead on both local machines and remote SSH/VPS hosts.
+- **Zero-Dependency Single Binary (`3.71 MiB`, `4.7 MiB` Idle RSS)**: Consolidates the legacy Python control plane and Node.js CDP driver into native Rust (`tokio` + `hyper` + `tokio-tungstenite`), eliminating Python/Node runtime overhead on both local machines and remote SSH/VPS hosts.
 - **Full Multi-Protocol Gateway + Live Streaming by Default**:
   - OpenAI Chat Completions (`/v1/chat/completions`, `/raw/v1/chat/completions`)
   - OpenAI Responses (`/v1/responses`, `/raw/v1/responses`)
@@ -26,8 +26,8 @@
   - Gemini Native (`streamGenerateContent?alt=sse`, `generateContent`, `x-goog-api-key`)
   - **Live Incremental SSE by Default** on native CDP (`X-GW-Include-Thoughts: 1` streams reasoning deltas); automatically switches to verified-completion SSE when `X-GW-Expect-Json: 1`, `X-GW-Verified-Stream: 1`, `--tool-bridge`, or `mode="task"` applies.
 - **Lossless Harness Parity (`/raw/` + `/text/` + Prompt-Ref Sidecar)**: Strips harness boilerplate (blank Pi system prompts, Codex `<environment_context>` blocks, AGY `<USER_REQUEST>` wrappers) for byte-for-byte passthrough, frames multi-turn transcripts with random-nonce delimiters (`<<<GW_MSG_{nonce} role=...>>>`), exposes `/v1/models`, `/text/v1/models`, and `/raw/v1/models` (21 model variants), and supports opt-in `--allow-prompt-ref <dir>` (`GW_PROMPT_REF:<id>:<sha256>`) with `O_NOFOLLOW`, `0700`/UID checks, SHA-256 verification, and single-use unlink.
-- **Dual-Channel Native Rust CDP + Warm Tab Pool**: Embeds EN + zh-CN `selectors.json` (overridable via `GWM_SELECTORS_FILE`) and `page.js`, passively observes HTTP 429 / auth redirects via `Network.enable` (zero cookie reading), supports Warm Tab Pool pre-warming (`--warm-pool`), 24,000 UTF-16 safe chunking with UUID acknowledgements, 5x chat transient retry (never replaying persistent `mode="task"`), optional `session_id` reuse, and 12-second verified tab close (`GW_CLEANUP_FAILED`).
-- **One-Command Ergonomics (`agx`-Class DX + `gwm` Safety)**: `gwm init`, `gwm up`, `gwm login`, `gwm status`, `gwm doctor --probe-ui`, `gwm connect <claude|codex|pi|opencode|agy|mcp> --write`, `gwm launch claude`, `gwm relay install`, and opt-in hardened `gwm remote-mcp` (192-bit stealth path + HMAC-SHA256 `gwm1.` scoped tokens + 5-fail/15m Fail2Ban).
+- **Dual-Channel Native Rust CDP + Warm Tab Pool + Default Pacing**: Embeds EN + zh-CN `selectors.json` (overridable via `GWM_SELECTORS_FILE`) and `page.js`, passively observes top-level Document / `StreamGenerate` HTTP 429 and auth redirects via `Network.enable` (zero cookie reading), enables `$GWM_STATE_DIR/pace` shared launch pacing by default for `LocalCdpPool` (set `GWM_PACE_FILE=off` to opt out), supports Warm Tab Pool pre-warming (`--warm-pool`), 24,000 UTF-16 safe chunking with UUID acknowledgements, 5x chat transient retry (never replaying persistent `mode="task"` or `mode="session"`), optional `session_id` reuse, and 12-second verified tab close (`GW_CLEANUP_FAILED`) even on `GW_TIMEOUT`.
+- **One-Command Ergonomics + Built-In 1-Click Web Login**: `gwm init`, `gwm up`, `gwm login` (auto-enables a zero-dependency, 15-minute auto-expiring interactive CDP screencast page on headless Linux via `--web` / `--web-host <LAN-IP>` / `--force` with 192-bit stealth token, CSWSH Origin/Host validation, HiDPI-accurate mouse mapping, and built-in Google account switcher — zero device codes, zero VNC/nginx), `gwm status`, `gwm doctor --probe-ui`, `gwm connect <claude|codex|pi|opencode|agy|mcp> --write`, `gwm launch claude`, `gwm relay install`, and opt-in hardened `gwm remote-mcp` (192-bit stealth path + HMAC-SHA256 `gwm1.` scoped tokens + 5-fail/15m Fail2Ban).
 - **Honest Accounting & Zero Credential Extraction**: Always emits `usage: null` (never fabricates tokens), `EXECUTABLE = false` (opt-in `--tool-bridge` is strictly client-approval XML synthesis), and never extracts or decrypts browser cookies.
 
 ---
@@ -47,7 +47,7 @@ flowchart LR
         MAGPIE["Magpie IDE / Agent"]
     end
 
-    subgraph RustBin["Single-Binary Rust gwm (3.4 MiB, 4.7 MiB Idle RSS)"]
+    subgraph RustBin["Single-Binary Rust gwm (3.71 MiB, 4.7 MiB Idle RSS)"]
         GW["gwm gateway (/v1, /raw, /text, /v1/messages, /v1beta, /mcp)"]
         REF["Prompt-Ref Sidecar (0700 dir, O_NOFOLLOW, SHA-256)"]
         MCP["gwm mcp & gwm agents (gemini_ask, durable tasks, gemini_delegate)"]
@@ -174,7 +174,7 @@ flowchart TD
 ### Path A: Local Workstation (Linux / macOS)
 
 ```bash
-# 1. Build and install the single Rust binary (~3.4 MiB -> ~/.local/bin/gwm)
+# 1. Build and install the single Rust binary (3.71 MiB -> ~/.local/bin/gwm)
 ./install.sh
 
 # 2. Initialize private 0700 state/config dirs and 0600 bearer token
@@ -185,6 +185,10 @@ gwm up
 
 # 4. Sign in once interactively inside the dedicated Chrome profile (zero cookie extraction)
 gwm login
+# On headless Linux / remote LAN servers (1-click 15-min auto-expiring Web Login, zero device codes):
+# gwm login --web --web-host <LAN-IP>
+# To switch Google accounts on an already signed-in Chrome:
+# gwm login --force --web --web-host <LAN-IP>
 
 # 5. Verify permissions, loopback CDP, and live DOM selectors
 gwm doctor --probe-ui
@@ -283,7 +287,7 @@ Install the lightweight `flash_lite` subagent relay plugin via `gwm relay instal
 | `GWM_GATEWAY_PORT` | `8765` | Loopback HTTP/SSE gateway listening port (`1..65535`). |
 | `GWM_GATEWAY_TOKEN` | *(required)* | `32+` char ASCII printable bearer token (fallback alias: `GEMINI_WEB_GATEWAY_TOKEN`). |
 | `GWM_SLOTS` | `5` | Number of independent parallel browser slots (`1..12`). |
-| `GWM_PACE_FILE` | `$GWM_STATE_DIR/pace` | Shared `0600` monotonic pacing & cooldown file (fallback alias: `GW_PACE_FILE`). |
+| `GWM_PACE_FILE` | `$GWM_STATE_DIR/pace` | Shared `0600` monotonic pacing & cooldown file, enabled by default for `LocalCdpPool` (set `off` or `none` to disable; fallback alias: `GW_PACE_FILE`). |
 | `GWM_PROXY_URL` | *(empty)* | Optional `http://` / `https://` / `socks5://` / `socks5h://` proxy URL passed to local Chromium. |
 | `GWM_TIMEOUT_SEC` | `600` | Default per-request timeout in seconds (`1..7200`), overrideable downward via `X-GW-Timeout-Sec`. |
 | `GWM_PROMPT_REF_DIR` | *(unset)* | Opt-in private `0700` directory enabling `GW_PROMPT_REF:<id>:<sha256>` sidecar resolution on `/raw/`. |
@@ -321,4 +325,4 @@ cargo run --release --example microbench
 node --test magpie-plugin/test/*.test.mjs
 ```
 
-See [docs/BENCHMARK_RUST.md](docs/BENCHMARK_RUST.md) for measured binary size (`3.42 MiB`), idle RSS (`4.69 MiB`), microbenchmarks, and honest bottleneck attribution.
+See [docs/BENCHMARK_RUST.md](docs/BENCHMARK_RUST.md) for measured binary size (`3.71 MiB`), idle RSS (`4.69 MiB`), microbenchmarks, and honest bottleneck attribution.
