@@ -1,10 +1,39 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 264" width="920" height="264" role="img" aria-label="Gemini 网页端 ↔ gwm 桥接 ↔ Harness (Pi/AGY/Codex/Claude) 或 Magpie">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 264" width="920" height="264" role="img" aria-label="Gemini 登录网页 ↔ gwm 桥接 ↔ Harness (Pi/AGY/Codex/Claude) 或 Magpie">
   <defs>
-    <marker id="arrow-end" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M 1.5 1.5 L 8.5 5 L 1.5 8.5 z" fill="#64748b"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0b1120"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="gemStroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#60a5fa"/>
+      <stop offset="100%" stop-color="#818cf8"/>
+    </linearGradient>
+    <linearGradient id="gwmStroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#22d3ee"/>
+      <stop offset="100%" stop-color="#34d399"/>
+    </linearGradient>
+    <linearGradient id="harnStroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#a78bfa"/>
+      <stop offset="100%" stop-color="#60a5fa"/>
+    </linearGradient>
+    <linearGradient id="magStroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#fb923c"/>
+    </linearGradient>
+    <filter id="glow" x="-15%" y="-15%" width="130%" height="130%">
+      <feDropShadow dx="0" dy="6" stdDeviation="10" flood-color="#020617" flood-opacity="0.45"/>
+    </filter>
+    <marker id="arrR" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38bdf8"/>
     </marker>
-    <marker id="arrow-start" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M 8.5 1.5 L 1.5 5 L 8.5 8.5 z" fill="#64748b"/>
+    <marker id="arrL" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrR2" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#fbbf24"/>
+    </marker>
+    <marker id="arrL2" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#fbbf24"/>
     </marker>
   </defs>
 
@@ -13,73 +42,81 @@
     .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }
   </style>
 
-  <!-- Clean light canvas -->
-  <rect x="1" y="1" width="918" height="262" rx="12" fill="#ffffff" stroke="#e5e7eb" stroke-width="1"/>
+  <!-- Canvas -->
+  <rect x="2" y="2" width="916" height="260" rx="16" fill="url(#bg)" stroke="#1e293b" stroke-width="1.5"/>
+  <circle cx="460" cy="132" r="135" fill="#0ea5e9" opacity="0.045"/>
 
   <!-- LEFT: Gemini Web -->
-  <rect x="28" y="42" width="244" height="180" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
-  <text x="46" y="72" fill="#0f172a" font-size="15.5" font-weight="700" class="sans">Gemini 登录网页</text>
-  <line x1="46" y1="84" x2="254" y2="84" stroke="#f1f5f9" stroke-width="1"/>
+  <g filter="url(#glow)">
+    <rect x="28" y="42" width="244" height="180" rx="14" fill="#131c31" stroke="url(#gemStroke)" stroke-width="1.6"/>
+  </g>
+  <text x="46" y="74" fill="#f8fafc" font-size="17" font-weight="700" class="sans">Gemini 登录网页</text>
 
-  <rect x="46" y="96" width="58" height="22" rx="5" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="75" y="111" text-anchor="middle" fill="#334155" font-size="11" font-weight="600" class="mono">Carbon</text>
+  <rect x="46" y="90" width="58" height="24" rx="6" fill="#1e293b" stroke="#3b82f6" stroke-opacity="0.5"/>
+  <text x="75" y="106" text-anchor="middle" fill="#dbeafe" font-size="11" font-weight="600" class="mono">Carbon</text>
 
-  <rect x="110" y="96" width="48" height="22" rx="5" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="134" y="111" text-anchor="middle" fill="#334155" font-size="11" font-weight="600" class="mono">Neon</text>
+  <rect x="110" y="90" width="48" height="24" rx="6" fill="#1e293b" stroke="#6366f1" stroke-opacity="0.5"/>
+  <text x="134" y="106" text-anchor="middle" fill="#e0e7ff" font-size="11" font-weight="600" class="mono">Neon</text>
 
-  <rect x="164" y="96" width="72" height="22" rx="5" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="200" y="111" text-anchor="middle" fill="#334155" font-size="11" font-weight="600" class="mono">Hydrogen</text>
+  <rect x="164" y="90" width="72" height="24" rx="6" fill="#1e293b" stroke="#38bdf8" stroke-opacity="0.5"/>
+  <text x="200" y="106" text-anchor="middle" fill="#e0f2fe" font-size="11" font-weight="600" class="mono">Hydrogen</text>
 
-  <text x="46" y="146" fill="#475569" font-size="12" class="sans">• 零 Cookie 抽取</text>
-  <text x="46" y="170" fill="#475569" font-size="12" class="sans">• 手工登录真实浏览器</text>
-  <text x="46" y="194" fill="#475569" font-size="12" class="sans">• 无封号风险</text>
+  <text x="46" y="144" fill="#cbd5e1" font-size="12" class="sans">• 零 Cookie 抽取</text>
+  <text x="46" y="168" fill="#cbd5e1" font-size="12" class="sans">• 手工登录真实浏览器</text>
+  <text x="46" y="192" fill="#93c5fd" font-size="12" class="sans">• 无封号风险</text>
 
   <!-- ARROW: Gemini <-> gwm -->
-  <line x1="280" y1="132" x2="334" y2="132" stroke="#64748b" stroke-width="1.5" marker-start="url(#arrow-start)" marker-end="url(#arrow-end)"/>
-  <text x="307" y="121" text-anchor="middle" fill="#64748b" font-size="11" font-weight="600" class="mono">CDP</text>
+  <line x1="282" y1="132" x2="332" y2="132" stroke="#38bdf8" stroke-width="2" marker-start="url(#arrL)" marker-end="url(#arrR)"/>
+  <text x="307" y="119" text-anchor="middle" fill="#7dd3fc" font-size="11" font-weight="600" class="mono">CDP</text>
 
   <!-- CENTER: gwm Bridge -->
-  <rect x="342" y="34" width="236" height="196" rx="10" fill="#f8fafc" stroke="#0f172a" stroke-width="1.5"/>
-  <text x="460" y="66" text-anchor="middle" fill="#0f172a" font-size="17" font-weight="700" class="sans">gwm 桥接</text>
-  <text x="460" y="88" text-anchor="middle" fill="#475569" font-size="12" class="sans">Rust 高性能桥接层</text>
-  <line x1="362" y1="102" x2="558" y2="102" stroke="#e2e8f0" stroke-width="1"/>
+  <g filter="url(#glow)">
+    <rect x="342" y="34" width="236" height="196" rx="16" fill="#0f1f2e" stroke="url(#gwmStroke)" stroke-width="2"/>
+  </g>
+  <text x="460" y="68" text-anchor="middle" fill="#ffffff" font-size="20" font-weight="800" class="sans">gwm 桥接</text>
+  <text x="460" y="90" text-anchor="middle" fill="#6ee7b7" font-size="12" font-weight="600" class="sans">Rust 高性能桥接层</text>
 
-  <rect x="360" y="116" width="200" height="44" rx="7" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="460" y="135" text-anchor="middle" fill="#0f172a" font-size="12" font-weight="600" class="sans">封装主流 Harness 协议</text>
-  <text x="460" y="151" text-anchor="middle" fill="#64748b" font-size="10.5" class="mono">OpenAI / Anthropic / Gemini</text>
+  <rect x="360" y="108" width="200" height="46" rx="8" fill="#132a3a" stroke="#22d3ee" stroke-opacity="0.4"/>
+  <text x="460" y="128" text-anchor="middle" fill="#e0f2fe" font-size="12" font-weight="600" class="sans">封装主流 Harness 协议</text>
+  <text x="460" y="145" text-anchor="middle" fill="#67e8f9" font-size="10.5" class="mono">OpenAI / Anthropic / Gemini</text>
 
-  <rect x="360" y="170" width="200" height="44" rx="7" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="460" y="189" text-anchor="middle" fill="#0f172a" font-size="12" font-weight="600" class="sans">或标准 MCP 接入</text>
-  <text x="460" y="205" text-anchor="middle" fill="#64748b" font-size="10.5" class="mono">Stdio / HTTP MCP</text>
+  <rect x="360" y="164" width="200" height="46" rx="8" fill="#132a3a" stroke="#34d399" stroke-opacity="0.4"/>
+  <text x="460" y="184" text-anchor="middle" fill="#d1fae5" font-size="12" font-weight="600" class="sans">或标准 MCP 接入</text>
+  <text x="460" y="201" text-anchor="middle" fill="#6ee7b7" font-size="10.5" class="mono">Stdio / HTTP MCP</text>
 
-  <!-- ARROWS: gwm <-> Harness OR Magpie -->
-  <path d="M 586 106 C 614 106, 616 86, 644 86" fill="none" stroke="#64748b" stroke-width="1.5" marker-start="url(#arrow-start)" marker-end="url(#arrow-end)"/>
-  <text x="615" y="75" text-anchor="middle" fill="#64748b" font-size="10.5" font-weight="600" class="mono">MCP / API</text>
+  <!-- BRANCH ARROWS: gwm <-> Harness OR Magpie -->
+  <path d="M 586 106 C 614 106, 616 86, 644 86" fill="none" stroke="#38bdf8" stroke-width="2" marker-start="url(#arrL)" marker-end="url(#arrR)"/>
+  <text x="615" y="74" text-anchor="middle" fill="#93c5fd" font-size="10.5" font-weight="600" class="mono">MCP / API</text>
 
-  <text x="615" y="138" text-anchor="middle" fill="#94a3b8" font-size="11" font-weight="600" class="sans">或</text>
+  <rect x="601" y="122" width="28" height="20" rx="10" fill="#1e293b" stroke="#475569"/>
+  <text x="615" y="136" text-anchor="middle" fill="#cbd5e1" font-size="10" font-weight="700" class="sans">或</text>
 
-  <path d="M 586 164 C 614 164, 616 192, 644 192" fill="none" stroke="#64748b" stroke-width="1.5" marker-start="url(#arrow-start)" marker-end="url(#arrow-end)"/>
-  <text x="615" y="209" text-anchor="middle" fill="#64748b" font-size="10.5" font-weight="600" class="sans">插件</text>
+  <path d="M 586 164 C 614 164, 616 192, 644 192" fill="none" stroke="#fbbf24" stroke-width="2" marker-start="url(#arrL2)" marker-end="url(#arrR2)"/>
+  <text x="615" y="210" text-anchor="middle" fill="#fde68a" font-size="10.5" font-weight="600" class="sans">插件</text>
 
   <!-- RIGHT TOP: Harness -->
-  <rect x="652" y="34" width="240" height="106" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
-  <text x="670" y="62" fill="#0f172a" font-size="15" font-weight="700" class="sans">接入 Harness</text>
-  <text x="670" y="82" fill="#64748b" font-size="11.5" class="sans">通过 MCP 或标准协议直连</text>
+  <g filter="url(#glow)">
+    <rect x="652" y="34" width="240" height="106" rx="14" fill="#151930" stroke="url(#harnStroke)" stroke-width="1.6"/>
+  </g>
+  <text x="670" y="62" fill="#f8fafc" font-size="15.5" font-weight="700" class="sans">接入 Harness</text>
+  <text x="670" y="82" fill="#94a3b8" font-size="11.5" class="sans">通过 MCP 或标准协议直连</text>
 
-  <rect x="670" y="96" width="38" height="24" rx="5" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="689" y="112" text-anchor="middle" fill="#1e293b" font-size="11.5" font-weight="600" class="mono">Pi</text>
+  <rect x="670" y="96" width="38" height="24" rx="6" fill="#1e293b" stroke="#818cf8" stroke-opacity="0.55"/>
+  <text x="689" y="112" text-anchor="middle" fill="#e0e7ff" font-size="11.5" font-weight="600" class="mono">Pi</text>
 
-  <rect x="714" y="96" width="44" height="24" rx="5" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="736" y="112" text-anchor="middle" fill="#1e293b" font-size="11.5" font-weight="600" class="mono">AGY</text>
+  <rect x="714" y="96" width="44" height="24" rx="6" fill="#1e293b" stroke="#818cf8" stroke-opacity="0.55"/>
+  <text x="736" y="112" text-anchor="middle" fill="#e0e7ff" font-size="11.5" font-weight="600" class="mono">AGY</text>
 
-  <rect x="764" y="96" width="52" height="24" rx="5" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="790" y="112" text-anchor="middle" fill="#1e293b" font-size="11.5" font-weight="600" class="mono">Codex</text>
+  <rect x="764" y="96" width="52" height="24" rx="6" fill="#1e293b" stroke="#60a5fa" stroke-opacity="0.55"/>
+  <text x="790" y="112" text-anchor="middle" fill="#dbeafe" font-size="11.5" font-weight="600" class="mono">Codex</text>
 
-  <rect x="822" y="96" width="56" height="24" rx="5" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="850" y="112" text-anchor="middle" fill="#1e293b" font-size="11.5" font-weight="600" class="mono">Claude</text>
+  <rect x="822" y="96" width="56" height="24" rx="6" fill="#1e293b" stroke="#60a5fa" stroke-opacity="0.55"/>
+  <text x="850" y="112" text-anchor="middle" fill="#dbeafe" font-size="11.5" font-weight="600" class="mono">Claude</text>
 
   <!-- RIGHT BOTTOM: Magpie -->
-  <rect x="652" y="154" width="240" height="76" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.2"/>
-  <text x="670" y="184" fill="#0f172a" font-size="15" font-weight="700" class="sans">接入 Magpie</text>
-  <text x="670" y="207" fill="#64748b" font-size="11.5" class="sans">原生插件 · 统一管理与分发</text>
+  <g filter="url(#glow)">
+    <rect x="652" y="154" width="240" height="76" rx="14" fill="#1d1812" stroke="url(#magStroke)" stroke-width="1.6"/>
+  </g>
+  <text x="670" y="184" fill="#fef3c7" font-size="15.5" font-weight="700" class="sans">接入 Magpie</text>
+  <text x="670" y="207" fill="#fdba74" font-size="11.5" class="sans">原生插件 · 统一管理与分发</text>
 </svg>
