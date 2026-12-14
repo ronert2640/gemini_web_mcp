@@ -190,6 +190,21 @@ flowchart TD
 - **Chromium 或 Google Chrome**
 - **无桌面 Linux 服务器建议安装 `xvfb`**（`./install.sh` 会在具备权限时自动安装；也可手动执行 `sudo apt-get install -y xvfb` 或 `sudo dnf install -y xorg-x11-server-Xvfb`）。`gwm up` 检测到 `xvfb-run` 后会自动以**完整 X11 Chrome 模式**启动，不会暴露 `HeadlessChrome` UA，避免 Google 登录报“此浏览器或应用可能不安全”。
 
+### 机器内存与资源建议
+
+`gwm` 单二进制自身空闲常驻内存仅约 **`4.7 MiB`**，真正的内存与 CPU 开销来自 **Chrome 渲染 Gemini Web 页面**（单个活跃标签页通常占用 **250–400 MiB**）：
+
+| 机器内存规格 | 推荐 `GWM_SLOTS` | Swap 要求 | 实测体验说明 |
+| :--- | :---: | :--- | :--- |
+| **`>= 2 GiB` 物理内存**（推荐 / 本机开发机） | `3` – `5`（开 `--warm-pool`） | 可选 | 零 Swap 换页，Hydrogen 端到端约 `14–21s`（Carbon 深度思考耗时取决于 Google 服务端排队） |
+| **`1 GiB` 及以下低配 VPS**（最低可用，如 `768 MiB`） | **`1` – `2`**（`gwm init --slots 2`） | **强烈建议至少开启 `2 GiB` Swap** | 内存不足会导致 Chrome 频繁换页（单次延迟升至 `50–75s`），若 Swap 过小（如 `512 MiB`）多标签页并发极易触发 `GW_BROWSER_UNAVAILABLE` 卡死或 OOM |
+
+- **低配 VPS 快速开启 2 GiB Swap**（需预留 ≥ 3.5 GiB 可用磁盘给 Chrome + Swap）：
+  ```bash
+  sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+  echo '/swapfile swap swap defaults 0 0' | sudo tee -a /etc/fstab
+  ```
+
 ### 方式 A：本地开发机（Linux / macOS）
 
 ```bash

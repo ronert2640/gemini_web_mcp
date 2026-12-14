@@ -190,6 +190,21 @@ flowchart TD
 - **Chromium or Google Chrome**
 - **`xvfb` on headless Linux servers** (auto-installed by `./install.sh` when root/sudo is available, or install manually via `sudo apt-get install -y xvfb` / `sudo dnf install -y xorg-x11-server-Xvfb`). When `xvfb-run` is present, `gwm up` launches **full X11 Chrome** instead of `--headless=new` (`HeadlessChrome` UA triggers Google's "This browser or app may not be secure" block).
 
+### Memory & Machine Sizing
+
+The single-binary Rust `gwm` process uses only **`~4.7 MiB` idle RSS**; virtually all memory and CPU overhead comes from **Chromium rendering Gemini Web tabs (~250–400 MiB per active tab)**:
+
+| Machine RAM | Recommended `GWM_SLOTS` | Swap Requirement | Measured Behavior |
+| :--- | :---: | :--- | :--- |
+| **`>= 2 GiB` RAM** (Recommended / Local Workstation) | `3` – `5` (with `--warm-pool`) | Optional | Zero swap thrashing; ~`14–21s` end-to-end on Hydrogen (Carbon latency depends on Google's upstream thinking queue) |
+| **`<= 1 GiB` Low-RAM VPS** (Minimum, e.g. `768 MiB`) | **`1` – `2`** (`gwm init --slots 2`) | **At least `2 GiB` Swap required** | Heavy Chrome swapping raises turn latency to `~50–75s`; `< 2 GiB` swap risks `GW_BROWSER_UNAVAILABLE` stalls or OOM under multi-tab load |
+
+- **Quick 2 GiB Swap setup on low-RAM Linux VPS** (keep `>= 3.5 GiB` free disk for Chrome + swap):
+  ```bash
+  sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile
+  echo '/swapfile swap swap defaults 0 0' | sudo tee -a /etc/fstab
+  ```
+
 ### Path A: Local Workstation (Linux / macOS)
 
 ```bash
