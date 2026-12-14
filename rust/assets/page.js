@@ -218,7 +218,10 @@
   const label = (element) => (element.getAttribute('aria-label') || element.innerText || '').trim();
   const enabled = (element) => element && !element.disabled && element.getAttribute('aria-disabled') !== 'true';
   const signedOutRe = rx('signedOut', '^(?:Sign in|登录|登入)$');
-  const signedOut = () => all(S.signedOutTargets).some((element) => signedOutRe.test(label(element)));
+  const signedOutHrefSel = 'a[href^="https://accounts.google.com/ServiceLogin"],a[href^="https://accounts.google.com/v3/signin"]';
+  const accountAvatarSel = 'a[href^="https://accounts.google.com/SignOutOptions"],a[aria-label*="Google Account" i],a[aria-label*="Google 账号"],button[aria-label*="Google Account" i],button[aria-label*="Google 账号"]';
+  const signedOut = () => all(signedOutHrefSel).length > 0
+    || all(S.signedOutTargets).some((element) => signedOutRe.test(label(element)));
 
   const tempHeaderRe = rx('tempHeader', '^(?:临时对话|Temporary chat)$');
   function temporaryMode() {
@@ -253,8 +256,13 @@
   if (operation === 'probe-ui') {
     const mode = temporaryMode();
     const tp = taskPicker();
+    const isSignedOut = signedOut();
+    const hasAccountAvatar = all(accountAvatarSel).length > 0;
     return {
-      authenticated: !signedOut(),
+      authenticated: !isSignedOut,
+      signedOut: isSignedOut,
+      hasAccountAvatar,
+      readyComplete: document.readyState === 'complete',
       hasModeButton: Boolean(button),
       hasEditor: Boolean(editor),
       hasTemporaryToggle: Boolean(mode.enable || mode.composer),

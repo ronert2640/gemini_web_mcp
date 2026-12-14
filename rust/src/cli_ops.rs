@@ -431,8 +431,9 @@ pub async fn run_up(
         }
         let no_display = std::env::var_os("DISPLAY").is_none()
             && std::env::var_os("WAYLAND_DISPLAY").is_none();
-        let use_xvfb = headless && no_display && which_in_path("xvfb-run").is_some();
-        if headless && no_display && !use_xvfb {
+        let want_headless = headless || no_display;
+        let use_xvfb = want_headless && no_display && which_in_path("xvfb-run").is_some();
+        if want_headless && no_display && !use_xvfb {
             args.push("--headless=new".into());
         }
         args.push("about:blank".into());
@@ -896,10 +897,10 @@ pub async fn run_login_with_options(
         }
     }
 
-    // When `--force` is passed against an already-running Chrome, proactively navigate
-    // the login tab to Google's Account Chooser so the user lands directly on account switching
-    // and the polling loop does not prematurely auto-close on the pre-existing session.
-    if force && cdp_already_up {
+    // Proactively navigate the login tab to Google's Account Chooser when `--force` is used
+    // OR when opening the Web/Tunnel login bridge on an unauthenticated Chrome, so the user
+    // lands directly on Google Sign-In instead of the guest Gemini page.
+    if cdp_already_up && (force || use_web_bridge) {
         navigate_login_tab_to_account_chooser(&cfg.cdp_url).await;
     }
 

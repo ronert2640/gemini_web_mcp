@@ -1696,13 +1696,30 @@ pub async fn probe_account_capabilities(
     let res = async {
         // Wait briefly for initial page load / mode button.
         let mut last = Value::Null;
+        let mut settled_after_complete = 0usize;
         for _ in 0..30 {
             if let Ok(v) = tab.call("probe-ui", json!({}), Duration::from_secs(4)).await {
                 let has_btn = v.get("hasModeButton").and_then(Value::as_bool).unwrap_or(false);
                 let authed = v.get("authenticated").and_then(Value::as_bool).unwrap_or(false);
+                let has_avatar = v.get("hasAccountAvatar").and_then(Value::as_bool);
+                let ready_complete = v
+                    .get("readyComplete")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 last = v;
-                if has_btn || !authed {
+                if !authed {
                     break;
+                }
+                if ready_complete {
+                    if (has_avatar == Some(true) || has_avatar.is_none()) && has_btn {
+                        break;
+                    }
+                    // Allow SPA top-bar hydration (~1.5s) after document.readyState==='complete'
+                    // before concluding no signed-in Google Account avatar will render.
+                    settled_after_complete += 1;
+                    if settled_after_complete >= 5 {
+                        break;
+                    }
                 }
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1737,8 +1754,16 @@ pub async fn probe_account_capabilities(
                 let _ = tab.escape().await;
             }
         }
+        let raw_authed = last
+            .get("authenticated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let has_avatar = last.get("hasAccountAvatar").and_then(Value::as_bool);
+        // Unsigned-in guest Gemini renders an editor and an "Auto" button with neither a
+        // Google Account avatar nor authenticated gemini-4-* models; never treat that as logged in.
+        let authenticated = raw_authed && !(has_avatar == Some(false) && available_models.is_empty());
         Ok(AccountProbe {
-            authenticated: last.get("authenticated").and_then(Value::as_bool).unwrap_or(false),
+            authenticated,
             has_mode_button: last.get("hasModeButton").and_then(Value::as_bool).unwrap_or(false),
             has_editor: last.get("hasEditor").and_then(Value::as_bool).unwrap_or(false),
             has_temporary_toggle: last

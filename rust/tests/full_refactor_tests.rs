@@ -73,6 +73,8 @@ enum MockCdpScenario {
     LingerOnClose,
     /// Returns a tool-bridge XML response for testing `--tool-bridge`.
     ToolCallXml(String),
+    /// Unsigned-in guest Gemini page (renders editor & "Auto" button, no account avatar, no gemini-4-* models).
+    GuestSignedOut,
 }
 
 struct MockCdpState {
@@ -299,16 +301,31 @@ async fn handle_mock_ws(
                         attempt_index = st.attempts.fetch_add(1, Ordering::SeqCst) + 1;
                         json!({"ready": true, "responses": 0, "queries": 0, "path": "/app"})
                     }
-                    "probe-ui" => json!({
-                        "authenticated": true,
-                        "hasModeButton": true,
-                        "hasEditor": true,
-                        "hasTemporaryToggle": true,
-                        "hasTaskPicker": true,
-                        "modeButtonText": "Carbon 高",
-                        "models": ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"],
-                        "path": "/app"
-                    }),
+                    "probe-ui" => match &st.scenario {
+                        MockCdpScenario::GuestSignedOut => json!({
+                            "authenticated": true,
+                            "signedOut": false,
+                            "hasAccountAvatar": false,
+                            "readyComplete": true,
+                            "hasModeButton": true,
+                            "hasEditor": true,
+                            "hasTemporaryToggle": false,
+                            "hasTaskPicker": false,
+                            "modeButtonText": "Auto",
+                            "models": [],
+                            "path": "/app"
+                        }),
+                        _ => json!({
+                            "authenticated": true,
+                            "hasModeButton": true,
+                            "hasEditor": true,
+                            "hasTemporaryToggle": true,
+                            "hasTaskPicker": true,
+                            "modeButtonText": "Carbon 高",
+                            "models": ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"],
+                            "path": "/app"
+                        }),
+                    },
                     "temporary" => {
                         temp_active = true;
                         json!({"active": true})
@@ -324,7 +341,7 @@ async fn handle_mock_ws(
                         json!({"clicked": true})
                     }
                     "menu" => {
-                        let models = if menu_open {
+                        let models = if menu_open && !matches!(st.scenario, MockCdpScenario::GuestSignedOut) {
                             json!([
                                 ["gemini-4-carbon", selected_model == "gemini-4-carbon"],
                                 ["gemini-4-neon", selected_model == "gemini-4-neon"],
@@ -524,6 +541,7 @@ async fn handle_mock_ws(
                                 "queryMatches": true,
                                 "temporary": temp_active
                             }),
+                            MockCdpScenario::GuestSignedOut => json!({"error": "signed_out"}),
                         }
                     }
                     _ => json!({"error": "internal_error"}),
@@ -2500,4 +2518,21 @@ async fn web_login_tunnel_host_validation_qr_and_raii_process_cleanup() {
     );
 
     srv.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn probe_account_capabilities_rejects_unsigned_guest_gemini_page() {
+    // Regression: fresh unsigned-in Chrome on gemini.google.com/app renders a guest editor and
+    // "Auto" button before/without any Google Account avatar or gemini-4-* models.
+    // `probe_account_capabilities` MUST return authenticated=false so `gwm login --tunnel`
+    // never triggers the 10s auto-close countdown while the user is still signing in.
+    let mock = start_mock_cdp(MockCdpScenario::GuestSignedOut).await;
+    let probe = gwm::cdp::probe_account_capabilities(&mock.http_base, 1, None)
+        .await
+        .expect("probe_account_capabilities should succeed");
+    assert!(
+        !probe.authenticated,
+        "guest Gemini page with hasAccountAvatar=false and empty models MUST NOT report authenticated=true: {probe:?}"
+    );
+    assert!(probe.available_models.is_empty());
 }
