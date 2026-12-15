@@ -128,6 +128,17 @@ test("Thin server.mjs proxies API/SSE/health to upstream Rust gwm gateway with H
     assert.equal(homeRes.headers.get("x-frame-options"), "SAMEORIGIN")
     assert.equal(homeRes.headers.get("content-security-policy"), "frame-ancestors 'self'")
 
+    const preflightUi = await fetch(`${base}/api/ui/status`, {
+      method: "OPTIONS",
+      headers: {
+        Origin: "null",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type, x-ui-token",
+      },
+    })
+    assert.equal(preflightUi.status, 204)
+    assert.equal(preflightUi.headers.get("access-control-allow-origin"), "null")
+
     const nullOriginUi = await fetch(`${base}/api/ui/status`, {
       headers: { Origin: "null" },
     })
