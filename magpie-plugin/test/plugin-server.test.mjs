@@ -465,6 +465,16 @@ if (args[0] === "login") {
     const cbRes = await authFlow.callback()
     assert.deepEqual(cbRes, { type: "success", key: "local" })
 
+    // Regression: clicking "弹出网页登录" again while ALREADY authenticated (e.g. "Add another key" /
+    // re-login / switch account) MUST still open a real Web Login popup URL (`--force`) instead of
+    // silently returning an empty URL!
+    fs.rmSync(finishFile, { force: true })
+    const reAuthFlow = await oauthMethod.authorize()
+    assert.equal(reAuthFlow.method, "auto")
+    assert.match(reAuthFlow.url, /^http:\/\/127\.0\.0\.1:41234\/login\/a{48}$/)
+    fs.writeFileSync(finishFile, "done")
+    assert.deepEqual(await reAuthFlow.callback(), { type: "success", key: "local" })
+
     // Regression: both `gwm doctor` and `gwm login` receive explicit `--cdp-url`
     // (overriding any ~/.config/gwm/gateway.env), and clicking login while already
     // known unauthenticated/expired passes `--force` for instant popup startup.

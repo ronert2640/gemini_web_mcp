@@ -180,31 +180,12 @@ export const GwmPlugin = async (input = {}, options = {}) => {
                 loginLeasePath: options.loginLeasePath,
                 disableBackgroundWatch: true,
               })
-            if (monitor.getSnapshot().authenticated === true) {
-              return {
-                url: "",
-                method: "auto",
-                opened: true,
-                instructions: "已检测到专用 Chrome 处于已登录状态，正在自动完成 Magpie 绑定…",
-                async callback() {
-                  return { type: "success", key: "local" }
-                },
-              }
-            }
-            const started = await monitor.startWebLogin({ force: false, timeoutSec: 900 })
+            // Always pass `force: true` when the user explicitly clicks "弹出网页登录 Google 账号":
+            // opens the interactive browser login window immediately (<1s) for both first-time sign-in
+            // and re-login / account switching. (Users who want to bind without a popup have method #2.)
+            const started = await monitor.startWebLogin({ force: true, timeoutSec: 900 })
             if (!started.ok) {
               throw new Error(started.error || "无法启动网页登录，请确认系统已安装 Chrome")
-            }
-            if (started.alreadyAuthenticated) {
-              return {
-                url: "",
-                method: "auto",
-                opened: true,
-                instructions: "已检测到专用 Chrome 处于已登录状态，正在自动完成 Magpie 绑定…",
-                async callback() {
-                  return { type: "success", key: "local" }
-                },
-              }
             }
             return {
               url: started.url || "",
