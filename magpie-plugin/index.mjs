@@ -327,8 +327,102 @@ export const GwmPlugin = async (input = {}, options = {}) => {
             if (!headers.has("content-type")) headers.set("content-type", "application/json")
             const forwardInit = { ...init, method, headers, signal }
             if (rawReqBody !== undefined && method !== "GET" && method !== "HEAD") forwardInit.body = rawReqBody
-            return fetchImpl(target, forwardInit)
+            const upstreamRes = await fetchImpl(target, forwardInit)
+            // Translate GW_NOT_AUTHENTICATED into HTTP 401 so Magpie's gateway immediately marks the
+            // account as lapsed ("Sign-in required") and shows its native "Sign in again" button.
+            if (upstreamRes.headers?.get?.("x-gw-error-tag") === "GW_NOT_AUTHENTICATED" && upstreamRes.status !== 401) {
+              const errBody = await upstreamRes.text().catch(() => "")
+              const outHeaders = new Headers(upstreamRes.headers)
+              outHeaders.delete("content-length")
+              return new Response(errBody, { status: 401, headers: outHeaders })
+            }
+            return upstreamRes
           },
+        }
+      },
+      async usage(getAuth, _provider, opts = {}) {
+        const stored =
+          typeof getAuth === "function" ? await Promise.resolve().then(() => getAuth()).catch(() => null) : getAuth
+        const parsedAuth = parseAuthConfig(stored?.key || stored?.access || stored)
+        if (parsedAuth.mode === "remote") {
+          return { plan: "Remote GWM", signIn: "kept", windows: [] }
+        }
+        const port = getNumberOption(magpie, options, "port", DEFAULT_LOCAL_PORT, { min: 1, max: 65535, integer: true })
+        const cdpPort = getNumberOption(magpie, options, "cdp_port", envDefaultCdpPort(), { min: 1, max: 65535, integer: true })
+        const svc = await ensureLocalService(port, {
+          cdpPort,
+          runtimeDir: options.runtimeDir,
+          paceFile: options.paceFile,
+          loginLeasePath: options.loginLeasePath,
+          dataDir: options.dataDir,
+          gwmBin: options.gwmBin,
+          upstreamUrl: options.upstreamUrl,
+        })
+        const monitor =
+          svc?.authMonitor ||
+          new AuthLoginManager({
+            gwmBin: options.gwmBin,
+            getState: () => ({ cdpUrl: `http://127.0.0.1:${cdpPort}` }),
+            runtimeDir: options.runtimeDir,
+            loginLeasePath: options.loginLeasePath,
+            disableBackgroundWatch: true,
+          })
+        let snap = monitor.getSnapshot()
+        if (opts?.asked || snap.authenticated === null) {
+          snap = await monitor.probeAuthNow({ force: Boolean(opts?.asked) })
+        }
+        if (snap.authenticated === true) {
+          return {
+            plan: snap.availableModels.length ? `Gemini Web (${snap.availableModels.length} models)` : "Gemini Web",
+            signIn: "kept",
+            windows: [],
+            actions: [
+              {
+                id: "clear-login",
+                label: "Clear Google Sign-In",
+                labels: { zh: "清除登录状态" },
+                confirm: "Clear Google Web sign-in cookies in the dedicated Chrome profile? You will need to sign in again.",
+                confirms: { zh: "确定清除专用 Chrome 里的 Google 登录状态？（清除后将提示重新登录）" },
+              },
+            ],
+          }
+        }
+        return {
+          plan: "Gemini Web",
+          signIn: "expired",
+          error: "Google Web sign-in has expired; sign in again",
+          windows: [],
+          actions: [],
+        }
+      },
+      async action(getAuth, _provider, req = {}) {
+        if (req?.id !== "clear-login") {
+          throw new Error(`Unsupported action: ${req?.id || "unknown"}`)
+        }
+        const port = getNumberOption(magpie, options, "port", DEFAULT_LOCAL_PORT, { min: 1, max: 65535, integer: true })
+        const cdpPort = getNumberOption(magpie, options, "cdp_port", envDefaultCdpPort(), { min: 1, max: 65535, integer: true })
+        const svc = await ensureLocalService(port, {
+          cdpPort,
+          runtimeDir: options.runtimeDir,
+          paceFile: options.paceFile,
+          loginLeasePath: options.loginLeasePath,
+          dataDir: options.dataDir,
+          gwmBin: options.gwmBin,
+          upstreamUrl: options.upstreamUrl,
+        })
+        const monitor =
+          svc?.authMonitor ||
+          new AuthLoginManager({
+            gwmBin: options.gwmBin,
+            getState: () => ({ cdpUrl: `http://127.0.0.1:${cdpPort}` }),
+            runtimeDir: options.runtimeDir,
+            loginLeasePath: options.loginLeasePath,
+            disableBackgroundWatch: true,
+          })
+        await monitor.clearChromeLogin()
+        return {
+          message: "Cleared Google Web sign-in. Click Sign in again to authorize.",
+          messages: { zh: "已清除专用 Chrome 中的 Google 登录状态，请点击「重新登录」弹出网页重新授权。" },
         }
       },
     },

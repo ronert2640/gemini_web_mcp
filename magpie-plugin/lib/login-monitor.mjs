@@ -147,6 +147,73 @@ export class AuthLoginManager {
     return this.getSnapshot()
   }
 
+  /**
+   * Clear Google Web session cookies & origin storage inside the dedicated Chrome profile over loopback CDP,
+   * and immediately flip auth state to expired so Magpie shows "Sign in again".
+   */
+  async clearChromeLogin() {
+    await this.cancelWebLogin().catch(() => {})
+    const st = this.getState?.() || {}
+    const cdpBase = String(st.cdpUrl || "").trim().replace(/\/+$/, "")
+    let cdpCleared = false
+    if (cdpBase && typeof WebSocket === "function") {
+      try {
+        const listRes = await fetch(`${cdpBase}/json/list`, { signal: AbortSignal.timeout(2500) })
+        if (listRes.ok) {
+          const targets = await listRes.json()
+          const page = Array.isArray(targets)
+            ? targets.find((t) => t?.type === "page" && t?.webSocketDebuggerUrl)
+            : null
+          if (page?.webSocketDebuggerUrl) {
+            await new Promise((resolve) => {
+              const ws = new WebSocket(page.webSocketDebuggerUrl)
+              const timer = setTimeout(() => {
+                try {
+                  ws.close()
+                } catch {}
+                resolve()
+              }, 4000)
+              let pending = 0
+              const send = (id, method, params = {}) => {
+                pending += 1
+                ws.send(JSON.stringify({ id, method, params }))
+              }
+              ws.addEventListener("open", () => {
+                send(1, "Network.enable", {})
+                send(2, "Network.clearBrowserCookies", {})
+                send(3, "Storage.clearDataForOrigin", { origin: "https://gemini.google.com", storageTypes: "all" })
+                send(4, "Storage.clearDataForOrigin", { origin: "https://accounts.google.com", storageTypes: "all" })
+                send(5, "Page.navigate", { url: "about:blank" })
+              })
+              ws.addEventListener("message", (ev) => {
+                try {
+                  const msg = JSON.parse(String(ev.data || ""))
+                  if (msg?.id >= 1 && msg?.id <= 5) {
+                    pending -= 1
+                    if (msg.id === 2 && !msg.error) cdpCleared = true
+                    if (pending <= 0) {
+                      clearTimeout(timer)
+                      try {
+                        ws.close()
+                      } catch {}
+                      resolve()
+                    }
+                  }
+                } catch {}
+              })
+              ws.addEventListener("error", () => {
+                clearTimeout(timer)
+                resolve()
+              })
+            })
+          }
+        }
+      } catch {}
+    }
+    this.markAuthExpired("已手动清除 Google 登录状态，请点击「重新登录」弹出网页重新授权")
+    return { ok: true, cdpCleared, auth: this.getSnapshot() }
+  }
+
   /** Run a live `gwm doctor --probe-ui --json` check against the dedicated Chrome CDP endpoint. */
   async probeAuthNow({ force = false } = {}) {
     if (this._stopped) return this.getSnapshot()

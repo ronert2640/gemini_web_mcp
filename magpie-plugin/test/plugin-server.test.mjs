@@ -475,6 +475,32 @@ if (args[0] === "login") {
     fs.writeFileSync(finishFile, "done")
     assert.deepEqual(await reAuthFlow.callback(), { type: "success", key: "local" })
 
+    // 7. Native Magpie `auth.usage()` & `auth.action("clear-login")`:
+    //    - When signed in: reports `signIn: "kept"` and exposes native "清除登录状态" card action.
+    //    - When cleared or expired: reports `signIn: "expired"` + `SIGN_IN_GONE` error so Magpie
+    //      automatically displays "Sign-in required" and its native "Sign in again" button.
+    //    - And `auth.loader` translates upstream GW_NOT_AUTHENTICATED (502) into HTTP 401.
+    const usageSignedIn = await plugin.auth.usage(() => ({ key: "local" }), {}, { asked: true })
+    assert.equal(usageSignedIn.signIn, "kept")
+    assert.ok(usageSignedIn.actions.some((a) => a.id === "clear-login" && a.labels?.zh === "清除登录状态"))
+
+    const clearRes = await plugin.auth.action(() => ({ key: "local" }), {}, { id: "clear-login" })
+    assert.ok(clearRes.messages?.zh?.includes("清除"))
+    fs.writeFileSync(stateFile, "unauthenticated")
+    const usageExpired = await plugin.auth.usage(() => ({ key: "local" }), {}, { asked: true })
+    assert.equal(usageExpired.signIn, "expired")
+    assert.match(usageExpired.error, /sign-in has expired|sign in again/i)
+
+    const loaded401 = await plugin.auth.loader(() => ({ key: "local" }))
+    const res401 = await loaded401.fetch(
+      new Request(`${VIRTUAL_BASE_URL}/chat/completions`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "gemini-4-hydrogen-chat-low", messages: [{ role: "user", content: "hi" }] }),
+      }),
+    )
+    assert.equal(res401.status, 401, "GW_NOT_AUTHENTICATED must map to HTTP 401 for Magpie lapsed detection")
+
     // Regression: both `gwm doctor` and `gwm login` receive explicit `--cdp-url`
     // (overriding any ~/.config/gwm/gateway.env), and clicking login while already
     // known unauthenticated/expired passes `--force` for instant popup startup.
