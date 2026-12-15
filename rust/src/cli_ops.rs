@@ -433,7 +433,12 @@ pub async fn run_up(
             && std::env::var_os("WAYLAND_DISPLAY").is_none();
         let want_headless = headless || no_display;
         let use_xvfb = want_headless && no_display && which_in_path("xvfb-run").is_some();
-        if want_headless && no_display && !use_xvfb {
+        if use_xvfb {
+            args.push("--password-store=basic".into());
+            args.push("--disable-gpu".into());
+            args.push("--disable-dev-shm-usage".into());
+        } else if want_headless && no_display {
+            args.push("--password-store=basic".into());
             args.push("--headless=new".into());
         }
         args.push("about:blank".into());
@@ -818,7 +823,12 @@ pub async fn run_login_with_options(
                 chrome_args.push(format!("--proxy-server={}", cfg.proxy_url));
             }
             let use_xvfb = headless_env && which_in_path("xvfb-run").is_some();
-            if headless_env && !use_xvfb {
+            if use_xvfb {
+                chrome_args.push("--password-store=basic".into());
+                chrome_args.push("--disable-gpu".into());
+                chrome_args.push("--disable-dev-shm-usage".into());
+            } else if headless_env {
+                chrome_args.push("--password-store=basic".into());
                 chrome_args.push("--headless=new".into());
             }
             chrome_args.push(GEMINI_APP_URL.into());
