@@ -1,5 +1,7 @@
 # `gwm-magpie-plugin` — GWM Gemini Web for Magpie
 
+> **GitHub 源码与文档 / Source & Docs**：[https://github.com/ronert2640/gemini_web_mcp](https://github.com/ronert2640/gemini_web_mcp)
+
 <p align="center">
   <img src="./docs/architecture.svg" alt="GWM Gemini Web Architecture" width="100%" />
 </p>
@@ -41,7 +43,10 @@
 - **与 `magpie-gemini-web` 的区别**：`magpie-gemini-web` 基于逆向接口与粘贴 Cookie（及 AI Studio）；`gwm-magpie-plugin` 专注 **真实 Chrome 手工网页登录 + 纯 Rust 单二进制**，主打零 Cookie 抽取、零抓包上手与账号安全。两者共享同一 Google Gemini Web 账号额度池。
 - **隐私与安全**：本插件仅在 `127.0.0.1` 回环地址运行，不申请任何额外的 Magpie 数据读取权限，不读取任何 Magpie 密钥文件或浏览器 Cookie，仅在独立 `0600` 数据目录保存本机运行状态。
 
-## 开发与本地打包 / Development
+## 源码与本地打包 / Source & Development
+
+- **GitHub 仓库 / Repository**：[https://github.com/ronert2640/gemini_web_mcp](https://github.com/ronert2640/gemini_web_mcp)
+- **问题反馈 / Issues**：[https://github.com/ronert2640/gemini_web_mcp/issues](https://github.com/ronert2640/gemini_web_mcp/issues)
 
 ```bash
 node --test test/*.test.mjs
