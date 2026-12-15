@@ -423,7 +423,7 @@ if (args[0] === "login") {
     const uiToken = JSON.parse(uiHtml.match(/const UI_TOKEN = ("[^"]+");/)[1])
     assert.ok(uiHtml.includes('id="webLoginBtn"') && uiHtml.includes("弹出网页登录"))
     assert.ok(uiHtml.includes('id="checkAuthBtn"') && uiHtml.includes("重新弹出网页登录"))
-    assert.ok(uiHtml.includes('id="copyLoginUrlBtn"') && uiHtml.includes('id="loginFrame"'))
+    assert.ok(uiHtml.includes('id="copyLoginUrlBtn"') && !uiHtml.includes('id="loginFrame"'))
     assert.ok(uiHtml.includes('id="copyMcpBtn"') && uiHtml.includes('id="mcpSnippet"'))
     const panelHtml = fs.readFileSync(new URL("../panel/index.html", import.meta.url), "utf8")
     assert.ok(panelHtml.includes("登录已失效") && panelHtml.includes("autologin=1"))

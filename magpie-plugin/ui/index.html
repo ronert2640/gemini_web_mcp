@@ -83,9 +83,6 @@
   button.danger { background: var(--err); border-color: transparent; color: #fff; }
   label.check { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); cursor: pointer; }
   pre { margin: 8px 0 0; padding: 10px; border-radius: 8px; background: var(--bg); font: 11.5px/1.45 var(--mono); overflow: auto; max-height: 220px; }
-  .login-frame-wrap { margin-top: 10px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: #0b0d12; }
-  .login-frame-wrap[hidden] { display: none; }
-  .login-frame { width: 100%; height: 640px; border: 0; display: block; background: #0b0d12; }
   .copy-ok { color: var(--ok); font-size: 12px; font-weight: 500; }
   details.advanced { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px 16px; }
   details.advanced summary { cursor: pointer; font-weight: 600; font-size: 13px; color: var(--muted); list-style: none; display: flex; justify-content: space-between; align-items: center; }
@@ -121,18 +118,13 @@
 
       <div id="loginLinkBox" class="alert info" hidden>
         <div style="min-width:0; flex:1 1 260px;">
-          <div>网页登录已就绪（复用当前端口，无需额外开放防火墙端口）：</div>
+          <div>登录窗口已就绪（同端口免开防火墙；如未自动弹出，点击或复制下方链接在新标签页打开）：</div>
           <a id="loginLinkAnchor" href="#" target="_blank" rel="noopener">打开登录页</a>
         </div>
         <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
           <button id="copyLoginUrlBtn" type="button">复制登录链接</button>
-          <button id="toggleInlineBtn" type="button">收起内嵌窗口</button>
           <button id="cancelLoginBtn" type="button">取消本次登录</button>
         </div>
-      </div>
-
-      <div id="loginFrameWrap" class="login-frame-wrap" hidden>
-        <iframe id="loginFrame" class="login-frame" title="GWM Google 网页登录"></iframe>
       </div>
 
       <div class="row">
@@ -223,7 +215,6 @@
     let fastPollTimer = null;
     let lastAuthStatus = "unknown";
     let currentLoginUrl = "";
-    let inlineCollapsed = false;
     let currentMcpJson = "";
 
     function currentBaseDir() {
@@ -342,29 +333,18 @@
         switchBtn.hidden = true;
       }
 
-      const frameWrap = document.getElementById("loginFrameWrap");
-      const frame = document.getElementById("loginFrame");
-      const toggleBtn = document.getElementById("toggleInlineBtn");
       if (auth.login && auth.login.active && (auth.login.proxyPath || auth.login.url)) {
         const resolvedUrl = (!auth.login.tunnel && auth.login.proxyPath)
           ? new URL(String(auth.login.proxyPath).replace(/^\/+/, ""), currentBaseDir()).href
           : auth.login.url;
+        currentLoginUrl = resolvedUrl;
         linkA.href = resolvedUrl;
         linkA.textContent = resolvedUrl;
         linkBox.hidden = false;
-        if (currentLoginUrl !== resolvedUrl) {
-          currentLoginUrl = resolvedUrl;
-          inlineCollapsed = false;
-          frame.src = resolvedUrl;
-        }
-        frameWrap.hidden = inlineCollapsed;
-        toggleBtn.textContent = inlineCollapsed ? "展开内嵌窗口" : "收起内嵌窗口";
         ensureFastPoll(true);
       } else {
         currentLoginUrl = "";
         linkBox.hidden = true;
-        frameWrap.hidden = true;
-        if (frame.getAttribute("src")) frame.removeAttribute("src");
         ensureFastPoll(false);
       }
     }
@@ -499,11 +479,6 @@
       const ok = await copyTextSafe(currentLoginUrl || document.getElementById("loginLinkAnchor").href);
       btn.textContent = ok ? "已复制链接 ✓" : "复制失败，请手动选中";
       setTimeout(() => { btn.textContent = "复制登录链接"; }, 2000);
-    };
-    document.getElementById("toggleInlineBtn").onclick = () => {
-      inlineCollapsed = !inlineCollapsed;
-      document.getElementById("loginFrameWrap").hidden = inlineCollapsed;
-      document.getElementById("toggleInlineBtn").textContent = inlineCollapsed ? "展开内嵌窗口" : "收起内嵌窗口";
     };
     document.getElementById("copyMcpBtn").onclick = async () => {
       const msg = document.getElementById("copyMcpMsg");
