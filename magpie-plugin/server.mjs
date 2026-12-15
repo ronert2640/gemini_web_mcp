@@ -547,7 +547,7 @@ export async function startServer({
       }
       let html = fs.existsSync(UI_HTML_PATH)
         ? fs.readFileSync(UI_HTML_PATH, "utf8")
-        : "<!doctype html><h1>GWM Gemini Web</h1>"
+        : "<!doctype html><h1>gemini-web-mcp</h1>"
       html = html.replace("__GWM_UI_TOKEN__", JSON.stringify(store.uiToken))
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",

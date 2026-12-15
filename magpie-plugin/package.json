@@ -50,7 +50,7 @@
   ],
   "license": "MIT",
   "magpie": {
-    "name": "GWM Gemini Web",
+    "name": "gemini-web-mcp",
     "summary": {
       "en": "Directly reuse your Google Gemini Web quota (Gemini 4 Carbon / Neon / Hydrogen) in Magpie. Powered by a lightweight bundled pure-Rust single binary with zero extra downloads, and uses pure real-Chrome manual web sign-in — zero cookie extraction, zero reverse-engineered private APIs, no ban risk. Includes 1-click Web Login popup, live expiry detection with Sign-in-again prompt, and 1-click Clear Google Sign-In. Differs from magpie-gemini-web (reverse-engineered API / cookie paste) while sharing the same Gemini Web quota pool. Loopback-only (127.0.0.1), requests no extra Magpie permissions, and reads no browser cookies. Source & docs: https://github.com/ronert2640/gemini_web_mcp",
       "zh": "直接复用你的 Google Gemini Web 网页版额度（Gemini 4 Carbon / Neon / Hydrogen）接入 Magpie 与各类 AI 编程工具。纯 Rust 单二进制轻量化架构（随包内置，下载即用，零额外依赖）；纯真实 Chrome 网页手工登录，零 Cookie 抽取、零逆向私有接口，无封号风险。内置一键弹出网页登录、登录失效自动提醒重新登录与一键清除登录状态。区别于逆向接口与粘贴 Cookie 方案（如 magpie-gemini-web），两者共享同一 Gemini Web 账号额度池。仅监听本机 127.0.0.1，不申请额外权限，不读取任何浏览器 Cookie。源码与文档：https://github.com/ronert2640/gemini_web_mcp"

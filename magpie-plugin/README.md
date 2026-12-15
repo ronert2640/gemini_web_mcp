@@ -1,9 +1,9 @@
-# `gwm-magpie-plugin` — GWM Gemini Web for Magpie
+# `gwm-magpie-plugin` — `gemini-web-mcp` for Magpie
 
 > **GitHub 源码与文档 / Source & Docs**：[https://github.com/ronert2640/gemini_web_mcp](https://github.com/ronert2640/gemini_web_mcp)
 
 <p align="center">
-  <img src="./docs/architecture.svg" alt="GWM Gemini Web Architecture" width="100%" />
+  <img src="./docs/architecture.svg" alt="gemini-web-mcp Architecture" width="100%" />
 </p>
 
 ```text
@@ -30,11 +30,11 @@
 ## 3 步快速上手 / Quick Start
 
 1. **安装插件**：在 Magpie 插件市场搜索并安装 **`gwm-magpie-plugin`**（内置二进制，零额外依赖）。
-2. **一键网页登录**：在 Magpie 进入 **Providers（供应商）→ GWM Gemini Web → 登录（Sign in）**，选择第 1 项 **「弹出网页登录 Google 账号（推荐）」**，在弹出的页面中输入 Google 账号密码后关闭页面，Magpie 会自动变为 **已登录（signed in）**。
+2. **一键网页登录**：在 Magpie 进入 **Providers（供应商）→ gemini-web-mcp → 登录（Sign in）**，选择第 1 项 **「弹出网页登录 Google 账号（推荐）」**，在弹出的页面中输入 Google 账号密码后关闭页面，Magpie 会自动变为 **已登录（signed in）**。
 3. **选用模型 & 状态管理**：
    - 在 Magpie 中直接选用 `gwm-magpie-plugin/gemini-4-*` 模型即可对话；
    - 登录态自动监测：若网页会话过期，Magpie 会自动标红提示 **「需要重新登录（Sign-in required）」** 并提供一键 **「重新登录（Sign in again）」**；
-   - 需要切换或清除登录状态时，在 Magpie **Usage（用量）→ GWM Gemini Web** 卡片上点击 **「清除登录状态（Clear Google Sign-In）」** 即可一键清空。
+   - 需要切换或清除登录状态时，在 Magpie **Usage（用量）→ gemini-web-mcp** 卡片上点击 **「清除登录状态（Clear Google Sign-In）」** 即可一键清空。
 
 ---
 

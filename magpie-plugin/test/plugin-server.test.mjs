@@ -7,7 +7,7 @@ import os from "node:os"
 import path from "node:path"
 import { GwmPlugin } from "../index.mjs"
 import { GwmPlugin as OpencodeGwmPlugin } from "../opencode.mjs"
-import { DEFAULT_LOCAL_PORT, DEFAULT_MODELS, PROVIDER_ID, VIRTUAL_BASE_URL, bundledBinaryName, findGwmBinary } from "../lib/constants.mjs"
+import { DEFAULT_LOCAL_PORT, DEFAULT_MODELS, PROVIDER_ID, PROVIDER_NAME, VIRTUAL_BASE_URL, bundledBinaryName, findGwmBinary } from "../lib/constants.mjs"
 import { buildRemoteTargetUrl, parseAuthConfig, stopLocalService } from "../lib/auth.mjs"
 import { startServer } from "../server.mjs"
 
@@ -60,6 +60,8 @@ test("ESM entrypoints export ONLY GwmPlugin and package.json/UI manifest matches
 
   const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"))
   assert.equal(pkg.name, "gwm-magpie-plugin")
+  assert.equal(pkg.magpie.name, "gemini-web-mcp")
+  assert.equal(PROVIDER_NAME, "gemini-web-mcp")
   assert.equal(pkg.magpie.page, undefined, "must not register a separate sidebar Console page")
   assert.equal(pkg.magpie.panels, undefined, "must not register a dead CSP-blocked provider panel")
   assert.equal(pkg.magpie.permissions, undefined, "must not request unnecessary providers:list permission")
