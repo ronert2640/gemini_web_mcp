@@ -14,14 +14,26 @@
     "index.mjs",
     "opencode.mjs",
     "server.mjs",
+    "bin",
     "lib",
     "page",
     "panel",
     "ui"
   ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ronert2640/gemini_web_mcp.git",
+    "directory": "magpie-plugin"
+  },
+  "homepage": "https://github.com/ronert2640/gemini_web_mcp#readme",
+  "bugs": {
+    "url": "https://github.com/ronert2640/gemini_web_mcp/issues"
+  },
+  "author": "gemini_web_mcp",
   "scripts": {
     "start": "node server.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "pack:local": "bash scripts/pack-local.sh"
   },
   "engines": {
     "node": ">=22",
@@ -41,8 +53,8 @@
   "magpie": {
     "name": "GWM Gemini Web",
     "summary": {
-      "en": "Native Magpie plugin for Gemini Web MCP (GWM). Supports both local Chrome CDP via a cooperative Linux flock 5-slot pool (coexisting with external CLI/MCP workers without patching) and remote GWM gateway forwarding over SSH tunnels. Exposes Gemini 4 Carbon / Neon / Hydrogen across Task and Temporary Chat thinking levels, lossless /raw/ passthrough, verified-completion SSE, loopback-only console on 127.0.0.1:14330, and honest usage: null.",
-      "zh": "Gemini Web MCP (GWM) 原生 Magpie 插件。同时支持本机 Chrome CDP 协作多槽位 flock 调度（5 槽位与外部 CLI/MCP 共存，无需打补丁）与通过 SSH 隧道转发至远端 GWM 网关。完整暴露 Gemini 4 Carbon / Neon / Hydrogen 的任务模式与临时对话思考档位，支持无损 /raw/ 透传、验证完成后输出 SSE、127.0.0.1:14330 本地控制台，并坚持诚实返回 usage: null（绝不伪造 token 统计）。"
+      "en": "Gemini Web provider bundled with the single-binary Rust gwm CDP engine (all-platform offline binaries included). Unlike magpie-gemini-web (reverse-engineered API / cookie paste), it uses interactive manual sign-in inside a dedicated real Chrome profile with zero cookie extraction, built-in 1-click Web Login popup, live session expiry monitoring, cross-process flock multi-slot pooling, warm tabs, lossless /raw/ passthrough, SSH remote gateway forwarding, and honest usage: null. Shares the same Google Gemini Web account quota pool. Loopback console listens only on 127.0.0.1:14330, requests only providers:list, reads no Magpie credential files or browser cookies, and writes state only to its own 0600 data directory.",
+      "zh": "内置单一 Rust 二进制 gwm 的 Gemini Web 供应商插件（打包全平台离线二进制，下载即用）。区别于 magpie-gemini-web（逆向接口与粘贴 Cookie），本插件采用真实 Chrome 手工登录与仅回环 CDP 控制，零 Cookie 抽取、零逆向私有接口；内置一键弹出网页登录、登录状态实时监测与失效提醒、跨进程 flock 多槽位协作、暖标签页池、/raw/ 无损透传、远端 SSH 网关转发及诚实 usage: null。与同类插件共享同一 Google Gemini Web 账号额度池。本地控制台仅监听 127.0.0.1:14330，仅申请 providers:list 权限，不读取任何 Magpie 密钥文件或浏览器 Cookie，仅在独立 0600 数据目录保存配置。"
     },
     "icon": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAChklEQVR42u2ZiVITQRBA+RgURfECD5Tce2cR8b4PwBu8f9YkJJtE8PqItjbJWBTbQ4iZ6Vm386r6A97L1GRnZmpqwoShHAlrcDSswcxgjoU1OB7WYbbanxPVOpys1mGuNw04FTTgdNCAM4M5GzTgXLAN835/FvxtOD+YC34TLvpNuOT1Z9FrwmWvCVe8Vm+W3Bbk3BbkB1NwIyi6EZTicSIoOxFUnAgsp90b22mDY7fBtdswtvh0WIP/VT4ez+6Ab3dGDzG9/BWyIh/EY3Wgah0yRFblQ6sDy1YX2Cx7TH5ogKzLX7W6sHJQBA7yKxVJAC7y1ypdWMUicJK/XvmWDMBJXhqAi/wNLAAn+ZtlJAAn+VtYAE7y0gBc5G+Xd5IBOMnfwQKYkBdQy9/FApj45QXU8pIA9Mt+bwBK+XslJIApeQGl/H0sAPWGtx9K+Qel3WQAk/ICKnlpAKq/OhlU8g+xAKblBRTyj7AAaZAX6JZ/XEQCpEVeoFNeGiAt8gJd8k+K35MBKHf7UVEt/xQLoPMjRxWq5J/JAqg42FAxjjwaQNXBhopx5NcKSACV53ldjLvshfw6FkDHZYZKcZXyG4UfeABdNzn/iqoNb788GkD3NVaa5J9jASju8NIi/wILQHWBmQZ5aQCq21vT8i/zSADKq2vK3R6Tf5X/mQxAfW9vUv41FoD60ULnR84weWkA6hcbU/JvsAAmnqtUHWxGlX+LBTDxVqfqYDOq/GYOCWDyoZJafjP3CwnASH4LC8BJ/h0WgJP8eywAJ3lpAC7yH7AAnOQ/Lv1OBuAk/wkLwEkeDRDDWj6Gg/zngwLEsJaPybL8l8MEiGEtvxc2y34YmdvtJ0z4yx+Y2TdwKAPgiAAAAABJRU5ErkJggg==",
     "page": {

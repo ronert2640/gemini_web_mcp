@@ -7,7 +7,7 @@ import os from "node:os"
 import path from "node:path"
 import { GwmPlugin } from "../index.mjs"
 import { GwmPlugin as OpencodeGwmPlugin } from "../opencode.mjs"
-import { DEFAULT_LOCAL_PORT, PROVIDER_ID, VIRTUAL_BASE_URL } from "../lib/constants.mjs"
+import { DEFAULT_LOCAL_PORT, PROVIDER_ID, VIRTUAL_BASE_URL, bundledBinaryName, findGwmBinary } from "../lib/constants.mjs"
 import { buildRemoteTargetUrl, parseAuthConfig, stopLocalService } from "../lib/auth.mjs"
 import { startServer } from "../server.mjs"
 
@@ -257,5 +257,217 @@ test("Thin server.mjs proxies API/SSE/health to upstream Rust gwm gateway with H
   } finally {
     await svc.stop()
     await new Promise((r) => mockRustGateway.close(r))
+  }
+})
+
+test("Mode 3 bundled binary discovery prefers bin/gwm-<platform>-<arch> and restores +x", () => {
+  const tmpBin = fs.mkdtempSync(path.join(os.tmpdir(), "gwm-bin-test-"))
+  const binPath = path.join(tmpBin, bundledBinaryName())
+  fs.writeFileSync(binPath, "#!/bin/sh\necho ok\n", { mode: 0o644 })
+  const prevEnv = process.env.GWM_BIN
+  delete process.env.GWM_BIN
+  try {
+    const resolved = findGwmBinary(null, { binDir: tmpBin })
+    assert.equal(resolved, binPath)
+    fs.accessSync(binPath, fs.constants.X_OK)
+  } finally {
+    if (prevEnv !== undefined) process.env.GWM_BIN = prevEnv
+    fs.rmSync(tmpBin, { recursive: true, force: true })
+  }
+})
+
+test("Web Login button, Magpie OAuth auto-binding, and live auth expiry monitoring", async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gwm-login-e2e-"))
+  const dataDir = path.join(tmp, "data")
+  const stateFile = path.join(tmp, "auth_state.txt")
+  const finishFile = path.join(tmp, "finish_login.flag")
+  const argvLog = path.join(tmp, "argv.log")
+  fs.writeFileSync(stateFile, "unauthenticated")
+
+  const fakeGwm = path.join(tmp, "fake-gwm")
+  fs.writeFileSync(
+    fakeGwm,
+    `#!/usr/bin/env node
+const fs = require("fs");
+const args = process.argv.slice(2);
+const stateFile = ${JSON.stringify(stateFile)};
+const finishFile = ${JSON.stringify(finishFile)};
+fs.appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(args) + "\\n");
+if (args[0] === "doctor") {
+  const st = fs.readFileSync(stateFile, "utf8").trim();
+  const authed = st === "authenticated" || st === "authenticated_hydrating";
+  const hasEditor = st === "authenticated";
+  const out = {
+    ok: authed && hasEditor,
+    checks: [
+      { name: "cdp_probe", ok: true, detail: "reachable (Chrome/159.0)" },
+      {
+        name: "account_ui_probe",
+        ok: authed && hasEditor,
+        detail: JSON.stringify({
+          authenticated: authed,
+          has_editor: hasEditor,
+          available_models: authed ? ["gemini-4-carbon", "gemini-4-hydrogen"] : [],
+        }),
+      },
+    ],
+  };
+  process.stdout.write(JSON.stringify(out) + "\\n");
+  process.exit(authed && hasEditor ? 0 : 1);
+}
+if (args[0] === "login") {
+  const token = "a".repeat(48);
+  process.stderr.write("gwm login:\\n  http://127.0.0.1:41234/login/" + token + "\\n");
+  const timer = setInterval(() => {
+    if (fs.existsSync(finishFile)) {
+      clearInterval(timer);
+      fs.writeFileSync(stateFile, "authenticated");
+      process.stdout.write(JSON.stringify({
+        authenticated: true,
+        already_authenticated: false,
+        available_models: ["gemini-4-carbon", "gemini-4-hydrogen"],
+      }) + "\\n");
+      process.exit(0);
+    }
+  }, 40);
+  setTimeout(() => {
+    clearInterval(timer);
+    process.stdout.write(JSON.stringify({ authenticated: false, cancelled: true }) + "\\n");
+    process.exit(0);
+  }, 8000);
+}
+`,
+    { mode: 0o755 },
+  )
+
+  let simulateExpired = false
+  const mockGw = http.createServer((req, res) => {
+    if (req.url === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ ok: true, cdpReachable: true, totalSlots: 2, freeSlots: 2, busySlots: 0 }))
+      return
+    }
+    if (simulateExpired) {
+      res.writeHead(502, {
+        "Content-Type": "application/json",
+        "X-GW-Error-Tag": "GW_NOT_AUTHENTICATED",
+      })
+      res.end(JSON.stringify({ error: { code: "GW_NOT_AUTHENTICATED", message: "GW_NOT_AUTHENTICATED" } }))
+      return
+    }
+    res.writeHead(200, { "Content-Type": "application/json" })
+    res.end(JSON.stringify({ id: "ok", choices: [{ message: { role: "assistant", content: "hi" } }], usage: null }))
+  })
+  await new Promise((r) => mockGw.listen(0, "127.0.0.1", r))
+  const mockUrl = `http://127.0.0.1:${mockGw.address().port}`
+
+  const svc = await startServer({
+    port: 0,
+    dataDir,
+    gwmBin: fakeGwm,
+    upstreamUrl: mockUrl,
+    disableAuthWatch: true,
+  })
+  const base = `http://127.0.0.1:${svc.port}`
+
+  try {
+    // 1. Console HTML & panel HTML contain Web Login button and expiry warning markers
+    const uiHtml = await (await fetch(`${base}/`)).text()
+    const uiToken = JSON.parse(uiHtml.match(/const UI_TOKEN = ("[^"]+");/)[1])
+    assert.ok(uiHtml.includes('id="webLoginBtn"') && uiHtml.includes("弹出网页登录"))
+    assert.ok(uiHtml.includes('id="checkAuthBtn"') && uiHtml.includes("重新弹出网页登录"))
+    const panelHtml = fs.readFileSync(new URL("../panel/index.html", import.meta.url), "utf8")
+    assert.ok(panelHtml.includes("登录已失效") && panelHtml.includes("autologin=1"))
+
+    // 2. Initial auth probe detects unauthenticated state
+    const check1 = await (
+      await fetch(`${base}/api/ui/check-auth`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-UI-Token": uiToken },
+        body: "{}",
+      })
+    ).json()
+    assert.equal(check1.auth.status, "unauthenticated")
+    assert.equal(check1.auth.needsLogin, true)
+
+    // 3. Clicking "弹出网页登录" returns popup URL and enters logging_in state
+    const loginRes = await (
+      await fetch(`${base}/api/ui/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-UI-Token": uiToken },
+        body: JSON.stringify({ force: false }),
+      })
+    ).json()
+    assert.equal(loginRes.ok, true)
+    assert.match(loginRes.url, /^http:\/\/127\.0\.0\.1:41234\/login\/a{48}$/)
+    assert.equal(loginRes.auth.status, "logging_in")
+    assert.equal(loginRes.auth.login.active, true)
+
+    // 4. User finishes Google sign-in and closes popup -> auth transitions to authenticated
+    fs.writeFileSync(finishFile, "done")
+    const doneSnap = await svc.authMonitor.waitForLoginCompletion()
+    assert.equal(doneSnap.status, "authenticated")
+    assert.equal(doneSnap.authenticated, true)
+    assert.deepEqual(doneSnap.availableModels, ["gemini-4-carbon", "gemini-4-hydrogen"])
+
+    const healthAuthed = await (await fetch(`${base}/health`)).json()
+    assert.equal(healthAuthed.auth.status, "authenticated")
+    assert.equal(healthAuthed.auth.authenticated, true)
+
+    // 4b. Regression: slow VPS page hydration (`authenticated: true, has_editor: false`) must NOT false-alarm expired
+    fs.writeFileSync(stateFile, "authenticated_hydrating")
+    const hydratingSnap = await svc.authMonitor.probeAuthNow({ force: true })
+    assert.equal(hydratingSnap.status, "authenticated")
+    assert.equal(hydratingSnap.authenticated, true)
+    fs.writeFileSync(stateFile, "authenticated")
+
+    // 5. Upstream emits GW_NOT_AUTHENTICATED -> immediately flips plugin UI & panel to `expired`!
+    simulateExpired = true
+    const apiKey = svc.store.get().apiKey
+    const failedChat = await fetch(`${base}/raw/v1/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({ model: "gemini-4-hydrogen-chat-low", messages: [{ role: "user", content: "hi" }] }),
+    })
+    assert.equal(failedChat.status, 502)
+
+    const healthExpired = await (await fetch(`${base}/health`)).json()
+    assert.equal(healthExpired.auth.status, "expired")
+    assert.equal(healthExpired.auth.authenticated, false)
+    assert.equal(healthExpired.auth.needsLogin, true)
+
+    // 6. Magpie native OAuth method[0] opens web login URL and resolves { type: "success", key: "local" }
+    fs.rmSync(finishFile, { force: true })
+    fs.writeFileSync(stateFile, "unauthenticated")
+    const plugin = await GwmPlugin(
+      {},
+      { disableWatch: true, dataDir, gwmBin: fakeGwm, upstreamUrl: mockUrl, port: svc.port },
+    )
+    const oauthMethod = plugin.auth.methods[0]
+    assert.equal(oauthMethod.type, "oauth")
+    const authFlow = await oauthMethod.authorize()
+    assert.equal(authFlow.method, "auto")
+    assert.match(authFlow.url, /^http:\/\/127\.0\.0\.1:41234\/login\/a{48}$/)
+    fs.writeFileSync(finishFile, "done")
+    const cbRes = await authFlow.callback()
+    assert.deepEqual(cbRes, { type: "success", key: "local" })
+
+    // Regression: both `gwm doctor` and `gwm login` receive explicit `--cdp-url`
+    // (overriding any ~/.config/gwm/gateway.env), and clicking login while already
+    // known unauthenticated/expired passes `--force` for instant popup startup.
+    const recordedArgvs = fs
+      .readFileSync(argvLog, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+    const doctorCalls = recordedArgvs.filter((a) => a[0] === "doctor")
+    const loginCalls = recordedArgvs.filter((a) => a[0] === "login")
+    assert.ok(doctorCalls.length >= 1 && doctorCalls.every((a) => a.includes("--cdp-url")))
+    assert.ok(loginCalls.length >= 2 && loginCalls.every((a) => a.includes("--cdp-url")))
+    assert.ok(loginCalls[0].includes("--force"), "known unauthenticated state must pass --force for instant popup")
+  } finally {
+    await svc.stop()
+    await new Promise((r) => mockGw.close(r))
+    fs.rmSync(tmp, { recursive: true, force: true })
   }
 })

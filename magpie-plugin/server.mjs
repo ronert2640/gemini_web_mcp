@@ -18,6 +18,7 @@ import {
   findGwmBinary,
 } from "./lib/constants.mjs"
 import { StateStore, maskSecret } from "./lib/store.mjs"
+import { AuthLoginManager } from "./lib/login-monitor.mjs"
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const UI_HTML_PATH = path.join(HERE, "ui", "index.html")
@@ -145,6 +146,7 @@ class RustGatewaySupervisor {
       String(state.slots),
       "--timeout-sec",
       String(state.timeoutSec),
+      "--warm-pool",
     ]
     if (state.toolBridge) args.push("--tool-bridge")
 
@@ -247,7 +249,7 @@ class RustGatewaySupervisor {
   }
 }
 
-async function proxyToUpstream(req, res, upstreamBase, pathnameAndQuery, apiKey, cors, bodyBuf = null) {
+async function proxyToUpstream(req, res, upstreamBase, pathnameAndQuery, apiKey, cors, bodyBuf = null, { onAuthExpired } = {}) {
   const target = new URL(pathnameAndQuery, upstreamBase)
   const headers = {}
   for (const [k, v] of Object.entries(req.headers)) {
@@ -274,6 +276,12 @@ async function proxyToUpstream(req, res, upstreamBase, pathnameAndQuery, apiKey,
     upstreamRes.headers.forEach((v, k) => {
       if (k.toLowerCase() !== "transfer-encoding") outHeaders[k] = v
     })
+    const errTag = String(upstreamRes.headers.get("x-gw-error-tag") || "").trim()
+    let signaledExpiry = false
+    if (errTag === "GW_NOT_AUTHENTICATED") {
+      signaledExpiry = true
+      onAuthExpired?.()
+    }
     res.writeHead(upstreamRes.status, outHeaders)
     if (!upstreamRes.body) {
       if (!res.writableEnded) res.end()
@@ -286,7 +294,12 @@ async function proxyToUpstream(req, res, upstreamBase, pathnameAndQuery, apiKey,
         const { done, value } = await reader.read()
         if (done) break
         if (value && !res.destroyed && !res.writableEnded) {
-          const ok = res.write(Buffer.from(value))
+          const buf = Buffer.from(value)
+          if (!signaledExpiry && buf.includes("GW_NOT_AUTHENTICATED")) {
+            signaledExpiry = true
+            onAuthExpired?.()
+          }
+          const ok = res.write(buf)
           if (!ok) {
             await new Promise((resolve) => {
               const onDone = () => {
@@ -353,6 +366,7 @@ export async function startServer({
   upstreamUrl = null,
   silentOnBusy = false,
   releaseOnStdinEnd = false,
+  disableAuthWatch = false,
 } = {}) {
   const store = new StateStore(dataDir || undefined)
   const patch = {}
@@ -382,6 +396,22 @@ export async function startServer({
     recentLogs.unshift({ at: new Date().toISOString(), ...entry })
     if (recentLogs.length > 50) recentLogs.length = 50
   }
+
+  let lastBusyCount = 0
+  const authMonitor = new AuthLoginManager({
+    gwmBin,
+    getState: () => store.get(),
+    runtimeDir,
+    loginLeasePath,
+    isBusy: () => lastBusyCount > 0,
+    disableBackgroundWatch: Boolean(disableAuthWatch || upstreamUrl),
+    onChange: (snap) => {
+      if (snap.status === "expired" || snap.status === "authenticated") {
+        pushLog({ type: "auth", status: snap.status, reason: snap.reason })
+      }
+    },
+  })
+  authMonitor.startWatching()
 
   let actualPort = listenPort
 
@@ -491,10 +521,19 @@ export async function startServer({
 
     if (req.method === "GET" && (pathname === "/health" || pathname === "/healthz")) {
       const poolHealth = await probeHealthSafe()
+      lastBusyCount = Number(poolHealth.busySlots || 0)
       return sendJson(
         res,
         200,
-        { ok: true, service: PROVIDER_ID, name: PROVIDER_NAME, version: PACKAGE_VERSION, port: actualPort, ...poolHealth },
+        {
+          ok: true,
+          service: PROVIDER_ID,
+          name: PROVIDER_NAME,
+          version: PACKAGE_VERSION,
+          port: actualPort,
+          ...poolHealth,
+          auth: authMonitor.getSnapshot(),
+        },
         cors,
       )
     }
@@ -521,6 +560,7 @@ export async function startServer({
       if (!checkUiAuth(req)) return sendJson(res, 401, { error: "unauthorized_ui" }, cors)
       if (req.method === "GET" && pathname === "/api/ui/status") {
         const poolHealth = await probeHealthSafe()
+        lastBusyCount = Number(poolHealth.busySlots || 0)
         const state = store.get()
         return sendJson(
           res,
@@ -539,12 +579,38 @@ export async function startServer({
               apiKeyMasked: maskSecret(state.apiKey),
             },
             pool: poolHealth,
+            auth: authMonitor.getSnapshot(),
             settings: state,
             models: DEFAULT_MODELS,
             recentLogs,
           },
           cors,
         )
+      }
+      if (req.method === "POST" && pathname === "/api/ui/login") {
+        let body = {}
+        try {
+          const rawBuf = await readReqBody(req)
+          body = JSON.parse(rawBuf.toString("utf8") || "{}")
+        } catch (err) {
+          const st = err?.status === 413 ? 413 : 400
+          return sendJson(res, st, { ok: false, error: err?.message || "Invalid JSON" }, cors)
+        }
+        const out = await authMonitor.startWebLogin({
+          force: Boolean(body.force),
+          tunnel: Boolean(body.tunnel),
+          timeoutSec: Number.isInteger(Number(body.timeoutSec)) ? Number(body.timeoutSec) : 900,
+        })
+        pushLog({ type: "login", ok: out.ok, url: out.url ? "(web-login-url)" : null })
+        return sendJson(res, out.ok ? 200 : 502, out, cors)
+      }
+      if (req.method === "POST" && pathname === "/api/ui/login/cancel") {
+        const auth = await authMonitor.cancelWebLogin()
+        return sendJson(res, 200, { ok: true, auth }, cors)
+      }
+      if (req.method === "POST" && pathname === "/api/ui/check-auth") {
+        const auth = await authMonitor.probeAuthNow({ force: true })
+        return sendJson(res, 200, { ok: true, auth }, cors)
       }
       if (req.method === "POST" && pathname === "/api/ui/settings") {
         try {
@@ -653,7 +719,9 @@ export async function startServer({
       }
       try {
         const base = await resolveUpstream()
-        await proxyToUpstream(req, res, base, `${pathname}${urlObj.search}`, store.get().apiKey, cors)
+        await proxyToUpstream(req, res, base, `${pathname}${urlObj.search}`, store.get().apiKey, cors, null, {
+          onAuthExpired: () => authMonitor.markAuthExpired(),
+        })
       } catch (err) {
         sendJson(
           res,
@@ -696,6 +764,7 @@ export async function startServer({
   }
 
   const stop = async () => {
+    await authMonitor.stop()
     await supervisor?.stop?.()
     if (listening) {
       listening = false
@@ -713,7 +782,7 @@ export async function startServer({
     })
   }
 
-  return { listening, port: actualPort, store, stop }
+  return { listening, port: actualPort, store, authMonitor, stop }
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)

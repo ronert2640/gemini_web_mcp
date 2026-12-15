@@ -23,6 +23,7 @@ import {
   unpackFetchArgs,
 } from "./lib/auth.mjs"
 import { defaultDataDir, readStoredApiKey } from "./lib/store.mjs"
+import { AuthLoginManager } from "./lib/login-monitor.mjs"
 
 const GEMINI_PATH_RE = /^\/(?:(?:raw|text)\/)?v1beta\/models\/([^/:]+):(streamGenerateContent|generateContent)$/
 let gatewayWatch = null
@@ -121,9 +122,87 @@ export const GwmPlugin = async (input = {}, options = {}) => {
       ],
       methods: [
         {
+          type: "oauth",
+          label: "Sign in with Google via Web Login (Recommended)",
+          labels: { zh: "弹出网页登录 Google 账号（推荐）" },
+          async authorize() {
+            const port = getNumberOption(magpie, options, "port", DEFAULT_LOCAL_PORT, { min: 1, max: 65535, integer: true })
+            const cdpPort = getNumberOption(magpie, options, "cdp_port", DEFAULT_CDP_PORT, { min: 1, max: 65535, integer: true })
+            const slots = getNumberOption(magpie, options, "slots", DEFAULT_SLOTS, { min: 1, max: MAX_SLOTS, integer: true })
+            const paceSec = getNumberOption(magpie, options, "pace_sec", DEFAULT_PACE_SEC, { min: 0, max: 120 })
+            const defaultMode = String(getOption(magpie, options, "default_mode", DEFAULT_MODE)) === "chat" ? "chat" : "task"
+            const toolBridge = getBoolOption(magpie, options, "tool_bridge", DEFAULT_TOOL_BRIDGE)
+            const svc = await ensureLocalService(port, {
+              slots,
+              cdpPort,
+              paceSec,
+              defaultMode,
+              toolBridge,
+              runtimeDir: options.runtimeDir,
+              paceFile: options.paceFile,
+              loginLeasePath: options.loginLeasePath,
+              dataDir: options.dataDir,
+              gwmBin: options.gwmBin,
+              upstreamUrl: options.upstreamUrl,
+            })
+            const monitor =
+              svc?.authMonitor ||
+              new AuthLoginManager({
+                gwmBin: options.gwmBin,
+                getState: () => ({ cdpUrl: `http://127.0.0.1:${cdpPort}` }),
+                runtimeDir: options.runtimeDir,
+                loginLeasePath: options.loginLeasePath,
+                disableBackgroundWatch: true,
+              })
+            if (monitor.getSnapshot().authenticated === true) {
+              return {
+                url: "",
+                method: "auto",
+                opened: true,
+                instructions: "已检测到专用 Chrome 处于已登录状态，正在自动完成 Magpie 绑定…",
+                async callback() {
+                  return { type: "success", key: "local" }
+                },
+              }
+            }
+            const started = await monitor.startWebLogin({ force: false, timeoutSec: 900 })
+            if (!started.ok) {
+              throw new Error(started.error || "无法启动网页登录，请确认系统已安装 Chrome")
+            }
+            if (started.alreadyAuthenticated) {
+              return {
+                url: "",
+                method: "auto",
+                opened: true,
+                instructions: "已检测到专用 Chrome 处于已登录状态，正在自动完成 Magpie 绑定…",
+                async callback() {
+                  return { type: "success", key: "local" }
+                },
+              }
+            }
+            return {
+              url: started.url || "",
+              method: "auto",
+              instructions:
+                "请在弹出的网页中输入 Google 账号密码完成登录；登录成功后页面将自动倒计时关闭（或手动点击「关闭链接」），Magpie 将自动更新为已登录状态。",
+              async callback() {
+                const done = await monitor.waitForLoginCompletion()
+                if (done?.authenticated) {
+                  return { type: "success", key: "local" }
+                }
+                return {
+                  type: "failed",
+                  error: done?.reason || "尚未检测到 Google 登录成功，请重新点击登录",
+                }
+              },
+            }
+          },
+        },
+        {
           type: "api",
-          label: "Local Chrome CDP (Rust gwm 5-Slot Pool)",
-          prompts: [{ type: "text", key: "key", message: 'Enter "local" to use your local Chrome CDP session via Rust gwm', placeholder: "local" }],
+          label: "Local Chrome CDP (Already Signed In)",
+          labels: { zh: "本机已有登录态（直接绑定）" },
+          prompts: [{ type: "text", key: "key", message: 'Enter "local" to bind existing local Chrome CDP session', placeholder: "local" }],
           async callback(inputs = {}) {
             return { type: "success", key: String(inputs?.key || "local").trim() || "local" }
           },
@@ -131,8 +210,9 @@ export const GwmPlugin = async (input = {}, options = {}) => {
         {
           type: "api",
           label: "Remote GWM Gateway (SSH Tunnel + Bearer Token)",
+          labels: { zh: "远端 GWM 网关（SSH 隧道 + 令牌）" },
           prompts: [
-            { type: "text", key: "baseUrl", message: "Remote GWM gateway base URL (e.g. http://127.0.0.1:8765/raw)", placeholder: "http://127.0.0.1:8765" },
+            { type: "text", key: "baseUrl", message: "Remote GWM gateway base URL (e.g. http://127.0.0.1:8765/raw)", placeholder: "http://127.0.0.1:8765/raw" },
             { type: "text", key: "token", message: "Bearer token (GWM_GATEWAY_TOKEN)", placeholder: "gwm_..." },
           ],
           async callback(inputs = {}) {

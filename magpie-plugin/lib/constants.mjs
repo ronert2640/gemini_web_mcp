@@ -84,11 +84,31 @@ export function buildModelsListResponse() {
   }
 }
 
-/** Locate the single-binary Rust `gwm` executable. */
-export function findGwmBinary(explicitPath = null) {
+/** Platform-specific bundled binary filename inside `magpie-plugin/bin/`. */
+export function bundledBinaryName(platform = process.platform, arch = process.arch) {
+  const ext = platform === "win32" ? ".exe" : ""
+  return `gwm-${platform}-${arch}${ext}`
+}
+
+/** Locate the single-binary Rust `gwm` executable (prefers Mode 3 bundled binary inside `bin/`). */
+export function findGwmBinary(explicitPath = null, { binDir = path.resolve(HERE, "..", "bin") } = {}) {
+  const bundled = path.join(binDir, bundledBinaryName())
+  if (!explicitPath && !process.env.GWM_BIN && fs.existsSync(bundled)) {
+    try {
+      fs.accessSync(bundled, fs.constants.X_OK)
+      return bundled
+    } catch {
+      try {
+        fs.chmodSync(bundled, 0o755)
+        fs.accessSync(bundled, fs.constants.X_OK)
+        return bundled
+      } catch {}
+    }
+  }
   const candidates = [
     explicitPath,
     process.env.GWM_BIN,
+    bundled,
     path.resolve(HERE, "..", "..", "target", "release", "gwm"),
     path.resolve(HERE, "..", "..", "rust", "target", "release", "gwm"),
     path.join(os.homedir(), ".local", "bin", "gwm"),

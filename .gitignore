@@ -11,3 +11,5 @@ node_modules/
 *.swo
 *.gwm.bak
 *.log
+magpie-plugin/bin/gwm-*
+magpie-plugin/*.tgz
