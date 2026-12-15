@@ -932,9 +932,7 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
     let closeCountdown = null;
     let closeTimer = null;
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = new URL(`../ws/${{TOKEN}}`, location.href);
-    wsUrl.protocol = proto;
-    const ws = new WebSocket(wsUrl.href);
+    const ws = new WebSocket(`${{proto}}//${{location.host}}/ws/${{TOKEN}}`);
 
     const fitCanvas = () => {{
       const availW = Math.max(100, stage.clientWidth - 20);

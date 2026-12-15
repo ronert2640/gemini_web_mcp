@@ -2,7 +2,6 @@ import { spawn } from "node:child_process"
 import crypto from "node:crypto"
 import fs from "node:fs"
 import http from "node:http"
-import net from "node:net"
 import path from "node:path"
 import readline from "node:readline"
 import { fileURLToPath } from "node:url"
@@ -52,7 +51,7 @@ function corsHeaders(req, { port, allowNullOrigin = false, allowOrigin = false }
   if (ownOrigins(port).has(lower) || allowOrigin || (origin === "null" && allowNullOrigin)) {
     headers["Access-Control-Allow-Origin"] = origin
     headers["Access-Control-Allow-Headers"] =
-      "Authorization, Content-Type, X-Api-Key, X-Goog-Api-Key, X-UI-Token, X-GWM-Service-Base, Anthropic-Version, X-GW-Expect-Json, X-GW-Timeout-Sec, X-GW-Include-Thoughts, X-GW-Verified-Stream"
+      "Authorization, Content-Type, X-Api-Key, X-Goog-Api-Key, X-UI-Token, Anthropic-Version, X-GW-Expect-Json, X-GW-Timeout-Sec, X-GW-Include-Thoughts, X-GW-Verified-Stream"
     headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
   }
   return headers
@@ -398,14 +397,12 @@ export async function startServer({
     if (recentLogs.length > 50) recentLogs.length = 50
   }
 
-  let actualPort = listenPort
   let lastBusyCount = 0
   const authMonitor = new AuthLoginManager({
     gwmBin,
     getState: () => store.get(),
     runtimeDir,
     loginLeasePath,
-    getLocalPort: () => actualPort,
     isBusy: () => lastBusyCount > 0,
     disableBackgroundWatch: Boolean(disableAuthWatch || upstreamUrl),
     onChange: (snap) => {
@@ -415,6 +412,8 @@ export async function startServer({
     },
   })
   authMonitor.startWatching()
+
+  let actualPort = listenPort
 
   const checkApiAuth = (req) => {
     const state = store.get()
@@ -487,21 +486,16 @@ export async function startServer({
 
     const isHealth = pathname === "/health" || pathname === "/healthz" || pathname === "/health.svg"
     const isUiApi = pathname.startsWith("/api/ui/")
-    const loginPageMatch = req.method === "GET" ? /^\/login\/([0-9a-fA-F]{24,128})$/.exec(pathname) : null
     const origin = req.headers.origin
     const lowerOrigin = origin ? String(origin).toLowerCase() : ""
     const hasValidUiToken = isUiApi && checkUiAuth(req)
     const isLocalOrigin = Boolean(origin && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(lowerOrigin))
-    const isUiPreflight =
-      req.method === "OPTIONS" && isUiApi && (origin === "null" || isLocalOrigin || ownOrigins(actualPort).has(lowerOrigin))
 
     if (origin) {
       const allowed =
         ownOrigins(actualPort).has(lowerOrigin) ||
         hasValidUiToken ||
-        isUiPreflight ||
-        (isHealth && (isLocalOrigin || origin === "null")) ||
-        (Boolean(loginPageMatch) && (isLocalOrigin || origin === "null"))
+        (isHealth && (isLocalOrigin || origin === "null"))
       if (!allowed) {
         return sendJson(res, 403, { error: { message: "Forbidden Origin", code: "GW_INVALID_REQUEST" } })
       }
@@ -509,8 +503,8 @@ export async function startServer({
 
     const cors = corsHeaders(req, {
       port: actualPort,
-      allowNullOrigin: isHealth || isUiPreflight,
-      allowOrigin: (isHealth && isLocalOrigin) || hasValidUiToken || isUiPreflight,
+      allowNullOrigin: isHealth,
+      allowOrigin: (isHealth && isLocalOrigin) || hasValidUiToken,
     })
 
     if (req.method === "OPTIONS") {
@@ -526,10 +520,6 @@ export async function startServer({
     }
 
     if (req.method === "GET" && (pathname === "/health" || pathname === "/healthz")) {
-      const sbParam = urlObj.searchParams.get("serviceBase")
-      if (sbParam && sbParam.includes("/_magpie/plugin/")) {
-        authMonitor.setPublicServiceBase(sbParam)
-      }
       const poolHealth = await probeHealthSafe()
       lastBusyCount = Number(poolHealth.busySlots || 0)
       return sendJson(
@@ -546,41 +536,6 @@ export async function startServer({
         },
         cors,
       )
-    }
-
-    if (loginPageMatch) {
-      const up = authMonitor.getActiveLoginUpstream(loginPageMatch[1])
-      if (!up) {
-        return sendJson(res, 404, { error: { message: "Login session expired or not found", code: "not_found" } })
-      }
-      try {
-        const upRes = await fetch(`${up.upstreamOrigin}/login/${up.token}`, {
-          signal: AbortSignal.timeout(5000),
-        })
-        if (!upRes.ok) {
-          return sendJson(res, 404, { error: { message: "Login page unavailable", code: "not_found" } })
-        }
-        let html = await upRes.text()
-        // Ensure WebSocket connects via relative ../ws/<token> so Magpie same-port subpaths work cleanly
-        html = html.replace(
-          /const ws = new WebSocket\(`\$\{proto\}\/\/\$\{location\.host\}\/ws\/\$\{TOKEN\}`\);/,
-          'const wsUrl = new URL("../ws/" + TOKEN, location.href); wsUrl.protocol = proto; const ws = new WebSocket(wsUrl.href);',
-        )
-        // When opened in-place inside Magpie's sidebar Console (which blocks popups via CSP sandbox),
-        // add a "返回控制台" button and auto-return to ../ after login completes or link closes.
-        const returnHelper = `<script>(function(){var inFrame=false;try{inFrame=window.self!==window.top;}catch(e){inFrame=true;}var wantReturn=inFrame||new URLSearchParams(location.search).get("return")==="1";if(!wantReturn)return;var bar=document.querySelector(".bar");var closeBtn=document.getElementById("closeBtn");if(bar){var back=document.createElement("button");back.type="button";back.textContent="← 返回控制台";back.style.cssText="background:#1e293b;color:#e2e8f0;border:1px solid #334155;";back.onclick=function(){location.href="../";};bar.insertBefore(back,bar.firstChild);}if(closeBtn){var obs=new MutationObserver(function(){if(closeBtn.disabled){setTimeout(function(){location.href="../";},1200);}});obs.observe(closeBtn,{attributes:true,attributeFilter:["disabled"]});}})();</script>`
-        html = html.replace("</body>", `${returnHelper}</body>`)
-        res.writeHead(200, {
-          "Content-Type": "text/html; charset=utf-8",
-          "Cache-Control": "no-store",
-          "X-Frame-Options": "SAMEORIGIN",
-          "Content-Security-Policy": "frame-ancestors 'self'",
-        })
-        res.end(html)
-      } catch {
-        return sendJson(res, 502, { error: { message: "Failed to proxy login page", code: "GW_WORKER_FAILED" } })
-      }
-      return
     }
 
     if (req.method === "GET" && (pathname === "/" || pathname === "/index.html")) {
@@ -603,8 +558,6 @@ export async function startServer({
 
     if (isUiApi) {
       if (!checkUiAuth(req)) return sendJson(res, 401, { error: "unauthorized_ui" }, cors)
-      const hdrServiceBase = String(req.headers["x-gwm-service-base"] || "").trim()
-      if (hdrServiceBase) authMonitor.setPublicServiceBase(hdrServiceBase)
       if (req.method === "GET" && pathname === "/api/ui/status") {
         const poolHealth = await probeHealthSafe()
         lastBusyCount = Number(poolHealth.busySlots || 0)
@@ -625,11 +578,6 @@ export async function startServer({
               apiKey: state.apiKey,
               apiKeyMasked: maskSecret(state.apiKey),
             },
-            mcp: {
-              command: authMonitor.gwmBin,
-              args: ["mcp"],
-              cdpUrl: state.cdpUrl,
-            },
             pool: poolHealth,
             auth: authMonitor.getSnapshot(),
             settings: state,
@@ -648,16 +596,15 @@ export async function startServer({
           const st = err?.status === 413 ? 413 : 400
           return sendJson(res, st, { ok: false, error: err?.message || "Invalid JSON" }, cors)
         }
-        if (typeof body.serviceBase === "string" && body.serviceBase.trim()) {
-          authMonitor.setPublicServiceBase(body.serviceBase.trim())
-        }
-        // Always bind gwm login on loopback 127.0.0.1 and reuse Magpie/sidecar same port & subpath
-        // so users never need to open extra firewall ports (unless --tunnel is explicitly requested).
+        const rawWebHost = typeof body.webHost === "string" ? body.webHost.trim() : ""
+        const webHost = /^[a-zA-Z0-9._-]{1,128}$/.test(rawWebHost)
+          ? rawWebHost
+          : (process.env.GWM_LOGIN_WEB_HOST || "127.0.0.1")
         const out = await authMonitor.startWebLogin({
           force: Boolean(body.force),
           tunnel: Boolean(body.tunnel),
           timeoutSec: Number.isInteger(Number(body.timeoutSec)) ? Number(body.timeoutSec) : 900,
-          webHost: "127.0.0.1",
+          webHost,
         })
         pushLog({ type: "login", ok: out.ok, url: out.url ? "(web-login-url)" : null })
         return sendJson(res, out.ok ? 200 : 502, out, cors)
@@ -799,65 +746,6 @@ export async function startServer({
       if (!res.headersSent && !res.destroyed && !res.writableEnded) {
         sendJson(res, 400, { error: { message: err?.message || "Invalid request", code: "GW_INVALID_REQUEST" } })
       }
-    })
-  })
-
-  // Same-port WebSocket upgrade proxy for `/ws/<token>` -> active loopback `gwm login --web` server.
-  // Allows Web Login to run completely through Magpie's existing port & subpath without opening extra ports.
-  server.on("upgrade", (req, socket, head) => {
-    const reject = (code, reason) => {
-      try {
-        socket.write(`HTTP/1.1 ${code} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`)
-      } catch {}
-      try {
-        socket.destroy()
-      } catch {}
-    }
-    let urlObj
-    try {
-      urlObj = new URL(req.url || "/", `http://${DEFAULT_LOCAL_HOST}:${actualPort}`)
-    } catch {
-      return reject(400, "Bad Request")
-    }
-    const m = /^\/ws\/([0-9a-fA-F]{24,128})$/.exec(urlObj.pathname)
-    if (!m) return reject(404, "Not Found")
-    const up = authMonitor.getActiveLoginUpstream(m[1])
-    if (!up || !up.upstreamPort) return reject(404, "Not Found")
-
-    const wsKey = String(req.headers["sec-websocket-key"] || "").trim()
-    if (!wsKey) return reject(400, "Bad Request")
-
-    const upSock = net.connect(up.upstreamPort, "127.0.0.1")
-    const teardown = () => {
-      try {
-        upSock.destroy()
-      } catch {}
-      try {
-        socket.destroy()
-      } catch {}
-    }
-    upSock.once("error", teardown)
-    socket.once("error", teardown)
-    upSock.once("connect", () => {
-      const lines = [
-        `GET /ws/${up.token} HTTP/1.1`,
-        `Host: 127.0.0.1:${up.upstreamPort}`,
-        `Origin: http://127.0.0.1:${up.upstreamPort}`,
-        "Upgrade: websocket",
-        "Connection: Upgrade",
-        `Sec-WebSocket-Key: ${wsKey}`,
-        `Sec-WebSocket-Version: ${String(req.headers["sec-websocket-version"] || "13")}`,
-      ]
-      if (req.headers["sec-websocket-protocol"]) {
-        lines.push(`Sec-WebSocket-Protocol: ${req.headers["sec-websocket-protocol"]}`)
-      }
-      if (req.headers["sec-websocket-extensions"]) {
-        lines.push(`Sec-WebSocket-Extensions: ${req.headers["sec-websocket-extensions"]}`)
-      }
-      upSock.write(`${lines.join("\r\n")}\r\n\r\n`)
-      if (head && head.length > 0) upSock.write(head)
-      upSock.pipe(socket)
-      socket.pipe(upSock)
     })
   })
 
