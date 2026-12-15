@@ -1,7 +1,7 @@
 {
   "name": "gwm-magpie-plugin",
   "version": "2.0.0",
-  "description": "Native Node/ESM Magpie plugin for Gemini Web MCP (GWM) with cooperative multi-slot flock Chrome CDP pool, remote gateway forwarding, and lossless /raw/ OpenAI/Anthropic/Gemini translation.",
+  "description": "Reuse your Google Gemini Web quota directly in Magpie with a lightweight pure-Rust engine and real-Chrome web sign-in (zero cookie extraction, no ban risk).",
   "type": "module",
   "main": "./opencode.mjs",
   "exports": {
@@ -11,13 +11,12 @@
   "files": [
     "package.json",
     "README.md",
+    "docs",
     "index.mjs",
     "opencode.mjs",
     "server.mjs",
     "bin",
     "lib",
-    "page",
-    "panel",
     "ui"
   ],
   "repository": {
@@ -53,24 +52,10 @@
   "magpie": {
     "name": "GWM Gemini Web",
     "summary": {
-      "en": "Gemini Web provider bundled with the single-binary Rust gwm CDP engine (all-platform offline binaries included). Unlike magpie-gemini-web (reverse-engineered API / cookie paste), it uses interactive manual sign-in inside a dedicated real Chrome profile with zero cookie extraction, built-in 1-click Web Login popup, live session expiry monitoring, cross-process flock multi-slot pooling, warm tabs, lossless /raw/ passthrough, SSH remote gateway forwarding, and honest usage: null. Shares the same Google Gemini Web account quota pool. Loopback console listens only on 127.0.0.1:14330, requests only providers:list, reads no Magpie credential files or browser cookies, and writes state only to its own 0600 data directory.",
-      "zh": "内置单一 Rust 二进制 gwm 的 Gemini Web 供应商插件（打包全平台离线二进制，下载即用）。区别于 magpie-gemini-web（逆向接口与粘贴 Cookie），本插件采用真实 Chrome 手工登录与仅回环 CDP 控制，零 Cookie 抽取、零逆向私有接口；内置一键弹出网页登录、登录状态实时监测与失效提醒、跨进程 flock 多槽位协作、暖标签页池、/raw/ 无损透传、远端 SSH 网关转发及诚实 usage: null。与同类插件共享同一 Google Gemini Web 账号额度池。本地控制台仅监听 127.0.0.1:14330，仅申请 providers:list 权限，不读取任何 Magpie 密钥文件或浏览器 Cookie，仅在独立 0600 数据目录保存配置。"
+      "en": "Directly reuse your Google Gemini Web quota (Gemini 4 Carbon / Neon / Hydrogen) in Magpie. Powered by a lightweight bundled pure-Rust single binary with zero extra downloads, and uses pure real-Chrome manual web sign-in — zero cookie extraction, zero reverse-engineered private APIs, no ban risk. Includes 1-click Web Login popup, live expiry detection with Sign-in-again prompt, and 1-click Clear Google Sign-In. Differs from magpie-gemini-web (reverse-engineered API / cookie paste) while sharing the same Gemini Web quota pool. Loopback-only (127.0.0.1), requests no extra Magpie permissions, and reads no browser cookies.",
+      "zh": "直接复用你的 Google Gemini Web 网页版额度（Gemini 4 Carbon / Neon / Hydrogen）接入 Magpie 与各类 AI 编程工具。纯 Rust 单二进制轻量化架构（随包内置，下载即用，零额外依赖）；纯真实 Chrome 网页手工登录，零 Cookie 抽取、零逆向私有接口，无封号风险。内置一键弹出网页登录、登录失效自动提醒重新登录与一键清除登录状态。区别于逆向接口与粘贴 Cookie 方案（如 magpie-gemini-web），两者共享同一 Gemini Web 账号额度池。仅监听本机 127.0.0.1，不申请额外权限，不读取任何浏览器 Cookie。"
     },
     "icon": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAChklEQVR42u2ZiVITQRBA+RgURfECD5Tce2cR8b4PwBu8f9YkJJtE8PqItjbJWBTbQ4iZ6Vm386r6A97L1GRnZmpqwoShHAlrcDSswcxgjoU1OB7WYbbanxPVOpys1mGuNw04FTTgdNCAM4M5GzTgXLAN835/FvxtOD+YC34TLvpNuOT1Z9FrwmWvCVe8Vm+W3Bbk3BbkB1NwIyi6EZTicSIoOxFUnAgsp90b22mDY7fBtdswtvh0WIP/VT4ez+6Ab3dGDzG9/BWyIh/EY3Wgah0yRFblQ6sDy1YX2Cx7TH5ogKzLX7W6sHJQBA7yKxVJAC7y1ypdWMUicJK/XvmWDMBJXhqAi/wNLAAn+ZtlJAAn+VtYAE7y0gBc5G+Xd5IBOMnfwQKYkBdQy9/FApj45QXU8pIA9Mt+bwBK+XslJIApeQGl/H0sAPWGtx9K+Qel3WQAk/ICKnlpAKq/OhlU8g+xAKblBRTyj7AAaZAX6JZ/XEQCpEVeoFNeGiAt8gJd8k+K35MBKHf7UVEt/xQLoPMjRxWq5J/JAqg42FAxjjwaQNXBhopx5NcKSACV53ldjLvshfw6FkDHZYZKcZXyG4UfeABdNzn/iqoNb788GkD3NVaa5J9jASju8NIi/wILQHWBmQZ5aQCq21vT8i/zSADKq2vK3R6Tf5X/mQxAfW9vUv41FoD60ULnR84weWkA6hcbU/JvsAAmnqtUHWxGlX+LBTDxVqfqYDOq/GYOCWDyoZJafjP3CwnASH4LC8BJ/h0WgJP8eywAJ3lpAC7yH7AAnOQ/Lv1OBuAk/wkLwEkeDRDDWj6Gg/zngwLEsJaPybL8l8MEiGEtvxc2y34YmdvtJ0z4yx+Y2TdwKAPgiAAAAABJRU5ErkJggg==",
-    "panels": [
-      {
-        "slot": "provider",
-        "title": "GWM Gemini Web Status",
-        "titles": {
-          "en": "GWM Gemini Web Status",
-          "zh": "GWM Gemini Web 状态"
-        },
-        "file": "panel/index.html"
-      }
-    ],
-    "permissions": [
-      "providers:list"
-    ],
     "options": {
       "slots": 5,
       "cdp_port": 29229,

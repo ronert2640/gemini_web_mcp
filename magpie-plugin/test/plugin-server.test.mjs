@@ -7,7 +7,7 @@ import os from "node:os"
 import path from "node:path"
 import { GwmPlugin } from "../index.mjs"
 import { GwmPlugin as OpencodeGwmPlugin } from "../opencode.mjs"
-import { DEFAULT_LOCAL_PORT, PROVIDER_ID, VIRTUAL_BASE_URL, bundledBinaryName, findGwmBinary } from "../lib/constants.mjs"
+import { DEFAULT_LOCAL_PORT, DEFAULT_MODELS, PROVIDER_ID, VIRTUAL_BASE_URL, bundledBinaryName, findGwmBinary } from "../lib/constants.mjs"
 import { buildRemoteTargetUrl, parseAuthConfig, stopLocalService } from "../lib/auth.mjs"
 import { startServer } from "../server.mjs"
 
@@ -38,18 +38,37 @@ test("ESM entrypoints export ONLY GwmPlugin and package.json/UI manifest matches
   const hooks = await GwmPlugin({}, { disableWatch: true })
   assert.equal(hooks.auth.provider, PROVIDER_ID)
 
+  // Regression: Magpie auth.options only renders Off/On booleans; all options must be boolean + bilingual
+  assert.deepEqual(
+    hooks.auth.options.map((o) => o.key),
+    ["local_proxy", "tool_bridge"],
+  )
+  for (const o of hooks.auth.options) {
+    assert.equal(o.type, "boolean")
+    assert.ok(o.label && o.labels?.zh, `option ${o.key} must have EN and ZH labels`)
+    assert.ok(o.description && o.descriptions?.zh, `option ${o.key} must have EN and ZH descriptions`)
+  }
+  for (const m of hooks.auth.methods) {
+    assert.ok(m.label && m.labels?.zh, `method ${m.label} must have EN and ZH labels`)
+    for (const p of m.prompts || []) {
+      assert.ok(p.message && p.messages?.zh, `prompt ${p.key} must have EN and ZH messages`)
+    }
+  }
+  // Regression: model display names must be unique across all 21 models
+  const modelNames = DEFAULT_MODELS.map((m) => m.name)
+  assert.equal(new Set(modelNames).size, modelNames.length, "DEFAULT_MODELS must have unique display names")
+
   const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"))
   assert.equal(pkg.name, "gwm-magpie-plugin")
   assert.equal(pkg.magpie.page, undefined, "must not register a separate sidebar Console page")
+  assert.equal(pkg.magpie.panels, undefined, "must not register a dead CSP-blocked provider panel")
+  assert.equal(pkg.magpie.permissions, undefined, "must not request unnecessary providers:list permission")
   assert.equal(pkg.magpie.options.port, 14330)
   assert.equal(DEFAULT_LOCAL_PORT, 14330)
 
-  const panelHtml = fs.readFileSync(new URL("../panel/index.html", import.meta.url), "utf8")
-  const bootJs = fs.readFileSync(new URL("../page/boot.js", import.meta.url), "utf8")
-  assert.ok(panelHtml.includes("14330"))
-  assert.ok(panelHtml.includes('data.service !== "gwm-magpie-plugin"'))
-  assert.ok(bootJs.includes("const DEFAULT_PORT = 14330"))
-  assert.ok(bootJs.includes('const EXPECTED_SERVICE = "gwm-magpie-plugin"'))
+  const readme = fs.readFileSync(new URL("../README.md", import.meta.url), "utf8")
+  assert.ok(readme.includes("./docs/architecture.svg"), "README must embed architecture.svg at the top")
+  assert.ok(fs.existsSync(new URL("../docs/architecture.svg", import.meta.url)))
 })
 
 test("parseAuthConfig and buildRemoteTargetUrl normalize local, remote, /raw, and /v1 paths", () => {
@@ -225,7 +244,7 @@ test("Thin server.mjs proxies API/SSE/health to upstream Rust gwm gateway with H
     )
     assert.equal(disabledRes.status, 503)
 
-    const plugin = await GwmPlugin({}, { disableWatch: true, dataDir, upstreamUrl: mockUrl })
+    const plugin = await GwmPlugin({}, { disableWatch: true, port: svc.port, dataDir, upstreamUrl: mockUrl })
     const models = await plugin.provider.models({})
     assert.equal(Object.keys(models).length, 21)
 
@@ -328,6 +347,7 @@ if (args[0] === "doctor") {
   process.exit(authed && hasEditor ? 0 : 1);
 }
 if (args[0] === "login") {
+  fs.writeFileSync(${JSON.stringify(path.join(tmp, "login.pid"))}, String(process.pid));
   const token = "a".repeat(48);
   process.stderr.write("gwm login:\\n  http://127.0.0.1:41234/login/" + token + "\\n");
   const timer = setInterval(() => {
@@ -500,6 +520,32 @@ if (args[0] === "login") {
       }),
     )
     assert.equal(res401.status, 401, "GW_NOT_AUTHENTICATED must map to HTTP 401 for Magpie lapsed detection")
+
+    // 8. Regression: cancelling Magpie OAuth via AbortSignal immediately terminates gwm login (no lock leak!)
+    fs.rmSync(finishFile, { force: true })
+    const pidFile = path.join(tmp, "login.pid")
+    fs.rmSync(pidFile, { force: true })
+    const cancelFlow = await oauthMethod.authorize()
+    assert.match(cancelFlow.url, /^http:\/\/127\.0\.0\.1:41234\/login\/a{48}$/)
+    const loginPid = Number(fs.readFileSync(pidFile, "utf8").trim())
+    assert.ok(Number.isInteger(loginPid) && loginPid > 0)
+    const ac = new AbortController()
+    const cbPromise = cancelFlow.callback(undefined, { signal: ac.signal })
+    setTimeout(() => ac.abort(), 50)
+    const cancelRes = await cbPromise
+    assert.equal(cancelRes.type, "failed")
+    // Verify the spawned login child process actually terminated (zero zombie/lock leak!)
+    let alive = true
+    for (let i = 0; i < 20; i++) {
+      try {
+        process.kill(loginPid, 0)
+        await new Promise((r) => setTimeout(r, 30))
+      } catch {
+        alive = false
+        break
+      }
+    }
+    assert.equal(alive, false, "aborting OAuth must terminate gwm login process immediately")
 
     // Regression: both `gwm doctor` and `gwm login` receive explicit `--cdp-url`
     // (overriding any ~/.config/gwm/gateway.env), and clicking login while already

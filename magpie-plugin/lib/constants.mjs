@@ -36,7 +36,7 @@ export const BASE_MODELS = Object.freeze([
 const SUFFIX_SPECS = Object.freeze([
   { suffix: "", nameSuffix: "", descriptionSuffix: "Default mode (Tasks unless thinking effort is set)" },
   { suffix: "-task", nameSuffix: " (Task)", descriptionSuffix: "Explicit native Gemini Task mode" },
-  { suffix: "-high", nameSuffix: " (Chat High)", descriptionSuffix: "Temporary chat with high thinking effort" },
+  { suffix: "-high", nameSuffix: " (High)", descriptionSuffix: "Quick temporary chat with high thinking effort" },
   { suffix: "-chat", nameSuffix: " (Chat)", descriptionSuffix: "Temporary chat (defaults to high thinking effort)" },
   { suffix: "-chat-high", nameSuffix: " (Chat High)", descriptionSuffix: "Temporary chat with explicit high thinking effort" },
   { suffix: "-chat-med", nameSuffix: " (Chat Medium)", descriptionSuffix: "Temporary chat with explicit medium thinking effort" },

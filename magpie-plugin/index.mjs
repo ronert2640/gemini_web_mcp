@@ -46,7 +46,10 @@ function getBoolOption(magpie, pluginOptions, key, fallback = false) {
 }
 
 function getNumberOption(magpie, pluginOptions, key, fallback, { min = 0, max = Infinity, integer = false } = {}) {
-  const n = Number(getOption(magpie, pluginOptions, key, fallback))
+  const raw = getOption(magpie, pluginOptions, key, fallback)
+  // Guard against Magpie boolean switches (true/false) coercing to 1/0!
+  if (typeof raw === "boolean" || raw === null || raw === "") return fallback
+  const n = Number(raw)
   if (!Number.isFinite(n) || n < min || n > max) return fallback
   if (integer && !Number.isInteger(n)) return fallback
   return n
@@ -128,30 +131,31 @@ export const GwmPlugin = async (input = {}, options = {}) => {
     auth: {
       provider: PROVIDER_ID,
       options: [
-        { key: "local_proxy", type: "boolean", label: "Local Sidecar Gateway & Console", description: "Run loopback HTTP gateway (Rust gwm) and Magpie sidebar console on 127.0.0.1", default: true },
-        { key: "port", type: "number", label: "Sidecar Port", description: `Loopback port for the local console (default ${DEFAULT_LOCAL_PORT})`, default: DEFAULT_LOCAL_PORT },
-        { key: "cdp_port", type: "number", label: "Chrome CDP Port", description: `Local Chrome remote debugging port (default ${DEFAULT_CDP_PORT})`, default: DEFAULT_CDP_PORT },
-        { key: "slots", type: "number", label: "Cooperative Slot Count", description: "Number of cooperative flock browser slots (1–12, default 5)", default: DEFAULT_SLOTS },
         {
-          key: "default_mode",
-          type: "select",
-          label: "Default Execution Mode",
-          description: "Default mode when bare model ID is requested without explicit effort",
-          default: DEFAULT_MODE,
-          options: [
-            { value: "task", label: "Native Task (default)" },
-            { value: "chat", label: "Temporary Chat" },
-          ],
+          key: "local_proxy",
+          type: "boolean",
+          label: "Local Rust Gateway",
+          labels: { zh: "启用本机 Rust 网关" },
+          description: "Run the bundled loopback Rust gwm engine on 127.0.0.1 to drive your local Chrome profile",
+          descriptions: { zh: "在本机 127.0.0.1 运行内置 Rust gwm 引擎，用于连接专用 Chrome 浏览器" },
+          default: true,
         },
-        { key: "pace_sec", type: "number", label: "Launch Pacing (seconds)", description: "Minimum monotonic spacing between slot launches (default 2s)", default: DEFAULT_PACE_SEC },
-        { key: "tool_bridge", type: "boolean", label: "Tool Call Bridge", description: "Optional XML prompt bridge for OpenAI/Anthropic function tools (off by default)", default: DEFAULT_TOOL_BRIDGE },
+        {
+          key: "tool_bridge",
+          type: "boolean",
+          label: "Experimental Tool Call Bridge",
+          labels: { zh: "实验性工具调用桥接" },
+          description: "Enable XML prompt bridge for OpenAI/Anthropic function tools (off by default)",
+          descriptions: { zh: "开启后通过提示词桥接模拟 OpenAI / Anthropic 工具调用（默认关闭）" },
+          default: DEFAULT_TOOL_BRIDGE,
+        },
       ],
       methods: [
         {
           type: "oauth",
           label: "Sign in with Google via Web Login (Recommended)",
           labels: { zh: "弹出网页登录 Google 账号（推荐）" },
-          async authorize() {
+          async authorize(_inputs, ctx) {
             const port = getNumberOption(magpie, options, "port", DEFAULT_LOCAL_PORT, { min: 1, max: 65535, integer: true })
             const cdpPort = getNumberOption(magpie, options, "cdp_port", envDefaultCdpPort(), { min: 1, max: 65535, integer: true })
             const slots = getNumberOption(magpie, options, "slots", DEFAULT_SLOTS, { min: 1, max: MAX_SLOTS, integer: true })
@@ -180,26 +184,53 @@ export const GwmPlugin = async (input = {}, options = {}) => {
                 loginLeasePath: options.loginLeasePath,
                 disableBackgroundWatch: true,
               })
-            // Always pass `force: true` when the user explicitly clicks "弹出网页登录 Google 账号":
+            const onAbort = () => {
+              monitor.cancelWebLogin().catch(() => {})
+            }
+            if (ctx?.signal?.aborted) {
+              await monitor.cancelWebLogin().catch(() => {})
+              return { type: "failed", error: "Sign-in cancelled" }
+            }
+            ctx?.signal?.addEventListener?.("abort", onAbort, { once: true })
+            // Always pass `force: true` when the user explicitly clicks Web Login:
             // opens the interactive browser login window immediately (<1s) for both first-time sign-in
             // and re-login / account switching. (Users who want to bind without a popup have method #2.)
             const started = await monitor.startWebLogin({ force: true, timeoutSec: 900 })
+            if (ctx?.signal?.aborted) {
+              await monitor.cancelWebLogin().catch(() => {})
+              return { type: "failed", error: "Sign-in cancelled" }
+            }
             if (!started.ok) {
-              throw new Error(started.error || "无法启动网页登录，请确认系统已安装 Chrome")
+              throw new Error(started.error || "Failed to start Web Login; verify Chrome is installed")
             }
             return {
               url: started.url || "",
               method: "auto",
               instructions:
-                "请在弹出的网页中输入 Google 账号密码完成登录；登录成功后页面将自动倒计时关闭（或手动点击「关闭链接」），Magpie 将自动更新为已登录状态。",
-              async callback() {
-                const done = await monitor.waitForLoginCompletion()
-                if (done?.authenticated) {
-                  return { type: "success", key: "local" }
+                "Sign in to your Google account in the opened page; after login completes, close the page to finish binding.",
+              async callback(_code, cbCtx) {
+                const onCbAbort = () => {
+                  monitor.cancelWebLogin().catch(() => {})
                 }
-                return {
-                  type: "failed",
-                  error: done?.reason || "尚未检测到 Google 登录成功，请重新点击登录",
+                if (cbCtx?.signal?.aborted) {
+                  await monitor.cancelWebLogin().catch(() => {})
+                  return { type: "failed", error: "Sign-in cancelled" }
+                }
+                cbCtx?.signal?.addEventListener?.("abort", onCbAbort, { once: true })
+                try {
+                  const done = await monitor.waitForLoginCompletion()
+                  if (cbCtx?.signal?.aborted) {
+                    return { type: "failed", error: "Sign-in cancelled" }
+                  }
+                  if (done?.authenticated) {
+                    return { type: "success", key: "local" }
+                  }
+                  return {
+                    type: "failed",
+                    error: done?.reason || "Google sign-in not detected yet; please try again",
+                  }
+                } finally {
+                  cbCtx?.signal?.removeEventListener?.("abort", onCbAbort)
                 }
               },
             }
@@ -209,7 +240,15 @@ export const GwmPlugin = async (input = {}, options = {}) => {
           type: "api",
           label: "Local Chrome CDP (Already Signed In)",
           labels: { zh: "本机已有登录态（直接绑定）" },
-          prompts: [{ type: "text", key: "key", message: 'Enter "local" to bind existing local Chrome CDP session', placeholder: "local" }],
+          prompts: [
+            {
+              type: "text",
+              key: "key",
+              message: 'Enter "local" to bind your existing local Chrome CDP session',
+              messages: { zh: '输入 "local" 以直接绑定本机已登录的 Chrome 会话' },
+              placeholder: "local",
+            },
+          ],
           async callback(inputs = {}) {
             return { type: "success", key: String(inputs?.key || "local").trim() || "local" }
           },
@@ -219,8 +258,20 @@ export const GwmPlugin = async (input = {}, options = {}) => {
           label: "Remote GWM Gateway (SSH Tunnel + Bearer Token)",
           labels: { zh: "远端 GWM 网关（SSH 隧道 + 令牌）" },
           prompts: [
-            { type: "text", key: "baseUrl", message: "Remote GWM gateway base URL (e.g. http://127.0.0.1:8765/raw)", placeholder: "http://127.0.0.1:8765/raw" },
-            { type: "text", key: "token", message: "Bearer token (GWM_GATEWAY_TOKEN)", placeholder: "gwm_..." },
+            {
+              type: "text",
+              key: "baseUrl",
+              message: "Remote GWM gateway base URL (e.g. http://127.0.0.1:8765/raw)",
+              messages: { zh: "远端 GWM 网关地址（例如 http://127.0.0.1:8765/raw）" },
+              placeholder: "http://127.0.0.1:8765/raw",
+            },
+            {
+              type: "text",
+              key: "token",
+              message: "Bearer token (GWM_GATEWAY_TOKEN)",
+              messages: { zh: "网关访问令牌（GWM_GATEWAY_TOKEN）" },
+              placeholder: "gwm_...",
+            },
           ],
           async callback(inputs = {}) {
             const baseUrl = String(inputs?.baseUrl || "").trim().replace(/\/+$/, "")
@@ -373,7 +424,7 @@ export const GwmPlugin = async (input = {}, options = {}) => {
         }
         if (snap.authenticated === true) {
           return {
-            plan: snap.availableModels.length ? `Gemini Web (${snap.availableModels.length} models)` : "Gemini Web",
+            plan: "Gemini Web",
             signIn: "kept",
             windows: [],
             actions: [

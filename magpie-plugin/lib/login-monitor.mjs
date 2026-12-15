@@ -49,12 +49,13 @@ export class AuthLoginManager {
       authenticated: null,
       availableModels: [],
       lastCheckedAt: null,
-      reason: "正在检测 Google 网页登录状态…",
+      reason: "Checking Google Web sign-in status…",
     }
 
     this._loginChild = null
     this._loginMeta = null
     this._loginDonePromise = null
+    this._cancelRequested = false
     this._probeInFlight = null
     this._watchTimer = null
     this._initialTimer = null
@@ -90,7 +91,7 @@ export class AuthLoginManager {
       availableModels: [...this._state.availableModels],
       lastCheckedAt: this._state.lastCheckedAt,
       reason: active
-        ? "等待在弹出的网页中完成 Google 账号登录…"
+        ? "Waiting for Google sign-in in the opened browser page…"
         : this._state.reason,
       needsLogin,
       login: {
@@ -134,7 +135,7 @@ export class AuthLoginManager {
   }
 
   /** Called immediately when any proxied LLM response emits GW_NOT_AUTHENTICATED. */
-  markAuthExpired(reason = "检测到上游返回 GW_NOT_AUTHENTICATED，登录已失效，请再次点击「弹出网页登录」重新授权") {
+  markAuthExpired(reason = "Google Web sign-in has expired; please sign in again") {
     this._everAuthenticated = true
     this._state = {
       status: "expired",
@@ -161,56 +162,66 @@ export class AuthLoginManager {
         const listRes = await fetch(`${cdpBase}/json/list`, { signal: AbortSignal.timeout(2500) })
         if (listRes.ok) {
           const targets = await listRes.json()
-          const page = Array.isArray(targets)
-            ? targets.find((t) => t?.type === "page" && t?.webSocketDebuggerUrl)
-            : null
-          if (page?.webSocketDebuggerUrl) {
-            await new Promise((resolve) => {
-              const ws = new WebSocket(page.webSocketDebuggerUrl)
+          const pageTargets = Array.isArray(targets)
+            ? targets.filter((t) => t?.type === "page" && t?.webSocketDebuggerUrl)
+            : []
+          const primary =
+            pageTargets.find((t) => /gemini\.google\.com|accounts\.google\.com/i.test(String(t?.url || ""))) ||
+            pageTargets[0]
+          const sendCdpBatch = (wsUrl, cmds) =>
+            new Promise((resolve) => {
+              const ws = new WebSocket(wsUrl)
               const timer = setTimeout(() => {
-                try {
-                  ws.close()
-                } catch {}
-                resolve()
-              }, 4000)
-              let pending = 0
-              const send = (id, method, params = {}) => {
-                pending += 1
-                ws.send(JSON.stringify({ id, method, params }))
-              }
+                try { ws.close() } catch {}
+                resolve(false)
+              }, 3500)
+              let pending = cmds.length
+              let ok = false
               ws.addEventListener("open", () => {
-                send(1, "Network.enable", {})
-                send(2, "Network.clearBrowserCookies", {})
-                send(3, "Storage.clearDataForOrigin", { origin: "https://gemini.google.com", storageTypes: "all" })
-                send(4, "Storage.clearDataForOrigin", { origin: "https://accounts.google.com", storageTypes: "all" })
-                send(5, "Page.navigate", { url: "about:blank" })
+                cmds.forEach((c, idx) => ws.send(JSON.stringify({ id: idx + 1, method: c.method, params: c.params || {} })))
               })
               ws.addEventListener("message", (ev) => {
                 try {
                   const msg = JSON.parse(String(ev.data || ""))
-                  if (msg?.id >= 1 && msg?.id <= 5) {
+                  if (msg?.id >= 1 && msg?.id <= cmds.length) {
+                    if (msg.id === 2 && !msg.error) ok = true
                     pending -= 1
-                    if (msg.id === 2 && !msg.error) cdpCleared = true
                     if (pending <= 0) {
                       clearTimeout(timer)
-                      try {
-                        ws.close()
-                      } catch {}
-                      resolve()
+                      try { ws.close() } catch {}
+                      resolve(ok)
                     }
                   }
                 } catch {}
               })
               ws.addEventListener("error", () => {
                 clearTimeout(timer)
-                resolve()
+                resolve(false)
               })
             })
+
+          if (primary?.webSocketDebuggerUrl) {
+            cdpCleared = await sendCdpBatch(primary.webSocketDebuggerUrl, [
+              { method: "Network.enable" },
+              { method: "Network.clearBrowserCookies" },
+              { method: "Storage.clearDataForOrigin", params: { origin: "https://gemini.google.com", storageTypes: "all" } },
+              { method: "Storage.clearDataForOrigin", params: { origin: "https://accounts.google.com", storageTypes: "all" } },
+              { method: "Page.navigate", params: { url: "about:blank" } },
+            ])
           }
+          // Also reset any additional open Gemini/Google account tabs so warm tabs don't retain stale UI state
+          const extraTabs = pageTargets.filter(
+            (t) =>
+              t !== primary &&
+              /gemini\.google\.com|accounts\.google\.com/i.test(String(t?.url || "")),
+          )
+          await Promise.all(
+            extraTabs.map((t) => sendCdpBatch(t.webSocketDebuggerUrl, [{ method: "Page.navigate", params: { url: "about:blank" } }])),
+          )
         }
       } catch {}
     }
-    this.markAuthExpired("已手动清除 Google 登录状态，请点击「重新登录」弹出网页重新授权")
+    this.markAuthExpired("Google Web sign-in cleared; please sign in again")
     return { ok: true, cdpCleared, auth: this.getSnapshot() }
   }
 
@@ -283,8 +294,8 @@ export class AuthLoginManager {
           availableModels: [],
           lastCheckedAt: now,
           reason: res.stderr.trim()
-            ? `无法检测登录状态（${res.stderr.trim().slice(0, 140)}），请点击「弹出网页登录」`
-            : "无法连接 gwm / 专用 Chrome，点击「弹出网页登录」将自动拉起浏览器",
+            ? `Unable to check sign-in status (${res.stderr.trim().slice(0, 140)})`
+            : "Dedicated Chrome is offline; sign in via Web Login to launch it",
         }
         this._emit()
         return this.getSnapshot()
@@ -299,7 +310,7 @@ export class AuthLoginManager {
           authenticated: false,
           availableModels: [],
           lastCheckedAt: now,
-          reason: "专用 Chrome 尚未启动或 CDP 不可达，点击「弹出网页登录」将自动拉起浏览器并打开登录页",
+          reason: "Dedicated Chrome is not running; sign in via Web Login to launch it",
         }
         this._emit()
         return this.getSnapshot()
@@ -319,8 +330,8 @@ export class AuthLoginManager {
           availableModels: models,
           lastCheckedAt: now,
           reason: models.length
-            ? `已登录 Google 账号（可用模型：${models.join(", ")}）`
-            : "已登录 Google 账号",
+            ? `Signed in to Google (${models.join(", ")})`
+            : "Signed in to Google",
         }
       } else {
         const wasAuthed = this._everAuthenticated
@@ -330,8 +341,8 @@ export class AuthLoginManager {
           availableModels: [],
           lastCheckedAt: now,
           reason: wasAuthed
-            ? "Google 登录态已失效，请再次点击「弹出网页登录」重新授权"
-            : "尚未登录 Google 账号，请点击「弹出网页登录」输入账号密码",
+            ? "Google Web sign-in has expired; please sign in again"
+            : "Not signed in to Google yet; sign in via Web Login",
         }
       }
       this._emit()
@@ -389,11 +400,12 @@ export class AuthLoginManager {
     } catch (err) {
       return {
         ok: false,
-        error: `无法启动 gwm login (${this.gwmBin}): ${err?.message || err}`,
+        error: `Failed to start gwm login (${this.gwmBin}): ${err?.message || err}`,
         auth: this.getSnapshot(),
       }
     }
 
+    this._cancelRequested = false
     this._loginChild = child
     this._loginMeta = {
       url: null,
@@ -428,7 +440,7 @@ export class AuthLoginManager {
       } catch {}
       finishReady({
         ok: false,
-        error: `等待网页登录链接超时${stderrBuf.trim() ? `: ${stderrBuf.trim().slice(-240)}` : ""}`,
+        error: `Timed out waiting for Web Login URL${stderrBuf.trim() ? `: ${stderrBuf.trim().slice(-240)}` : ""}`,
         auth: this.getSnapshot(),
       })
     }, bootTimeoutMs)
@@ -477,8 +489,8 @@ export class AuthLoginManager {
             availableModels: models,
             lastCheckedAt: now,
             reason: models.length
-              ? `Google 账号登录成功（可用模型：${models.join(", ")}）`
-              : "Google 账号登录成功",
+              ? `Signed in to Google (${models.join(", ")})`
+              : "Signed in to Google",
           }
           this._emit()
           finishReady({
@@ -492,7 +504,14 @@ export class AuthLoginManager {
           return
         }
 
-        // If user clicked "关闭链接" manually (or login process exited without verified authenticated=true),
+        if (this._cancelRequested) {
+          this._cancelRequested = false
+          finishReady({ ok: false, error: "Sign-in cancelled", auth: this.getSnapshot() })
+          resolveDone(this.getSnapshot())
+          return
+        }
+
+        // If user clicked "Close Link" manually (or login process exited without verified authenticated=true),
         // immediately probe live Chrome auth state so the UI reflects truth accurately.
         if (!spawnErr && !this._stopped) {
           const probed = await this.probeAuthNow({ force: true }).catch(() => this.getSnapshot())
@@ -510,7 +529,7 @@ export class AuthLoginManager {
         }
 
         const errMsg = spawnErr
-          ? `启动 gwm login 失败: ${spawnErr.message || spawnErr}`
+          ? `Failed to start gwm login: ${spawnErr.message || spawnErr}`
           : stderrBuf.trim().slice(-240) || `gwm login exited with code ${code}`
         this._state = {
           status: this._everAuthenticated ? "expired" : "unauthenticated",
@@ -543,6 +562,7 @@ export class AuthLoginManager {
     if (!child || child.exitCode !== null) {
       return this.getSnapshot()
     }
+    this._cancelRequested = true
     try {
       child.kill("SIGTERM")
     } catch {}

@@ -907,7 +907,7 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
 </head>
 <body>
   <div class="bar">
-    <span class="title">gwm 临时登录</span>
+    <span id="titleEl" class="title">gwm 临时登录</span>
     <span id="status" class="status">正在连接 Chrome…</span>
     <input id="pasteInput" type="text" placeholder="输入或粘贴文字后按回车">
     <button id="closeBtn" type="button">关闭链接</button>
@@ -919,13 +919,50 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
   </div>
   <script>
     const TOKEN = "{token}";
+    const IS_ZH = /^zh/i.test((navigator.language || "").trim());
+    const I18N = IS_ZH ? {{
+      docTitle: "gwm 临时登录 — Gemini Web",
+      title: "gwm 临时登录",
+      connecting: "正在连接 Chrome…",
+      placeholder: "输入或粘贴文字后按回车",
+      close: "关闭链接",
+      closed: "已关闭",
+      connected: (w, h, r) => `已连接 Chrome (${{w}}×${{h}}) · 剩余 ${{r}}`,
+      countdownBtn: (s) => `关闭链接 (${{s}}s)`,
+      countdownMsg: (s) => `已检测到登录成功，将在 ${{s}}s 后自动关闭`,
+      authedMsg: "登录成功！临时链接已关闭。",
+      closedMsg: "临时登录链接已关闭。",
+      connClosed: "连接已关闭",
+      connErr: "连接错误",
+    }} : {{
+      docTitle: "gwm Web Login — Gemini Web",
+      title: "gwm Web Login",
+      connecting: "Connecting to Chrome…",
+      placeholder: "Type or paste text and press Enter",
+      close: "Close Link",
+      closed: "Closed",
+      connected: (w, h, r) => `Connected to Chrome (${{w}}×${{h}}) · ${{r}} left`,
+      countdownBtn: (s) => `Close Link (${{s}}s)`,
+      countdownMsg: (s) => `Signed in — auto-closing in ${{s}}s`,
+      authedMsg: "Signed in! Temporary login link closed.",
+      closedMsg: "Temporary login link closed.",
+      connClosed: "Connection closed",
+      connErr: "Connection error",
+    }};
+    document.documentElement.lang = IS_ZH ? "zh-CN" : "en";
+    document.title = I18N.docTitle;
     let rem = {timeout_sec};
     const stage = document.getElementById("stage");
     const canvas = document.getElementById("screen");
     const ctx = canvas.getContext("2d");
+    const titleEl = document.getElementById("titleEl");
     const statusEl = document.getElementById("status");
     const pasteInput = document.getElementById("pasteInput");
     const closeBtn = document.getElementById("closeBtn");
+    titleEl.textContent = I18N.title;
+    statusEl.textContent = I18N.connecting;
+    pasteInput.placeholder = I18N.placeholder;
+    closeBtn.textContent = I18N.close;
     // Exact CSS viewport dimensions expected by CDP Input.dispatchMouseEvent (distinct from HiDPI screenshot pixels).
     let cssW = 1280, cssH = 900;
     let imgW = 1280, imgH = 900;
@@ -948,24 +985,24 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
     const updateStatus = () => {{
       if (closeCountdown !== null) return;
       if (!statusEl.classList.contains("ok") && !statusEl.classList.contains("err")) {{
-        statusEl.textContent = `已连接 Chrome (${{Math.round(cssW)}}×${{Math.round(cssH)}}) · 剩余 ${{fmt(rem)}}`;
+        statusEl.textContent = I18N.connected(Math.round(cssW), Math.round(cssH), fmt(rem));
       }}
     }};
     const startCloseCountdown = (secs) => {{
       closeCountdown = Math.max(1, Math.round(secs || 10));
       closeBtn.className = "counting";
-      closeBtn.textContent = `关闭链接 (${{closeCountdown}}s)`;
+      closeBtn.textContent = I18N.countdownBtn(closeCountdown);
       statusEl.className = "status ok";
-      statusEl.textContent = `已检测到登录成功，将在 ${{closeCountdown}}s 后自动关闭`;
+      statusEl.textContent = I18N.countdownMsg(closeCountdown);
       if (closeTimer) clearInterval(closeTimer);
       closeTimer = setInterval(() => {{
         if (closeCountdown > 1) {{
           closeCountdown -= 1;
-          closeBtn.textContent = `关闭链接 (${{closeCountdown}}s)`;
-          statusEl.textContent = `已检测到登录成功，将在 ${{closeCountdown}}s 后自动关闭`;
+          closeBtn.textContent = I18N.countdownBtn(closeCountdown);
+          statusEl.textContent = I18N.countdownMsg(closeCountdown);
         }} else {{
           clearInterval(closeTimer);
-          closeBtn.textContent = "关闭链接 (0s)";
+          closeBtn.textContent = I18N.countdownBtn(0);
         }}
       }}, 1000);
     }};
@@ -1018,28 +1055,28 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
         clearInterval(timer);
         if (closeTimer) clearInterval(closeTimer);
         closeBtn.disabled = true;
-        closeBtn.textContent = "已关闭";
+        closeBtn.textContent = I18N.closed;
         statusEl.className = "status ok";
-        statusEl.textContent = msg.message || "登录成功！临时链接已关闭。";
+        statusEl.textContent = IS_ZH ? (msg.message || I18N.authedMsg) : I18N.authedMsg;
       }} else if (msg.type === "closed") {{
         clearInterval(timer);
         if (closeTimer) clearInterval(closeTimer);
         closeBtn.disabled = true;
-        closeBtn.textContent = "已关闭";
+        closeBtn.textContent = I18N.closed;
         statusEl.className = "status err";
-        statusEl.textContent = msg.message || "临时登录链接已关闭。";
+        statusEl.textContent = IS_ZH ? (msg.message || I18N.closedMsg) : I18N.closedMsg;
       }} else if (msg.type === "error") {{
         statusEl.className = "status err";
-        statusEl.textContent = msg.message || "连接错误";
+        statusEl.textContent = msg.message || I18N.connErr;
       }}
     }};
     ws.onclose = () => {{
       clearInterval(timer);
       if (closeTimer) clearInterval(closeTimer);
       closeBtn.disabled = true;
-      closeBtn.textContent = "已关闭";
+      closeBtn.textContent = I18N.closed;
       if (!statusEl.classList.contains("ok") && !statusEl.classList.contains("err")) {{
-        statusEl.textContent = "连接已关闭";
+        statusEl.textContent = I18N.connClosed;
       }}
     }};
 
