@@ -1,7 +1,15 @@
 import { spawn } from "node:child_process"
+import crypto from "node:crypto"
 import { findGwmBinary } from "./constants.mjs"
 
-const LOGIN_URL_RE = /(https?:\/\/[^\s"'<>]+\/login\/[0-9a-fA-F]{24,})/
+const LOGIN_URL_RE = /(https?:\/\/[^\s"'<>]+\/login\/([0-9a-fA-F]{24,128}))/
+
+function timingSafeTokenEqual(a, b) {
+  const ba = Buffer.from(String(a || ""), "utf8")
+  const bb = Buffer.from(String(b || ""), "utf8")
+  if (ba.length === 0 || ba.length !== bb.length) return false
+  return crypto.timingSafeEqual(ba, bb)
+}
 
 function parseJsonLoose(text) {
   const s = String(text || "").trim()
@@ -31,6 +39,7 @@ export class AuthLoginManager {
     getState,
     runtimeDir = null,
     loginLeasePath = null,
+    getLocalPort = null,
     isBusy = () => false,
     onChange = null,
     disableBackgroundWatch = false,
@@ -39,9 +48,11 @@ export class AuthLoginManager {
     this.getState = getState
     this.runtimeDir = runtimeDir
     this.loginLeasePath = loginLeasePath
+    this.getLocalPort = getLocalPort
     this.isBusy = isBusy
     this.onChange = onChange
     this.disableBackgroundWatch = disableBackgroundWatch
+    this._publicServiceBase = null
 
     this._everAuthenticated = false
     this._state = {
@@ -79,11 +90,104 @@ export class AuthLoginManager {
     return env
   }
 
+  setPublicServiceBase(rawUrl) {
+    const s = String(rawUrl || "").trim()
+    if (!s) return
+    try {
+      const u = new URL(s)
+      if (u.protocol !== "http:" && u.protocol !== "https:") return
+      let p = u.pathname || "/"
+      if (!p.endsWith("/")) p = p.replace(/[^/]*$/, "")
+      this._publicServiceBase = `${u.origin}${p}`
+    } catch {}
+  }
+
+  _resolvePublicLoginUrl(meta) {
+    if (!meta) return null
+    if (meta.tunnel && meta.directUrl) return meta.directUrl
+    if (meta.token) {
+      if (this._publicServiceBase) {
+        return `${this._publicServiceBase}login/${meta.token}`
+      }
+      const localPort = typeof this.getLocalPort === "function" ? Number(this.getLocalPort()) : 0
+      if (Number.isInteger(localPort) && localPort > 0) {
+        return `http://127.0.0.1:${localPort}/login/${meta.token}`
+      }
+    }
+    return meta.directUrl || meta.url || null
+  }
+
+  getActiveLoginUpstream(token) {
+    if (!this._loginChild || this._loginChild.exitCode !== null) return null
+    const meta = this._loginMeta
+    if (!meta || !meta.token || !meta.upstreamOrigin) return null
+    if (!timingSafeTokenEqual(meta.token, token)) return null
+    return {
+      token: meta.token,
+      upstreamOrigin: meta.upstreamOrigin,
+      upstreamPort: meta.upstreamPort,
+    }
+  }
+
+  async _isCdpReachable(cdpUrl) {
+    if (!cdpUrl) return false
+    try {
+      const res = await fetch(`${String(cdpUrl).replace(/\/+$/, "")}/json/version`, {
+        signal: AbortSignal.timeout(1200),
+      })
+      return res.ok
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Ensure a persistent dedicated Chrome is running via `gwm up` before `gwm login`,
+   * so Chrome stays alive with the new Google session after the login page closes.
+   */
+  async _ensurePersistentChromeUp(cdpUrl, env) {
+    if (!cdpUrl) return false
+    if (await this._isCdpReachable(cdpUrl)) return true
+    await new Promise((resolve) => {
+      let settled = false
+      const done = () => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        resolve()
+      }
+      let child
+      try {
+        child = spawn(this.gwmBin, ["up", "--cdp-url", cdpUrl], {
+          env,
+          stdio: ["ignore", "ignore", "ignore"],
+        })
+      } catch {
+        done()
+        return
+      }
+      const timer = setTimeout(() => {
+        try {
+          child.kill("SIGTERM")
+        } catch {}
+        done()
+      }, 15_000)
+      child.once("error", done)
+      child.once("exit", done)
+    })
+    for (let i = 0; i < 10; i++) {
+      if (await this._isCdpReachable(cdpUrl)) return true
+      await new Promise((r) => setTimeout(r, 300))
+    }
+    return false
+  }
+
   getSnapshot() {
     const active = Boolean(this._loginChild && this._loginChild.exitCode === null)
     const status = active ? "logging_in" : this._state.status
     const needsLogin =
       !active && (status === "unauthenticated" || status === "expired" || status === "browser_offline")
+    const publicUrl = active ? this._resolvePublicLoginUrl(this._loginMeta) : null
     return {
       status,
       authenticated: this._state.authenticated,
@@ -95,7 +199,9 @@ export class AuthLoginManager {
       needsLogin,
       login: {
         active,
-        url: active ? (this._loginMeta?.url || null) : null,
+        url: publicUrl,
+        directUrl: active ? (this._loginMeta?.directUrl || null) : null,
+        proxyPath: active && this._loginMeta?.token ? `/login/${this._loginMeta.token}` : null,
         tunnel: active ? Boolean(this._loginMeta?.tunnel) : false,
         startedAt: active ? (this._loginMeta?.startedAt || null) : null,
         expiresInSec: active ? Number(this._loginMeta?.expiresInSec || 900) : 0,
@@ -285,7 +391,7 @@ export class AuthLoginManager {
     force = false,
     tunnel = false,
     timeoutSec = 900,
-    webHost = process.env.GWM_LOGIN_WEB_HOST || "127.0.0.1",
+    webHost = "127.0.0.1",
   } = {}) {
     if (this._stopped) {
       return { ok: false, error: "AuthLoginManager stopped", auth: this.getSnapshot() }
@@ -295,24 +401,34 @@ export class AuthLoginManager {
         ok: true,
         alreadyRunning: true,
         alreadyAuthenticated: false,
-        url: this._loginMeta?.url || null,
+        url: this._resolvePublicLoginUrl(this._loginMeta),
+        directUrl: this._loginMeta?.directUrl || null,
+        proxyPath: this._loginMeta?.token ? `/login/${this._loginMeta.token}` : null,
         auth: this.getSnapshot(),
       }
     }
 
     const st = this.getState?.() || {}
+    const env = this._buildEnv()
+    // Launch a persistent Chrome via `gwm up` if CDP is offline so Chrome stays alive after login closes.
+    if (st.cdpUrl) {
+      await this._ensurePersistentChromeUp(st.cdpUrl, env).catch(() => {})
+    }
+
     const effectiveForce = Boolean(
       force ||
         this._state.status === "unauthenticated" ||
         this._state.status === "expired" ||
         this._state.status === "browser_offline",
     )
-    const args = ["login", "--web", "--web-host", webHost, "--timeout-sec", String(timeoutSec)]
+    // Bind `gwm login --web` on loopback 127.0.0.1 by default; server.mjs reverse-proxies /login/<token>
+    // & /ws/<token> over the Magpie same-port subpath so zero extra firewall ports need to be opened.
+    const effectiveWebHost = tunnel ? "127.0.0.1" : (webHost || "127.0.0.1")
+    const args = ["login", "--web", "--web-host", effectiveWebHost, "--timeout-sec", String(timeoutSec)]
     if (st.cdpUrl) args.push("--cdp-url", st.cdpUrl)
     if (effectiveForce) args.push("--force")
     if (tunnel) args.push("--tunnel")
 
-    const env = this._buildEnv()
     let child
     try {
       child = spawn(this.gwmBin, args, {
@@ -330,6 +446,10 @@ export class AuthLoginManager {
     this._loginChild = child
     this._loginMeta = {
       url: null,
+      directUrl: null,
+      token: null,
+      upstreamOrigin: null,
+      upstreamPort: null,
       tunnel: Boolean(tunnel),
       startedAt: new Date().toISOString(),
       expiresInSec: Number(timeoutSec) || 900,
@@ -374,16 +494,33 @@ export class AuthLoginManager {
     child.stderr?.on("data", (chunk) => {
       stderrBuf += chunk.toString("utf8")
       if (stderrBuf.length > 32_768) stderrBuf = stderrBuf.slice(-32_768)
-      if (!this._loginMeta?.url) {
+      if (!this._loginMeta?.directUrl) {
         const m = LOGIN_URL_RE.exec(stderrBuf)
         if (m) {
-          this._loginMeta.url = m[1]
+          const directUrl = m[1]
+          const token = m[2]
+          let upstreamOrigin = null
+          let upstreamPort = null
+          try {
+            const parsedUrl = new URL(directUrl)
+            if (parsedUrl.hostname === "127.0.0.1" || parsedUrl.hostname === "localhost") {
+              upstreamOrigin = `http://127.0.0.1:${parsedUrl.port}`
+              upstreamPort = Number(parsedUrl.port)
+            }
+          } catch {}
+          this._loginMeta.directUrl = directUrl
+          this._loginMeta.token = token
+          this._loginMeta.upstreamOrigin = upstreamOrigin
+          this._loginMeta.upstreamPort = upstreamPort
+          this._loginMeta.url = this._resolvePublicLoginUrl(this._loginMeta)
           this._emit()
           finishReady({
             ok: true,
             alreadyRunning: false,
             alreadyAuthenticated: false,
-            url: m[1],
+            url: this._loginMeta.url,
+            directUrl,
+            proxyPath: `/login/${token}`,
             auth: this.getSnapshot(),
           })
         }

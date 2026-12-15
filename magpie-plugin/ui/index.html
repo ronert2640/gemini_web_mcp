@@ -83,6 +83,10 @@
   button.danger { background: var(--err); border-color: transparent; color: #fff; }
   label.check { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); cursor: pointer; }
   pre { margin: 8px 0 0; padding: 10px; border-radius: 8px; background: var(--bg); font: 11.5px/1.4 var(--mono); overflow: auto; max-height: 220px; }
+  .login-frame-wrap { margin-top: 10px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: #0b0d12; }
+  .login-frame-wrap[hidden] { display: none; }
+  .login-frame { width: 100%; height: 640px; border: 0; display: block; background: #0b0d12; }
+  .copy-ok { color: var(--ok); font-size: 12px; font-weight: 500; }
 </style>
 </head>
 <body>
@@ -108,8 +112,19 @@
       </div>
 
       <div id="loginLinkBox" class="alert info" hidden>
-        <span>网页登录窗口已就绪（如浏览器拦截弹窗，请手动点开）：<a id="loginLinkAnchor" href="#" target="_blank" rel="noopener">打开登录页</a></span>
-        <button id="cancelLoginBtn" type="button">取消本次登录</button>
+        <div style="min-width:0; flex:1 1 260px;">
+          <div>网页登录已就绪（复用当前端口，无需额外开放防火墙端口）：</div>
+          <a id="loginLinkAnchor" href="#" target="_blank" rel="noopener">打开登录页</a>
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap; align-items:center;">
+          <button id="copyLoginUrlBtn" type="button">复制登录链接</button>
+          <button id="toggleInlineBtn" type="button">收起内嵌窗口</button>
+          <button id="cancelLoginBtn" type="button">取消本次登录</button>
+        </div>
+      </div>
+
+      <div id="loginFrameWrap" class="login-frame-wrap" hidden>
+        <iframe id="loginFrame" class="login-frame" title="GWM Google Web Login"></iframe>
       </div>
 
       <div class="row">
@@ -141,6 +156,18 @@
       <div class="row">
         <button id="rotateKeyBtn" type="button">Rotate API Key</button>
       </div>
+    </div>
+
+    <div class="card">
+      <div class="auth-head">
+        <h2 style="margin:0;">一键复用 MCP（Antigravity / Claude Code / Codex）</h2>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <span id="copyMcpMsg" class="copy-ok"></span>
+          <button id="copyMcpBtn" type="button">复制 MCP JSON</button>
+        </div>
+      </div>
+      <div class="sub" style="margin-top:6px;">同一登录态与内置 Rust 二进制可同时供 Magpie 与 MCP 客户端跨进程共享（flock 多槽位防冲突）：</div>
+      <pre id="mcpSnippet">Loading…</pre>
     </div>
 
     <div class="card">
@@ -176,15 +203,47 @@
 
     let fastPollTimer = null;
     let lastAuthStatus = "unknown";
+    let currentLoginUrl = "";
+    let inlineCollapsed = false;
+    let currentMcpJson = "";
+
+    function currentBaseDir() {
+      return location.href.endsWith("/") ? location.href : location.href.replace(/[^/]*$/, "");
+    }
+
+    async function copyTextSafe(text) {
+      if (!text) return false;
+      try {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(text);
+          return true;
+        }
+      } catch {}
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        return Boolean(ok);
+      } catch {
+        return false;
+      }
+    }
 
     async function uiFetch(path, opts = {}) {
       const rel = String(path || "").replace(/^\/+/, "");
-      const targetUrl = new URL(rel, location.href.endsWith("/") ? location.href : location.href.replace(/[^/]*$/, "")).href;
+      const baseDir = currentBaseDir();
+      const targetUrl = new URL(rel, baseDir).href;
       const res = await fetch(targetUrl, {
         ...opts,
         headers: {
           "Content-Type": "application/json",
           "X-UI-Token": UI_TOKEN,
+          "X-GWM-Service-Base": baseDir,
           ...(opts.headers || {}),
         },
       });
@@ -264,13 +323,29 @@
         switchBtn.hidden = true;
       }
 
-      if (auth.login && auth.login.active && auth.login.url) {
-        linkA.href = auth.login.url;
-        linkA.textContent = auth.login.url;
+      const frameWrap = document.getElementById("loginFrameWrap");
+      const frame = document.getElementById("loginFrame");
+      const toggleBtn = document.getElementById("toggleInlineBtn");
+      if (auth.login && auth.login.active && (auth.login.proxyPath || auth.login.url)) {
+        const resolvedUrl = (!auth.login.tunnel && auth.login.proxyPath)
+          ? new URL(String(auth.login.proxyPath).replace(/^\/+/, ""), currentBaseDir()).href
+          : auth.login.url;
+        linkA.href = resolvedUrl;
+        linkA.textContent = resolvedUrl;
         linkBox.hidden = false;
+        if (currentLoginUrl !== resolvedUrl) {
+          currentLoginUrl = resolvedUrl;
+          inlineCollapsed = false;
+          frame.src = resolvedUrl;
+        }
+        frameWrap.hidden = inlineCollapsed;
+        toggleBtn.textContent = inlineCollapsed ? "展开内嵌窗口" : "收起内嵌窗口";
         ensureFastPoll(true);
       } else {
+        currentLoginUrl = "";
         linkBox.hidden = true;
+        frameWrap.hidden = true;
+        if (frame.getAttribute("src")) frame.removeAttribute("src");
         ensureFastPoll(false);
       }
     }
@@ -295,17 +370,24 @@
         ? "正在拉起专用 Chrome 与一次性临时隧道，请稍候…"
         : "正在拉起网页登录窗口，请稍候…";
       try {
-        const reqBody = { force: Boolean(force), tunnel, timeoutSec: 900 };
-        if (location.hostname && !["127.0.0.1", "localhost", "::1", "[::1]"].includes(location.hostname)) {
-          reqBody.webHost = location.hostname;
-        }
+        const reqBody = {
+          force: Boolean(force),
+          tunnel,
+          timeoutSec: 900,
+          serviceBase: currentBaseDir(),
+        };
         const out = await uiFetch("/api/ui/login", {
           method: "POST",
           body: JSON.stringify(reqBody),
         });
         if (out.auth) renderAuth(out.auth);
-        if (out.ok && out.url) {
-          window.open(out.url, "gwm_web_login", "width=1100,height=800,noopener");
+        if (out.ok && (out.proxyPath || out.url)) {
+          const openUrl = (!tunnel && out.proxyPath)
+            ? new URL(String(out.proxyPath).replace(/^\/+/, ""), currentBaseDir()).href
+            : out.url;
+          try {
+            window.open(openUrl, "gwm_web_login", "width=1100,height=800,noopener");
+          } catch {}
         } else if (!out.ok) {
           const alertBox = document.getElementById("authAlert");
           const alertText = document.getElementById("authAlertText");
@@ -331,6 +413,20 @@
       document.getElementById("anthropicUrl").textContent = data.gateway.anthropicBaseUrl;
       document.getElementById("geminiUrl").textContent = data.gateway.geminiBaseUrl;
       document.getElementById("apiKey").textContent = data.gateway.apiKeyMasked;
+
+      if (data.mcp && data.mcp.command) {
+        const mcpObj = {
+          mcpServers: {
+            "gemini-web": {
+              command: data.mcp.command,
+              args: data.mcp.args || ["mcp"],
+              env: { GWM_CDP_URL: data.mcp.cdpUrl || data.settings.cdpUrl },
+            },
+          },
+        };
+        currentMcpJson = JSON.stringify(mcpObj, null, 2);
+        document.getElementById("mcpSnippet").textContent = currentMcpJson;
+      }
 
       renderAuth(data.auth);
 
@@ -374,6 +470,23 @@
     document.getElementById("refreshBtn").onclick = loadStatus;
     document.getElementById("webLoginBtn").onclick = () => triggerWebLogin(false);
     document.getElementById("switchAccountBtn").onclick = () => triggerWebLogin(true);
+    document.getElementById("copyLoginUrlBtn").onclick = async () => {
+      const btn = document.getElementById("copyLoginUrlBtn");
+      const ok = await copyTextSafe(currentLoginUrl || document.getElementById("loginLinkAnchor").href);
+      btn.textContent = ok ? "已复制链接 ✓" : "复制失败，请手动选中";
+      setTimeout(() => { btn.textContent = "复制登录链接"; }, 2000);
+    };
+    document.getElementById("toggleInlineBtn").onclick = () => {
+      inlineCollapsed = !inlineCollapsed;
+      document.getElementById("loginFrameWrap").hidden = inlineCollapsed;
+      document.getElementById("toggleInlineBtn").textContent = inlineCollapsed ? "展开内嵌窗口" : "收起内嵌窗口";
+    };
+    document.getElementById("copyMcpBtn").onclick = async () => {
+      const msg = document.getElementById("copyMcpMsg");
+      const ok = await copyTextSafe(currentMcpJson);
+      msg.textContent = ok ? "已复制到剪贴板 ✓" : "请手动复制下方 JSON";
+      setTimeout(() => { msg.textContent = ""; }, 2200);
+    };
     document.getElementById("cancelLoginBtn").onclick = async () => {
       const out = await uiFetch("/api/ui/login/cancel", { method: "POST", body: "{}" });
       if (out.auth) renderAuth(out.auth);

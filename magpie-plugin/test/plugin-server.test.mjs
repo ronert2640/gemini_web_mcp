@@ -284,6 +284,33 @@ test("Web Login button, Magpie OAuth auto-binding, and live auth expiry monitori
   const argvLog = path.join(tmp, "argv.log")
   fs.writeFileSync(stateFile, "unauthenticated")
 
+  // Real loopback mock login server (HTTP + raw WS upgrade) to verify same-port HTTP/WS proxy
+  const mockLoginToken = "a".repeat(48)
+  const mockLoginServer = http.createServer((req, res) => {
+    if (req.url === `/login/${mockLoginToken}`) {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" })
+      res.end(
+        `<!doctype html><script>const TOKEN="${mockLoginToken}";const proto="ws:";const ws = new WebSocket(\`\${proto}//\${location.host}/ws/\${TOKEN}\`);</script><button>关闭链接</button>`,
+      )
+      return
+    }
+    res.writeHead(404)
+    res.end("not found")
+  })
+  mockLoginServer.on("upgrade", (req, socket) => {
+    if (req.url !== `/ws/${mockLoginToken}`) {
+      socket.write("HTTP/1.1 404 Not Found\r\n\r\n")
+      socket.destroy()
+      return
+    }
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: mock-accept\r\n\r\nPING_FROM_UPSTREAM",
+    )
+    socket.end()
+  })
+  await new Promise((r) => mockLoginServer.listen(0, "127.0.0.1", r))
+  const mockLoginPort = mockLoginServer.address().port
+
   const fakeGwm = path.join(tmp, "fake-gwm")
   fs.writeFileSync(
     fakeGwm,
@@ -293,6 +320,10 @@ const args = process.argv.slice(2);
 const stateFile = ${JSON.stringify(stateFile)};
 const finishFile = ${JSON.stringify(finishFile)};
 fs.appendFileSync(${JSON.stringify(argvLog)}, JSON.stringify(args) + "\\n");
+if (args[0] === "up") {
+  process.stdout.write(JSON.stringify({ ok: true }) + "\\n");
+  process.exit(0);
+}
 if (args[0] === "doctor") {
   const st = fs.readFileSync(stateFile, "utf8").trim();
   const authed = st === "authenticated" || st === "authenticated_hydrating";
@@ -316,8 +347,8 @@ if (args[0] === "doctor") {
   process.exit(authed && hasEditor ? 0 : 1);
 }
 if (args[0] === "login") {
-  const token = "a".repeat(48);
-  process.stderr.write("gwm login:\\n  http://127.0.0.1:41234/login/" + token + "\\n");
+  const token = ${JSON.stringify(mockLoginToken)};
+  process.stderr.write("gwm login:\\n  http://127.0.0.1:${mockLoginPort}/login/" + token + "\\n");
   const timer = setInterval(() => {
     if (fs.existsSync(finishFile)) {
       clearInterval(timer);
@@ -363,6 +394,7 @@ if (args[0] === "login") {
 
   const svc = await startServer({
     port: 0,
+    cdpPort: 29998,
     dataDir,
     gwmBin: fakeGwm,
     upstreamUrl: mockUrl,
@@ -371,13 +403,25 @@ if (args[0] === "login") {
   const base = `http://127.0.0.1:${svc.port}`
 
   try {
-    // 1. Console HTML & panel HTML contain Web Login button and expiry warning markers
+    // 1. Console HTML & panel HTML contain Web Login, copy link, inline iframe, MCP config, and expiry markers
     const uiHtml = await (await fetch(`${base}/`)).text()
     const uiToken = JSON.parse(uiHtml.match(/const UI_TOKEN = ("[^"]+");/)[1])
     assert.ok(uiHtml.includes('id="webLoginBtn"') && uiHtml.includes("弹出网页登录"))
     assert.ok(uiHtml.includes('id="checkAuthBtn"') && uiHtml.includes("重新弹出网页登录"))
+    assert.ok(uiHtml.includes('id="copyLoginUrlBtn"') && uiHtml.includes('id="loginFrame"'))
+    assert.ok(uiHtml.includes('id="copyMcpBtn"') && uiHtml.includes('id="mcpSnippet"'))
     const panelHtml = fs.readFileSync(new URL("../panel/index.html", import.meta.url), "utf8")
     assert.ok(panelHtml.includes("登录已失效") && panelHtml.includes("autologin=1"))
+
+    // 1b. /api/ui/status returns bundled MCP config and caches Magpie same-port service base
+    const magpieBase = "http://magpie.example:3430/_magpie/plugin/test123/_magpie/service/"
+    const statusRes = await (
+      await fetch(`${base}/api/ui/status`, {
+        headers: { "X-UI-Token": uiToken, "X-GWM-Service-Base": magpieBase },
+      })
+    ).json()
+    assert.equal(statusRes.mcp.command, fakeGwm)
+    assert.deepEqual(statusRes.mcp.args, ["mcp"])
 
     // 2. Initial auth probe detects unauthenticated state
     const check1 = await (
@@ -390,18 +434,54 @@ if (args[0] === "login") {
     assert.equal(check1.auth.status, "unauthenticated")
     assert.equal(check1.auth.needsLogin, true)
 
-    // 3. Clicking "弹出网页登录" returns popup URL and enters logging_in state
+    // 3. Clicking "弹出网页登录" returns Magpie same-port subpath URL (no extra open ports!) and proxies HTTP + WS
     const loginRes = await (
       await fetch(`${base}/api/ui/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-UI-Token": uiToken },
-        body: JSON.stringify({ force: false }),
+        body: JSON.stringify({ force: false, serviceBase: magpieBase }),
       })
     ).json()
     assert.equal(loginRes.ok, true)
-    assert.match(loginRes.url, /^http:\/\/127\.0\.0\.1:41234\/login\/a{48}$/)
+    assert.equal(loginRes.url, `${magpieBase}login/${mockLoginToken}`)
+    assert.equal(loginRes.proxyPath, `/login/${mockLoginToken}`)
     assert.equal(loginRes.auth.status, "logging_in")
     assert.equal(loginRes.auth.login.active, true)
+
+    // 3b. Same-port HTTP /login/<token> proxies HTML with relative ../ws/ URL; wrong token gets 404
+    const proxiedLoginHtml = await (await fetch(`${base}/login/${mockLoginToken}`)).text()
+    assert.ok(proxiedLoginHtml.includes("关闭链接"))
+    assert.ok(proxiedLoginHtml.includes('../ws/'), "proxied login page must rewrite WS URL to relative ../ws/")
+    assert.equal((await fetch(`${base}/login/${"b".repeat(48)}`)).status, 404)
+
+    // 3c. Same-port WebSocket UPGRADE /ws/<token> forwards bidirectionally; wrong token gets 404
+    const wsOk = await new Promise((resolve, reject) => {
+      const sock = net.connect(svc.port, "127.0.0.1")
+      let buf = ""
+      sock.on("connect", () => {
+        sock.write(
+          `GET /ws/${mockLoginToken} HTTP/1.1\r\nHost: 127.0.0.1:${svc.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+        )
+      })
+      sock.on("data", (d) => { buf += d.toString("utf8") })
+      sock.on("end", () => resolve(buf))
+      sock.on("error", reject)
+    })
+    assert.ok(wsOk.includes("101 Switching Protocols") && wsOk.includes("PING_FROM_UPSTREAM"))
+
+    const wsBad = await new Promise((resolve, reject) => {
+      const sock = net.connect(svc.port, "127.0.0.1")
+      let buf = ""
+      sock.on("connect", () => {
+        sock.write(
+          `GET /ws/${"b".repeat(48)} HTTP/1.1\r\nHost: 127.0.0.1:${svc.port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+        )
+      })
+      sock.on("data", (d) => { buf += d.toString("utf8") })
+      sock.on("end", () => resolve(buf))
+      sock.on("error", reject)
+    })
+    assert.ok(wsBad.startsWith("HTTP/1.1 404"))
 
     // 4. User finishes Google sign-in and closes popup -> auth transitions to authenticated
     fs.writeFileSync(finishFile, "done")
@@ -447,27 +527,29 @@ if (args[0] === "login") {
     assert.equal(oauthMethod.type, "oauth")
     const authFlow = await oauthMethod.authorize()
     assert.equal(authFlow.method, "auto")
-    assert.match(authFlow.url, /^http:\/\/127\.0\.0\.1:41234\/login\/a{48}$/)
+    assert.match(authFlow.url, /\/login\/a{48}$/)
     fs.writeFileSync(finishFile, "done")
     const cbRes = await authFlow.callback()
     assert.deepEqual(cbRes, { type: "success", key: "local" })
 
-    // Regression: both `gwm doctor` and `gwm login` receive explicit `--cdp-url`
-    // (overriding any ~/.config/gwm/gateway.env), and clicking login while already
-    // known unauthenticated/expired passes `--force` for instant popup startup.
+    // Regression: both `gwm doctor` and `gwm login` receive explicit `--cdp-url`,
+    // `gwm up` runs automatically when CDP is offline, and known unauthenticated passes `--force`.
     const recordedArgvs = fs
       .readFileSync(argvLog, "utf8")
       .trim()
       .split("\n")
       .map((line) => JSON.parse(line))
+    const upCalls = recordedArgvs.filter((a) => a[0] === "up")
     const doctorCalls = recordedArgvs.filter((a) => a[0] === "doctor")
     const loginCalls = recordedArgvs.filter((a) => a[0] === "login")
+    assert.ok(upCalls.length >= 1 && upCalls.every((a) => a.includes("--cdp-url")), "must auto-run `gwm up` when CDP offline")
     assert.ok(doctorCalls.length >= 1 && doctorCalls.every((a) => a.includes("--cdp-url")))
     assert.ok(loginCalls.length >= 2 && loginCalls.every((a) => a.includes("--cdp-url")))
     assert.ok(loginCalls[0].includes("--force"), "known unauthenticated state must pass --force for instant popup")
   } finally {
     await svc.stop()
     await new Promise((r) => mockGw.close(r))
+    await new Promise((r) => mockLoginServer.close(r))
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })

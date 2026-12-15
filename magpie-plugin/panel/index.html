@@ -71,7 +71,8 @@
       sub.className = "sub";
       btn.className = "btn";
       try {
-        const res = await fetch(base + "/health", { cache: "no-store" });
+        const sb = base.includes("/_magpie/plugin/") ? ("?serviceBase=" + encodeURIComponent(base + "/")) : "";
+        const res = await fetch(base + "/health" + sb, { cache: "no-store" });
         if (!res.ok) throw new Error("HTTP " + res.status);
         const data = await res.json();
         if (!data || data.service !== "gwm-magpie-plugin") {
