@@ -492,11 +492,14 @@ export async function startServer({
     const lowerOrigin = origin ? String(origin).toLowerCase() : ""
     const hasValidUiToken = isUiApi && checkUiAuth(req)
     const isLocalOrigin = Boolean(origin && /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(lowerOrigin))
+    const isUiPreflight =
+      req.method === "OPTIONS" && isUiApi && (origin === "null" || isLocalOrigin || ownOrigins(actualPort).has(lowerOrigin))
 
     if (origin) {
       const allowed =
         ownOrigins(actualPort).has(lowerOrigin) ||
         hasValidUiToken ||
+        isUiPreflight ||
         (isHealth && (isLocalOrigin || origin === "null")) ||
         (Boolean(loginPageMatch) && (isLocalOrigin || origin === "null"))
       if (!allowed) {
@@ -506,8 +509,8 @@ export async function startServer({
 
     const cors = corsHeaders(req, {
       port: actualPort,
-      allowNullOrigin: isHealth,
-      allowOrigin: (isHealth && isLocalOrigin) || hasValidUiToken,
+      allowNullOrigin: isHealth || isUiPreflight,
+      allowOrigin: (isHealth && isLocalOrigin) || hasValidUiToken || isUiPreflight,
     })
 
     if (req.method === "OPTIONS") {

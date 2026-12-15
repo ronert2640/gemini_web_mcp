@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>GWM Gemini Web Console</title>
+<title>GWM Gemini Web 控制台</title>
 <style>
   :root {
     color-scheme: light;
@@ -39,13 +39,14 @@
     --ok: #34d399; --warn: #fbbf24; --err: #f87171; --info: #60a5fa;
   }
   * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.5 var(--font); }
-  .wrap { max-width: 920px; margin: 0 auto; padding: 24px 20px 64px; display: flex; flex-direction: column; gap: 16px; }
-  .head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.55 var(--font); }
+  .wrap { max-width: 900px; margin: 0 auto; padding: 22px 18px 56px; display: flex; flex-direction: column; gap: 14px; }
+  .head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
   .title { font-size: 17px; font-weight: 600; }
-  .sub { font: 12px/1.4 var(--mono); color: var(--muted); }
-  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
-  .card h2 { margin: 0 0 10px; font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
+  .sub { font-size: 12px; color: var(--muted); }
+  .mono { font-family: var(--mono); font-size: 12px; word-break: break-all; }
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 15px 16px; }
+  .card h2 { margin: 0 0 8px; font-size: 14px; font-weight: 600; color: var(--text); }
   .auth-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
   .alert {
     margin-top: 10px; padding: 10px 12px; border-radius: 9px; font-size: 12.5px;
@@ -59,21 +60,20 @@
   .alert a { color: inherit; font-weight: 600; text-decoration: underline; word-break: break-all; }
   .pills { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
   .pill { font: 11px/1.3 var(--mono); padding: 3px 8px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
-  .slot { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: flex; align-items: center; justify-content: space-between; font-family: var(--mono); font-size: 12px; }
-  .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(115px, 1fr)); gap: 8px; }
+  .slot { border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; display: flex; align-items: center; justify-content: space-between; font-size: 12px; }
+  .badge { font-size: 11.5px; padding: 2px 9px; border-radius: 999px; font-weight: 600; }
   .badge.ok { background: var(--ok-soft); color: var(--ok); }
   .badge.warn { background: var(--warn-soft); color: var(--warn); }
   .badge.err { background: var(--err-soft); color: var(--err); }
   .badge.info { background: var(--info-soft); color: var(--info); }
-  .kv { display: grid; grid-template-columns: 160px 1fr; gap: 6px 12px; align-items: center; font-size: 12.5px; }
-  .mono { font-family: var(--mono); font-size: 12px; word-break: break-all; }
+  .kv { display: grid; grid-template-columns: 140px 1fr; gap: 8px 12px; align-items: center; font-size: 12.5px; }
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
   input, select, textarea {
     background: var(--bg); color: var(--text); border: 1px solid var(--border);
     border-radius: 8px; padding: 6px 9px; font: inherit;
   }
-  textarea { width: 100%; min-height: 68px; font-family: var(--mono); font-size: 12px; }
+  textarea { width: 100%; min-height: 64px; font-family: var(--mono); font-size: 12px; }
   button {
     border: 1px solid var(--border); border-radius: 8px; padding: 7px 13px;
     background: var(--surface); color: var(--text); font: 500 12.5px/1.2 var(--font); cursor: pointer;
@@ -82,19 +82,27 @@
   button.primary { background: var(--accent); border-color: transparent; color: #fff; }
   button.danger { background: var(--err); border-color: transparent; color: #fff; }
   label.check { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); cursor: pointer; }
-  pre { margin: 8px 0 0; padding: 10px; border-radius: 8px; background: var(--bg); font: 11.5px/1.4 var(--mono); overflow: auto; max-height: 220px; }
+  pre { margin: 8px 0 0; padding: 10px; border-radius: 8px; background: var(--bg); font: 11.5px/1.45 var(--mono); overflow: auto; max-height: 220px; }
   .login-frame-wrap { margin-top: 10px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: #0b0d12; }
   .login-frame-wrap[hidden] { display: none; }
   .login-frame { width: 100%; height: 640px; border: 0; display: block; background: #0b0d12; }
   .copy-ok { color: var(--ok); font-size: 12px; font-weight: 500; }
+  details.advanced { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px 16px; }
+  details.advanced summary { cursor: pointer; font-weight: 600; font-size: 13px; color: var(--muted); list-style: none; display: flex; justify-content: space-between; align-items: center; }
+  details.advanced summary::-webkit-details-marker { display: none; }
+  details.advanced[open] summary { margin-bottom: 14px; color: var(--text); }
+  .sec-block { padding-top: 12px; margin-top: 12px; border-top: 1px solid var(--border); }
+  .sec-block:first-of-type { padding-top: 0; margin-top: 0; border-top: none; }
+  .sec-title { font-size: 13px; font-weight: 600; margin: 0 0 8px; }
+  .hint { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
 </style>
 </head>
 <body>
   <div class="wrap">
     <div class="head">
       <div>
-        <div class="title">GWM Gemini Web Console</div>
-        <div id="meta" class="sub">Loading…</div>
+        <div class="title">GWM Gemini Web 控制台</div>
+        <div id="meta" class="sub">正在连接本地插件服务…</div>
       </div>
       <button id="refreshBtn" type="button">刷新状态</button>
     </div>
@@ -124,38 +132,29 @@
       </div>
 
       <div id="loginFrameWrap" class="login-frame-wrap" hidden>
-        <iframe id="loginFrame" class="login-frame" title="GWM Google Web Login"></iframe>
+        <iframe id="loginFrame" class="login-frame" title="GWM Google 网页登录"></iframe>
       </div>
 
       <div class="row">
         <button id="webLoginBtn" class="primary" type="button">弹出网页登录</button>
         <button id="switchAccountBtn" type="button" hidden>切换 Google 账号</button>
         <button id="checkAuthBtn" type="button">立即检测登录状态</button>
-        <label class="check" title="无桌面远端服务器勾选此项，通过临时 Cloudflare 隧道生成公网一次性登录链接">
-          <input id="tunnelOpt" type="checkbox"> 远端无桌面模式 (--tunnel)
+        <label class="check" title="无桌面远端服务器勾选此项，通过临时隧道生成可手机扫码的公网一次性链接">
+          <input id="tunnelOpt" type="checkbox"> 远端无桌面模式（临时公网链接）
         </label>
       </div>
       <div id="authCheckedAt" class="sub" style="margin-top:6px;"></div>
     </div>
 
     <div class="card">
-      <h2>Cooperative Slot Pool (GW-MCP-03 Read-Only Probe)</h2>
-      <div id="poolSummary" class="sub" style="margin-bottom: 10px;">—</div>
-      <div id="slotGrid" class="grid"></div>
-    </div>
-
-    <div class="card">
-      <h2>Loopback Gateway Endpoints</h2>
-      <div class="kv">
-        <span>OpenAI Base URL</span><span id="openaiUrl" class="mono">—</span>
-        <span>Raw Passthrough</span><span id="rawUrl" class="mono">—</span>
-        <span>Anthropic Base URL</span><span id="anthropicUrl" class="mono">—</span>
-        <span>Gemini Base URL</span><span id="geminiUrl" class="mono">—</span>
-        <span>API Key</span><span id="apiKey" class="mono">—</span>
+      <h2>快速对话测试</h2>
+      <div class="sub">登录完成后，可在此直接发一句话验证是否能正常收到 Gemini 回复。</div>
+      <div class="row" style="margin-bottom:8px;">
+        <select id="testModel"></select>
+        <button id="runTestBtn" class="primary" type="button">发送测试</button>
       </div>
-      <div class="row">
-        <button id="rotateKeyBtn" type="button">Rotate API Key</button>
-      </div>
+      <textarea id="testPrompt">请只回复：OK</textarea>
+      <pre id="testOut" hidden></pre>
     </div>
 
     <div class="card">
@@ -163,38 +162,58 @@
         <h2 style="margin:0;">一键复用 MCP（Antigravity / Claude Code / Codex）</h2>
         <div style="display:flex; gap:8px; align-items:center;">
           <span id="copyMcpMsg" class="copy-ok"></span>
-          <button id="copyMcpBtn" type="button">复制 MCP JSON</button>
+          <button id="copyMcpBtn" type="button">复制 MCP 配置</button>
         </div>
       </div>
-      <div class="sub" style="margin-top:6px;">同一登录态与内置 Rust 二进制可同时供 Magpie 与 MCP 客户端跨进程共享（flock 多槽位防冲突）：</div>
-      <pre id="mcpSnippet">Loading…</pre>
+      <div class="sub" style="margin-top:4px;">同一 Google 登录态可同时给 Magpie 和外部 MCP 客户端共享使用，多进程自动排队防冲突。</div>
+      <pre id="mcpSnippet">加载中…</pre>
     </div>
 
-    <div class="card">
-      <h2>Settings</h2>
-      <div class="kv">
-        <label for="cdpUrl">CDP URL</label><input id="cdpUrl" type="text">
-        <label for="slots">Slots (1–12)</label><input id="slots" type="number" min="1" max="12">
-        <label for="defaultMode">Default Mode</label>
-        <select id="defaultMode"><option value="task">task</option><option value="chat">chat</option></select>
-        <label for="paceSec">Pace (sec)</label><input id="paceSec" type="number" min="0" max="120" step="0.5">
-        <label for="toolBridge">Tool Bridge</label><input id="toolBridge" type="checkbox">
-      </div>
-      <div class="row">
-        <button id="saveBtn" class="primary" type="button">Save Settings</button>
-        <span id="saveMsg" class="sub"></span>
-      </div>
-    </div>
+    <details class="advanced">
+      <summary>
+        <span>高级设置与本地调试信息（一般无需修改）</span>
+        <span class="sub">点击展开 ▾</span>
+      </summary>
 
-    <div class="card">
-      <h2>Quick Prompt Test</h2>
-      <div class="row" style="margin-top:0; margin-bottom:8px;">
-        <select id="testModel"></select>
-        <button id="runTestBtn" class="primary" type="button">Send Test</button>
+      <div class="sec-block">
+        <div class="sec-title">浏览器槽位池状态</div>
+        <div id="poolSummary" class="sub" style="margin-bottom: 8px;">—</div>
+        <div id="slotGrid" class="grid"></div>
       </div>
-      <textarea id="testPrompt">Reply with exactly: OK</textarea>
-      <pre id="testOut" hidden></pre>
-    </div>
+
+      <div class="sec-block">
+        <div class="sec-title">高级参数设置</div>
+        <div class="kv">
+          <label for="cdpUrl">Chrome 调试地址</label><input id="cdpUrl" type="text" placeholder="http://127.0.0.1:29229">
+          <label for="slots">并发槽位数（1–12）</label><input id="slots" type="number" min="1" max="12">
+          <label for="defaultMode">默认执行模式</label>
+          <select id="defaultMode">
+            <option value="task">原生任务模式（推荐）</option>
+            <option value="chat">临时对话模式</option>
+          </select>
+          <label for="paceSec">请求最小间隔（秒）</label><input id="paceSec" type="number" min="0" max="120" step="0.5">
+          <label for="toolBridge">实验性工具调用桥接</label><input id="toolBridge" type="checkbox">
+        </div>
+        <div class="row">
+          <button id="saveBtn" class="primary" type="button">保存设置</button>
+          <span id="saveMsg" class="sub"></span>
+        </div>
+      </div>
+
+      <div class="sec-block">
+        <div class="sec-title">本机直连地址（不经 Magpie 时使用）</div>
+        <div class="kv">
+          <span>OpenAI 接口地址</span><span id="openaiUrl" class="mono">—</span>
+          <span>无损透传地址</span><span id="rawUrl" class="mono">—</span>
+          <span>Anthropic 接口地址</span><span id="anthropicUrl" class="mono">—</span>
+          <span>Gemini 原生地址</span><span id="geminiUrl" class="mono">—</span>
+          <span>本机访问密钥</span><span id="apiKey" class="mono">—</span>
+        </div>
+        <div class="row">
+          <button id="rotateKeyBtn" type="button">重置本机密钥</button>
+        </div>
+      </div>
+    </details>
   </div>
   <script>
     const UI_TOKEN = __GWM_UI_TOKEN__;
@@ -266,7 +285,7 @@
       lastAuthStatus = auth.status || "unknown";
       reason.textContent = auth.reason || "";
       checkedAt.textContent = auth.lastCheckedAt
-        ? ("最近检测时间: " + new Date(auth.lastCheckedAt).toLocaleString())
+        ? ("最近检测时间：" + new Date(auth.lastCheckedAt).toLocaleString())
         : "";
 
       modelsBox.textContent = "";
@@ -287,7 +306,7 @@
         badge.className = "badge err";
         badge.textContent = "登录已失效";
         alertBox.className = "alert err";
-        alertText.textContent = "登录状态已失效，请再次点击「弹出网页登录」输入 Google 账号密码重新授权。";
+        alertText.textContent = "登录状态已失效，请再次点击「重新弹出网页登录」输入 Google 账号密码重新授权。";
         alertBox.hidden = false;
         loginBtn.hidden = false;
         loginBtn.className = "danger";
@@ -299,14 +318,14 @@
         alertBox.hidden = true;
         loginBtn.hidden = false;
         loginBtn.className = "primary";
-        loginBtn.textContent = "重新打开登录弹窗";
+        loginBtn.textContent = "重新打开登录窗口";
         switchBtn.hidden = true;
       } else if (auth.status === "unauthenticated" || auth.status === "browser_offline") {
         badge.className = "badge warn";
-        badge.textContent = auth.status === "browser_offline" ? "Chrome 未启动" : "尚未登录";
+        badge.textContent = auth.status === "browser_offline" ? "浏览器未启动" : "尚未登录";
         alertBox.className = "alert warn";
         alertText.textContent = auth.status === "browser_offline"
-          ? "点击「弹出网页登录」将自动拉起专用 Chrome 并打开 Google 登录页面。"
+          ? "点击「弹出网页登录」将自动在后台启动专用 Chrome 并打开 Google 登录画面。"
           : "尚未登录 Google 账号，请点击「弹出网页登录」输入账号密码完成授权。";
         alertBox.hidden = false;
         loginBtn.hidden = false;
@@ -367,7 +386,7 @@
       loginBtn.disabled = true;
       switchBtn.disabled = true;
       reason.textContent = tunnel
-        ? "正在拉起专用 Chrome 与一次性临时隧道，请稍候…"
+        ? "正在拉起专用 Chrome 与临时公网隧道，请稍候…"
         : "正在拉起网页登录窗口，请稍候…";
       try {
         const reqBody = {
@@ -396,7 +415,7 @@
           alertBox.hidden = false;
         }
       } catch (err) {
-        reason.textContent = "启动网页登录失败: " + (err && err.message ? err.message : err);
+        reason.textContent = "启动网页登录失败：" + (err && err.message ? err.message : err);
       } finally {
         loginBtn.disabled = false;
         switchBtn.disabled = false;
@@ -404,66 +423,71 @@
     }
 
     async function loadStatus() {
-      const data = await uiFetch("/api/ui/status");
-      if (!data.ok) return;
-      document.getElementById("meta").textContent =
-        `${data.providerId} v${data.version} · port ${data.gateway.port} · honest usage: null`;
-      document.getElementById("openaiUrl").textContent = data.gateway.openaiBaseUrl;
-      document.getElementById("rawUrl").textContent = data.gateway.rawBaseUrl;
-      document.getElementById("anthropicUrl").textContent = data.gateway.anthropicBaseUrl;
-      document.getElementById("geminiUrl").textContent = data.gateway.geminiBaseUrl;
-      document.getElementById("apiKey").textContent = data.gateway.apiKeyMasked;
+      try {
+        const data = await uiFetch("/api/ui/status");
+        if (!data.ok) return;
+        document.getElementById("meta").textContent =
+          `插件版本 v${data.version} · 本机端口 ${data.gateway.port} · 零 Cookie 抽取（真实 Chrome）`;
+        document.getElementById("openaiUrl").textContent = data.gateway.openaiBaseUrl;
+        document.getElementById("rawUrl").textContent = data.gateway.rawBaseUrl;
+        document.getElementById("anthropicUrl").textContent = data.gateway.anthropicBaseUrl;
+        document.getElementById("geminiUrl").textContent = data.gateway.geminiBaseUrl;
+        document.getElementById("apiKey").textContent = data.gateway.apiKeyMasked;
 
-      if (data.mcp && data.mcp.command) {
-        const mcpObj = {
-          mcpServers: {
-            "gemini-web": {
-              command: data.mcp.command,
-              args: data.mcp.args || ["mcp"],
-              env: { GWM_CDP_URL: data.mcp.cdpUrl || data.settings.cdpUrl },
+        if (data.mcp && data.mcp.command) {
+          const mcpObj = {
+            mcpServers: {
+              "gemini-web": {
+                command: data.mcp.command,
+                args: data.mcp.args || ["mcp"],
+                env: { GWM_CDP_URL: data.mcp.cdpUrl || data.settings.cdpUrl },
+              },
             },
-          },
-        };
-        currentMcpJson = JSON.stringify(mcpObj, null, 2);
-        document.getElementById("mcpSnippet").textContent = currentMcpJson;
-      }
-
-      renderAuth(data.auth);
-
-      const p = data.pool;
-      document.getElementById("poolSummary").textContent =
-        `CDP: ${p.cdpReachable ? (p.browser || "connected") : ("offline: " + (p.cdpError || "unreachable"))} · ` +
-        `Free slots: ${p.freeSlots}/${p.totalSlots}` +
-        (p.loginLeaseActive ? " · LOGIN LEASE ACTIVE" : "");
-      const grid = document.getElementById("slotGrid");
-      grid.textContent = "";
-      for (const s of p.slots || []) {
-        const div = document.createElement("div");
-        div.className = "slot";
-        const label = document.createElement("span");
-        label.textContent = `slot-${s.slot}`;
-        const badge = document.createElement("span");
-        badge.className = `badge ${s.busy ? "warn" : "ok"}`;
-        badge.textContent = s.busy ? "busy" : "free";
-        div.appendChild(label);
-        div.appendChild(badge);
-        grid.appendChild(div);
-      }
-
-      if (document.activeElement?.id !== "cdpUrl") document.getElementById("cdpUrl").value = data.settings.cdpUrl;
-      if (document.activeElement?.id !== "slots") document.getElementById("slots").value = data.settings.slots;
-      if (document.activeElement?.id !== "defaultMode") document.getElementById("defaultMode").value = data.settings.defaultMode;
-      if (document.activeElement?.id !== "paceSec") document.getElementById("paceSec").value = data.settings.paceSec;
-      document.getElementById("toolBridge").checked = Boolean(data.settings.toolBridge);
-
-      const sel = document.getElementById("testModel");
-      if (!sel.options.length) {
-        for (const m of data.models || []) {
-          const opt = document.createElement("option");
-          opt.value = m.id;
-          opt.textContent = m.id;
-          sel.appendChild(opt);
+          };
+          currentMcpJson = JSON.stringify(mcpObj, null, 2);
+          document.getElementById("mcpSnippet").textContent = currentMcpJson;
         }
+
+        renderAuth(data.auth);
+
+        const p = data.pool;
+        document.getElementById("poolSummary").textContent =
+          `浏览器连接：${p.cdpReachable ? ("在线（" + (p.browser || "Chrome") + "）") : ("未连接")} · ` +
+          `空闲槽位：${p.freeSlots}/${p.totalSlots}` +
+          (p.loginLeaseActive ? " · 正在登录中" : "");
+        const grid = document.getElementById("slotGrid");
+        grid.textContent = "";
+        for (const s of p.slots || []) {
+          const div = document.createElement("div");
+          div.className = "slot";
+          const label = document.createElement("span");
+          label.textContent = `槽位 ${s.slot}`;
+          const badge = document.createElement("span");
+          badge.className = `badge ${s.busy ? "warn" : "ok"}`;
+          badge.textContent = s.busy ? "忙碌" : "空闲";
+          div.appendChild(label);
+          div.appendChild(badge);
+          grid.appendChild(div);
+        }
+
+        if (document.activeElement?.id !== "cdpUrl") document.getElementById("cdpUrl").value = data.settings.cdpUrl;
+        if (document.activeElement?.id !== "slots") document.getElementById("slots").value = data.settings.slots;
+        if (document.activeElement?.id !== "defaultMode") document.getElementById("defaultMode").value = data.settings.defaultMode;
+        if (document.activeElement?.id !== "paceSec") document.getElementById("paceSec").value = data.settings.paceSec;
+        document.getElementById("toolBridge").checked = Boolean(data.settings.toolBridge);
+
+        const sel = document.getElementById("testModel");
+        if (!sel.options.length) {
+          for (const m of data.models || []) {
+            const opt = document.createElement("option");
+            opt.value = m.id;
+            opt.textContent = m.name ? `${m.name} (${m.id})` : m.id;
+            sel.appendChild(opt);
+          }
+        }
+      } catch (err) {
+        document.getElementById("meta").textContent =
+          "连接控制台接口失败：" + (err && err.message ? err.message : err);
       }
     }
 
@@ -484,7 +508,7 @@
     document.getElementById("copyMcpBtn").onclick = async () => {
       const msg = document.getElementById("copyMcpMsg");
       const ok = await copyTextSafe(currentMcpJson);
-      msg.textContent = ok ? "已复制到剪贴板 ✓" : "请手动复制下方 JSON";
+      msg.textContent = ok ? "已复制到剪贴板 ✓" : "请手动复制下方配置";
       setTimeout(() => { msg.textContent = ""; }, 2200);
     };
     document.getElementById("cancelLoginBtn").onclick = async () => {
@@ -518,13 +542,13 @@
           toolBridge: document.getElementById("toolBridge").checked,
         }),
       });
-      document.getElementById("saveMsg").textContent = out.ok ? "Saved" : (out.error || "Failed");
+      document.getElementById("saveMsg").textContent = out.ok ? "已保存 ✓" : (out.error || "保存失败");
       await loadStatus();
     };
     document.getElementById("runTestBtn").onclick = async () => {
       const outEl = document.getElementById("testOut");
       outEl.hidden = false;
-      outEl.textContent = "Running…";
+      outEl.textContent = "正在向 Gemini 发送请求，请稍候…";
       const out = await uiFetch("/api/ui/test", {
         method: "POST",
         body: JSON.stringify({

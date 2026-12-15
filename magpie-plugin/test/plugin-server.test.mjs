@@ -128,6 +128,21 @@ test("Thin server.mjs proxies API/SSE/health to upstream Rust gwm gateway with H
     assert.equal(homeRes.headers.get("x-frame-options"), "SAMEORIGIN")
     assert.equal(homeRes.headers.get("content-security-policy"), "frame-ancestors 'self'")
 
+    // Regression: Magpie sandboxed iframe (`CSP: sandbox allow-scripts`) sends Origin: null
+    // CORS preflight OPTIONS without X-UI-Token before GET/POST /api/ui/*; must return 204 + ACAO: null
+    // while GET/POST without X-UI-Token still fails closed with 403.
+    const preflightUi = await fetch(`${base}/api/ui/status`, {
+      method: "OPTIONS",
+      headers: {
+        Origin: "null",
+        "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "content-type, x-ui-token, x-gwm-service-base",
+      },
+    })
+    assert.equal(preflightUi.status, 204)
+    assert.equal(preflightUi.headers.get("access-control-allow-origin"), "null")
+    assert.ok((preflightUi.headers.get("access-control-allow-headers") || "").includes("X-UI-Token"))
+
     const nullOriginUi = await fetch(`${base}/api/ui/status`, {
       headers: { Origin: "null" },
     })
