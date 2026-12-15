@@ -389,6 +389,7 @@ if (args[0] === "login") {
     assert.ok(uiHtml.includes('id="webLoginBtn"') && uiHtml.includes("弹出网页登录"))
     assert.ok(uiHtml.includes('id="checkAuthBtn"') && uiHtml.includes("重新弹出网页登录"))
     const panelHtml = fs.readFileSync(new URL("../panel/index.html", import.meta.url), "utf8")
+    assert.ok(panelHtml.includes('_magpie/bridge.js'), "panel must load _magpie/bridge.js for Magpie hello handshake")
     assert.ok(panelHtml.includes("登录已失效") && panelHtml.includes("重新授权"))
 
     // 2. Initial auth probe detects unauthenticated state
