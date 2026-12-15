@@ -8,6 +8,7 @@ const V1_ENDPOINT_RE = /^\/(chat\/completions|responses|messages|models)(?:$|[/?
 
 let localServerPromise = null
 let localServerPort = null
+let lastSyncedKey = ""
 
 export function parseAuthConfig(rawKey) {
   if (rawKey && typeof rawKey === "object") {
@@ -121,6 +122,7 @@ export async function stopLocalService() {
   const pending = localServerPromise
   localServerPromise = null
   localServerPort = null
+  lastSyncedKey = ""
   const svc = await pending?.catch(() => null)
   try {
     await svc?.stop?.()
@@ -145,19 +147,29 @@ export async function ensureLocalService(port, serviceOpts = {}) {
       }
     } else {
       if (existing.store) {
-        const cur = existing.store.get()
-        const patch = {}
-        const desiredCdp = serviceOpts.cdpPort ? `http://127.0.0.1:${Number(serviceOpts.cdpPort)}` : null
-        if (desiredCdp && cur.cdpUrl !== desiredCdp) patch.cdpUrl = desiredCdp
-        if (serviceOpts.slots !== undefined && cur.slots !== Number(serviceOpts.slots)) patch.slots = Number(serviceOpts.slots)
-        if (serviceOpts.paceSec !== undefined && cur.paceSec !== Number(serviceOpts.paceSec)) patch.paceSec = Number(serviceOpts.paceSec)
-        if ((serviceOpts.defaultMode === "chat" || serviceOpts.defaultMode === "task") && cur.defaultMode !== serviceOpts.defaultMode) {
-          patch.defaultMode = serviceOpts.defaultMode
+        const nextKey = JSON.stringify({
+          cdpPort: serviceOpts.cdpPort ?? null,
+          slots: serviceOpts.slots ?? null,
+          paceSec: serviceOpts.paceSec ?? null,
+          defaultMode: serviceOpts.defaultMode ?? null,
+          toolBridge: serviceOpts.toolBridge ?? null,
+        })
+        if (nextKey !== lastSyncedKey) {
+          lastSyncedKey = nextKey
+          const cur = existing.store.get()
+          const patch = {}
+          const desiredCdp = serviceOpts.cdpPort ? `http://127.0.0.1:${Number(serviceOpts.cdpPort)}` : null
+          if (desiredCdp && cur.cdpUrl !== desiredCdp) patch.cdpUrl = desiredCdp
+          if (serviceOpts.slots !== undefined && cur.slots !== Number(serviceOpts.slots)) patch.slots = Number(serviceOpts.slots)
+          if (serviceOpts.paceSec !== undefined && cur.paceSec !== Number(serviceOpts.paceSec)) patch.paceSec = Number(serviceOpts.paceSec)
+          if ((serviceOpts.defaultMode === "chat" || serviceOpts.defaultMode === "task") && cur.defaultMode !== serviceOpts.defaultMode) {
+            patch.defaultMode = serviceOpts.defaultMode
+          }
+          if (typeof serviceOpts.toolBridge === "boolean" && cur.toolBridge !== serviceOpts.toolBridge) {
+            patch.toolBridge = serviceOpts.toolBridge
+          }
+          if (Object.keys(patch).length > 0) existing.store.update(patch)
         }
-        if (typeof serviceOpts.toolBridge === "boolean" && cur.toolBridge !== serviceOpts.toolBridge) {
-          patch.toolBridge = serviceOpts.toolBridge
-        }
-        if (Object.keys(patch).length > 0) existing.store.update(patch)
       }
       return existing
     }
@@ -169,6 +181,13 @@ export async function ensureLocalService(port, serviceOpts = {}) {
         return { port, reused: true, listening: true, stop: async () => {} }
       }
       const m = await import(pathToFileURL(SERVER_PATH).href)
+      lastSyncedKey = JSON.stringify({
+        cdpPort: serviceOpts.cdpPort ?? null,
+        slots: serviceOpts.slots ?? null,
+        paceSec: serviceOpts.paceSec ?? null,
+        defaultMode: serviceOpts.defaultMode ?? null,
+        toolBridge: serviceOpts.toolBridge ?? null,
+      })
       const svc = await m.startServer({
         port,
         slots: serviceOpts.slots,

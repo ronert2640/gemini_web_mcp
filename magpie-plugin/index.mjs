@@ -57,17 +57,43 @@ function isLocalProxyEnabled(magpie, pluginOptions) {
   return getBoolOption(magpie, pluginOptions, "local_proxy", Boolean(fallback))
 }
 
+function envDefaultCdpPort() {
+  const fromPort = Number(process.env.GWM_CDP_PORT)
+  if (Number.isInteger(fromPort) && fromPort >= 1 && fromPort <= 65535) return fromPort
+  const fromUrl = String(process.env.GWM_CDP_URL || "").trim()
+  if (fromUrl) {
+    try {
+      const p = Number(new URL(fromUrl).port)
+      if (Number.isInteger(p) && p >= 1 && p <= 65535) return p
+    } catch {}
+  }
+  return DEFAULT_CDP_PORT
+}
+
 function watchLocalService(magpie, pluginOptions) {
   if (pluginOptions?.disableWatch) return
   let seenOn = false
   const tick = async () => {
     const wanted = isLocalProxyEnabled(magpie, pluginOptions)
     const port = getNumberOption(magpie, pluginOptions, "port", DEFAULT_LOCAL_PORT, { min: 1, max: 65535, integer: true })
-    const slots = getNumberOption(magpie, pluginOptions, "slots", DEFAULT_SLOTS, { min: 1, max: MAX_SLOTS, integer: true })
-    const cdpPort = getNumberOption(magpie, pluginOptions, "cdp_port", DEFAULT_CDP_PORT, { min: 1, max: 65535, integer: true })
-    const paceSec = getNumberOption(magpie, pluginOptions, "pace_sec", DEFAULT_PACE_SEC, { min: 0, max: 120 })
-    const defaultMode = String(getOption(magpie, pluginOptions, "default_mode", DEFAULT_MODE)) === "chat" ? "chat" : "task"
-    const toolBridge = getBoolOption(magpie, pluginOptions, "tool_bridge", DEFAULT_TOOL_BRIDGE)
+    const hasExplicitCdp = getOption(magpie, pluginOptions, "cdp_port", undefined) !== undefined
+    const cdpPort = hasExplicitCdp
+      ? getNumberOption(magpie, pluginOptions, "cdp_port", envDefaultCdpPort(), { min: 1, max: 65535, integer: true })
+      : undefined
+    const hasExplicitSlots = getOption(magpie, pluginOptions, "slots", undefined) !== undefined
+    const slots = hasExplicitSlots
+      ? getNumberOption(magpie, pluginOptions, "slots", DEFAULT_SLOTS, { min: 1, max: MAX_SLOTS, integer: true })
+      : undefined
+    const hasExplicitPace = getOption(magpie, pluginOptions, "pace_sec", undefined) !== undefined
+    const paceSec = hasExplicitPace
+      ? getNumberOption(magpie, pluginOptions, "pace_sec", DEFAULT_PACE_SEC, { min: 0, max: 120 })
+      : undefined
+    const rawMode = getOption(magpie, pluginOptions, "default_mode", undefined)
+    const defaultMode = rawMode !== undefined ? (String(rawMode) === "chat" ? "chat" : "task") : undefined
+    const hasExplicitBridge = getOption(magpie, pluginOptions, "tool_bridge", undefined) !== undefined
+    const toolBridge = hasExplicitBridge
+      ? getBoolOption(magpie, pluginOptions, "tool_bridge", DEFAULT_TOOL_BRIDGE)
+      : undefined
     if (wanted) {
       seenOn = true
       await ensureLocalService(port, {
@@ -127,7 +153,7 @@ export const GwmPlugin = async (input = {}, options = {}) => {
           labels: { zh: "弹出网页登录 Google 账号（推荐）" },
           async authorize() {
             const port = getNumberOption(magpie, options, "port", DEFAULT_LOCAL_PORT, { min: 1, max: 65535, integer: true })
-            const cdpPort = getNumberOption(magpie, options, "cdp_port", DEFAULT_CDP_PORT, { min: 1, max: 65535, integer: true })
+            const cdpPort = getNumberOption(magpie, options, "cdp_port", envDefaultCdpPort(), { min: 1, max: 65535, integer: true })
             const slots = getNumberOption(magpie, options, "slots", DEFAULT_SLOTS, { min: 1, max: MAX_SLOTS, integer: true })
             const paceSec = getNumberOption(magpie, options, "pace_sec", DEFAULT_PACE_SEC, { min: 0, max: 120 })
             const defaultMode = String(getOption(magpie, options, "default_mode", DEFAULT_MODE)) === "chat" ? "chat" : "task"
@@ -266,7 +292,7 @@ export const GwmPlugin = async (input = {}, options = {}) => {
               )
             }
             const port = getNumberOption(magpie, options, "port", DEFAULT_LOCAL_PORT, { min: 1, max: 65535, integer: true })
-            const cdpPort = getNumberOption(magpie, options, "cdp_port", DEFAULT_CDP_PORT, { min: 1, max: 65535, integer: true })
+            const cdpPort = getNumberOption(magpie, options, "cdp_port", envDefaultCdpPort(), { min: 1, max: 65535, integer: true })
             const slots = getNumberOption(magpie, options, "slots", DEFAULT_SLOTS, { min: 1, max: MAX_SLOTS, integer: true })
             const paceSec = getNumberOption(magpie, options, "pace_sec", DEFAULT_PACE_SEC, { min: 0, max: 120 })
             const defaultMode = String(getOption(magpie, options, "default_mode", DEFAULT_MODE)) === "chat" ? "chat" : "task"
