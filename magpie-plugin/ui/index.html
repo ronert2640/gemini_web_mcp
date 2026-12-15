@@ -384,9 +384,16 @@
           const openUrl = (!tunnel && out.proxyPath)
             ? new URL(String(out.proxyPath).replace(/^\/+/, ""), currentBaseDir()).href
             : out.url;
+          let win = null;
           try {
-            window.open(openUrl, "gwm_web_login", "width=1100,height=800,noopener");
+            win = window.open(openUrl, "gwm_web_login", "width=1100,height=800,noopener");
           } catch {}
+          // Magpie's sidebar runs under `CSP: sandbox allow-scripts` (no `allow-popups`), so window.open
+          // returns null. Navigate this pane directly to the same-port login page (zero popup blocker!).
+          if (!win && !tunnel) {
+            location.assign(openUrl + "?return=1");
+            return;
+          }
         } else if (!out.ok) {
           const alertBox = document.getElementById("authAlert");
           const alertText = document.getElementById("authAlertText");
@@ -474,6 +481,18 @@
     document.getElementById("refreshBtn").onclick = loadStatus;
     document.getElementById("webLoginBtn").onclick = () => triggerWebLogin(false);
     document.getElementById("switchAccountBtn").onclick = () => triggerWebLogin(true);
+    document.getElementById("loginLinkAnchor").onclick = (ev) => {
+      const href = currentLoginUrl || document.getElementById("loginLinkAnchor").href;
+      if (!href || href === "#") return;
+      ev.preventDefault();
+      let win = null;
+      try {
+        win = window.open(href, "gwm_web_login", "width=1100,height=800,noopener");
+      } catch {}
+      if (!win) {
+        location.assign(href + (href.includes("?") ? "&" : "?") + "return=1");
+      }
+    };
     document.getElementById("copyLoginUrlBtn").onclick = async () => {
       const btn = document.getElementById("copyLoginUrlBtn");
       const ok = await copyTextSafe(currentLoginUrl || document.getElementById("loginLinkAnchor").href);

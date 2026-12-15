@@ -566,6 +566,10 @@ export async function startServer({
           /const ws = new WebSocket\(`\$\{proto\}\/\/\$\{location\.host\}\/ws\/\$\{TOKEN\}`\);/,
           'const wsUrl = new URL("../ws/" + TOKEN, location.href); wsUrl.protocol = proto; const ws = new WebSocket(wsUrl.href);',
         )
+        // When opened in-place inside Magpie's sidebar Console (which blocks popups via CSP sandbox),
+        // add a "返回控制台" button and auto-return to ../ after login completes or link closes.
+        const returnHelper = `<script>(function(){var inFrame=false;try{inFrame=window.self!==window.top;}catch(e){inFrame=true;}var wantReturn=inFrame||new URLSearchParams(location.search).get("return")==="1";if(!wantReturn)return;var bar=document.querySelector(".bar");var closeBtn=document.getElementById("closeBtn");if(bar){var back=document.createElement("button");back.type="button";back.textContent="← 返回控制台";back.style.cssText="background:#1e293b;color:#e2e8f0;border:1px solid #334155;";back.onclick=function(){location.href="../";};bar.insertBefore(back,bar.firstChild);}if(closeBtn){var obs=new MutationObserver(function(){if(closeBtn.disabled){setTimeout(function(){location.href="../";},1200);}});obs.observe(closeBtn,{attributes:true,attributeFilter:["disabled"]});}})();</script>`
+        html = html.replace("</body>", `${returnHelper}</body>`)
         res.writeHead(200, {
           "Content-Type": "text/html; charset=utf-8",
           "Cache-Control": "no-store",
