@@ -1,5 +1,5 @@
 {
-  "name": "gemini-web-mcp",
+  "name": "@arnoldluo/gemini-web-mcp",
   "version": "2.0.0",
   "description": "Reuse your Google Gemini Web quota directly in Magpie with a lightweight pure-Rust engine and real-Chrome web sign-in (zero cookie extraction, no ban risk).",
   "type": "module",
@@ -49,6 +49,9 @@
     "cdp"
   ],
   "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
   "magpie": {
     "name": "gemini-web-mcp",
     "summary": {

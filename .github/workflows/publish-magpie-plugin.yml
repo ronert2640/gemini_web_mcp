@@ -29,7 +29,7 @@ jobs:
           - os: macos-14
             target: aarch64-apple-darwin
             out_name: gwm-darwin-arm64
-          - os: macos-15-intel
+          - os: macos-14
             target: x86_64-apple-darwin
             out_name: gwm-darwin-x64
     runs-on: ${{ matrix.os }}
@@ -76,8 +76,13 @@ jobs:
           name: gemini-web-mcp-tgz
           path: magpie-plugin/*.tgz
       - name: Publish to npm
-        if: (startsWith(github.ref, 'refs/tags/v') || inputs.publish_npm == 'true') && env.NODE_AUTH_TOKEN != ''
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_npm == 'true'
         working-directory: magpie-plugin
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public
+        run: |
+          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+            echo "::error::NPM_TOKEN repository secret is not configured. Add it in Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+          npm publish --access public

@@ -1,4 +1,4 @@
-# `gemini-web-mcp` — Gemini Web Plugin for Magpie
+# `@arnoldluo/gemini-web-mcp` — `gemini-web-mcp` for Magpie
 
 > **GitHub 源码与文档 / Source & Docs**：[https://github.com/ronert2640/gemini_web_mcp](https://github.com/ronert2640/gemini_web_mcp)
 
@@ -29,7 +29,7 @@
 
 ## 3 步快速上手 / Quick Start
 
-1. **安装插件**：在 Magpie 插件市场搜索并安装 **`gemini-web-mcp`**（内置二进制，零额外依赖）。
+1. **安装插件**：在 Magpie 插件市场搜索或输入 **`@arnoldluo/gemini-web-mcp`** 一键安装（内置二进制，零额外依赖）。
 2. **一键网页登录**：在 Magpie 进入 **Providers（供应商）→ gemini-web-mcp → 登录（Sign in）**，选择第 1 项 **「弹出网页登录 Google 账号（推荐）」**，在弹出的页面中输入 Google 账号密码后关闭页面，Magpie 会自动变为 **已登录（signed in）**。
 3. **选用模型 & 状态管理**：
    - 在 Magpie 中直接选用 `gemini-web-mcp/gemini-4-*` 模型即可对话；

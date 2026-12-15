@@ -7,7 +7,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 
 export const PROVIDER_ID = "gemini-web-mcp"
 export const PROVIDER_NAME = "gemini-web-mcp"
-export const PACKAGE_NAME = "gemini-web-mcp"
+export const PACKAGE_NAME = "@arnoldluo/gemini-web-mcp"
 export const PACKAGE_VERSION = "2.0.0"
 
 export const VIRTUAL_HOST = "gemini-web-mcp.local"
