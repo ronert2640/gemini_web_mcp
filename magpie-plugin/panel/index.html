@@ -41,35 +41,18 @@
       <span id="dot" class="dot"></span>
       <div style="min-width:0;">
         <div class="title">GWM Gemini Web</div>
-        <div id="sub" class="sub">正在检测登录态与槽位池…</div>
+        <div id="sub" class="sub">正在检测 Google 登录状态…</div>
       </div>
     </div>
-    <a id="open" class="btn" href="http://127.0.0.1:14330/" target="_blank" rel="noopener">控制台</a>
   </div>
   <script>
     const params = new URLSearchParams(location.search);
     const port = Number(params.get("port")) || 14330;
-    function resolveServiceBase() {
-      try {
-        const s = window.magpie && window.magpie.service;
-        if (typeof s === "string" && /^(https?:\/\/|\/)/.test(s)) {
-          return new URL(s, location.href).href.replace(/\/+$/, "");
-        }
-      } catch {}
-      try {
-        const m = String(location.pathname || "").match(/^(\/_magpie\/plugin\/[^/]+\/)/);
-        if (m) return new URL(m[1] + "_magpie/service", location.origin).href.replace(/\/+$/, "");
-      } catch {}
-      return "http://127.0.0.1:" + port;
-    }
-    const base = resolveServiceBase();
-    const btn = document.getElementById("open");
-    btn.href = base + "/";
+    const base = "http://127.0.0.1:" + port;
     async function refresh() {
       const dot = document.getElementById("dot");
       const sub = document.getElementById("sub");
       sub.className = "sub";
-      btn.className = "btn";
       try {
         const res = await fetch(base + "/health", { cache: "no-store" });
         if (!res.ok) throw new Error("HTTP " + res.status);
@@ -83,44 +66,29 @@
 
         if (auth.status === "logging_in" || data.loginLeaseActive || data.globalExclusiveLocked) {
           dot.className = "dot warn";
-          sub.textContent = "正在网页登录中… 完成后自动恢复";
-          btn.textContent = "打开登录";
-          btn.href = (auth.login && auth.login.url) ? auth.login.url : (base + "/");
+          sub.textContent = "正在网页登录中… 完成后自动更新状态";
         } else if (auth.status === "expired") {
           dot.className = "dot err";
           sub.className = "sub err";
-          sub.textContent = "登录已失效 · 请再次点击「网页登录」";
-          btn.className = "btn danger";
-          btn.textContent = "重新登录";
-          btn.href = base + "/?autologin=1";
+          sub.textContent = "登录已失效 · 请点击上方「登录」重新授权";
         } else if (auth.status === "unauthenticated" || auth.status === "browser_offline") {
           dot.className = "dot warn";
           sub.textContent = auth.status === "browser_offline"
-            ? "Chrome 未启动 · 点击「网页登录」自动拉起"
-            : "尚未登录 Google · 点击「网页登录」";
-          btn.textContent = "网页登录";
-          btn.href = base + "/?autologin=1";
+            ? "专用 Chrome 未启动 · 请点击上方「登录」"
+            : "尚未登录 Google · 请点击上方「登录」弹出网页授权";
         } else if (auth.authenticated === true && data.cdpReachable) {
           dot.className = "dot ok";
-          sub.textContent = "已登录 · 空闲槽位 " + free + "/" + total + " (:" + data.port + ")";
-          btn.textContent = "控制台";
-          btn.href = base + "/";
+          sub.textContent = "已登录 · 空闲槽位 " + free + "/" + total;
         } else if (data.cdpReachable) {
           dot.className = "dot ok";
-          sub.textContent = "CDP 在线 · 空闲槽位 " + free + "/" + total + " (:" + data.port + ")";
-          btn.textContent = "控制台";
-          btn.href = base + "/";
+          sub.textContent = "Chrome 在线 · 空闲槽位 " + free + "/" + total;
         } else {
           dot.className = "dot warn";
-          sub.textContent = "网关在线 (:" + data.port + ") · 点击「网页登录」启动";
-          btn.textContent = "网页登录";
-          btn.href = base + "/?autologin=1";
+          sub.textContent = "网关就绪 · 请点击上方「登录」";
         }
       } catch {
-        dot.className = "dot";
-        sub.textContent = "本地网关未运行 (:" + port + ")";
-        btn.textContent = "控制台";
-        btn.href = base + "/";
+        dot.className = "dot ok";
+        sub.textContent = "真实 Chrome 桥接 · 零 Cookie 抽取（点击上方「登录」管理账号）";
       }
     }
     refresh();

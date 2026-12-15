@@ -57,20 +57,6 @@
       "zh": "内置单一 Rust 二进制 gwm 的 Gemini Web 供应商插件（打包全平台离线二进制，下载即用）。区别于 magpie-gemini-web（逆向接口与粘贴 Cookie），本插件采用真实 Chrome 手工登录与仅回环 CDP 控制，零 Cookie 抽取、零逆向私有接口；内置一键弹出网页登录、登录状态实时监测与失效提醒、跨进程 flock 多槽位协作、暖标签页池、/raw/ 无损透传、远端 SSH 网关转发及诚实 usage: null。与同类插件共享同一 Google Gemini Web 账号额度池。本地控制台仅监听 127.0.0.1:14330，仅申请 providers:list 权限，不读取任何 Magpie 密钥文件或浏览器 Cookie，仅在独立 0600 数据目录保存配置。"
     },
     "icon": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAChklEQVR42u2ZiVITQRBA+RgURfECD5Tce2cR8b4PwBu8f9YkJJtE8PqItjbJWBTbQ4iZ6Vm386r6A97L1GRnZmpqwoShHAlrcDSswcxgjoU1OB7WYbbanxPVOpys1mGuNw04FTTgdNCAM4M5GzTgXLAN835/FvxtOD+YC34TLvpNuOT1Z9FrwmWvCVe8Vm+W3Bbk3BbkB1NwIyi6EZTicSIoOxFUnAgsp90b22mDY7fBtdswtvh0WIP/VT4ez+6Ab3dGDzG9/BWyIh/EY3Wgah0yRFblQ6sDy1YX2Cx7TH5ogKzLX7W6sHJQBA7yKxVJAC7y1ypdWMUicJK/XvmWDMBJXhqAi/wNLAAn+ZtlJAAn+VtYAE7y0gBc5G+Xd5IBOMnfwQKYkBdQy9/FApj45QXU8pIA9Mt+bwBK+XslJIApeQGl/H0sAPWGtx9K+Qel3WQAk/ICKnlpAKq/OhlU8g+xAKblBRTyj7AAaZAX6JZ/XEQCpEVeoFNeGiAt8gJd8k+K35MBKHf7UVEt/xQLoPMjRxWq5J/JAqg42FAxjjwaQNXBhopx5NcKSACV53ldjLvshfw6FkDHZYZKcZXyG4UfeABdNzn/iqoNb788GkD3NVaa5J9jASju8NIi/wILQHWBmQZ5aQCq21vT8i/zSADKq2vK3R6Tf5X/mQxAfW9vUv41FoD60ULnR84weWkA6hcbU/JvsAAmnqtUHWxGlX+LBTDxVqfqYDOq/GYOCWDyoZJafjP3CwnASH4LC8BJ/h0WgJP8eywAJ3lpAC7yH7AAnOQ/Lv1OBuAk/wkLwEkeDRDDWj6Gg/zngwLEsJaPybL8l8MEiGEtvxc2y34YmdvtJ0z4yx+Y2TdwKAPgiAAAAABJRU5ErkJggg==",
-    "page": {
-      "title": "GWM Gemini Web",
-      "titles": {
-        "en": "GWM Gemini Web Console",
-        "zh": "GWM Gemini Web 控制台"
-      },
-      "file": "page/index.html",
-      "icon": "page/icon.png",
-      "service": {
-        "port": 14330,
-        "option": "port"
-      },
-      "keepAlive": true
-    },
     "panels": [
       {
         "slot": "provider",
@@ -80,17 +66,6 @@
           "zh": "GWM Gemini Web 状态"
         },
         "file": "panel/index.html"
-      }
-    ],
-    "actions": [
-      {
-        "id": "open-console",
-        "menu": "provider",
-        "title": "GWM Gemini Console",
-        "titles": {
-          "en": "Open GWM Gemini Console",
-          "zh": "打开 GWM Gemini 控制台"
-        }
       }
     ],
     "permissions": [

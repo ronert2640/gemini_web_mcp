@@ -40,6 +40,7 @@ test("ESM entrypoints export ONLY GwmPlugin and package.json/UI manifest matches
 
   const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"))
   assert.equal(pkg.name, "gwm-magpie-plugin")
+  assert.equal(pkg.magpie.page, undefined, "must not register a separate sidebar Console page")
   assert.equal(pkg.magpie.options.port, 14330)
   assert.equal(DEFAULT_LOCAL_PORT, 14330)
 
@@ -388,7 +389,7 @@ if (args[0] === "login") {
     assert.ok(uiHtml.includes('id="webLoginBtn"') && uiHtml.includes("弹出网页登录"))
     assert.ok(uiHtml.includes('id="checkAuthBtn"') && uiHtml.includes("重新弹出网页登录"))
     const panelHtml = fs.readFileSync(new URL("../panel/index.html", import.meta.url), "utf8")
-    assert.ok(panelHtml.includes("登录已失效") && panelHtml.includes("autologin=1"))
+    assert.ok(panelHtml.includes("登录已失效") && panelHtml.includes("重新授权"))
 
     // 2. Initial auth probe detects unauthenticated state
     const check1 = await (
