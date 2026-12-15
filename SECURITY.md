@@ -17,7 +17,7 @@
 
 - Authentication is performed interactively by the human operator inside a dedicated Chromium profile (`gwm login`, coordinated via the cooperative login lease at `/run/gemini-console/approved` on Linux or `~/.local/state/gwm/login.lease` on macOS, plus exclusive `alpha-mcp.lock`).
 - Native CDP automation (`rust/src/cdp.rs`) only navigates isolated tabs (`about:blank#gw-mcp-<uuid>` -> `https://gemini.google.com/app`), passively observes top-level document / `StreamGenerate` HTTP 429 and top-level sign-in redirects via `Network.enable` (never inspecting `Cookie` or `Set-Cookie` headers), verifies authentication state from visible DOM indicators, and aborts with `GW_NOT_AUTHENTICATED` if signed out.
-- Health probes (`GET /health`, `GET /healthz`, and the Magpie plugin `gwm-magpie-plugin` on port `14330`) enforce **GW-MCP-03**: they inspect only `GET /json/version` and read-only `/proc/locks` slot lock state — never calling `/json/list`, attaching WebSockets to, or inspecting active task tabs.
+- Health probes (`GET /health`, `GET /healthz`, and the Magpie plugin `gemini-web-mcp` on port `14330`) enforce **GW-MCP-03**: they inspect only `GET /json/version` and read-only `/proc/locks` slot lock state — never calling `/json/list`, attaching WebSockets to, or inspecting active task tabs.
 
 ## 3. Data Retention & Local Storage Hygiene
 

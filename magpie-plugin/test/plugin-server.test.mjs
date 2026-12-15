@@ -59,8 +59,9 @@ test("ESM entrypoints export ONLY GwmPlugin and package.json/UI manifest matches
   assert.equal(new Set(modelNames).size, modelNames.length, "DEFAULT_MODELS must have unique display names")
 
   const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"))
-  assert.equal(pkg.name, "gwm-magpie-plugin")
+  assert.equal(pkg.name, "gemini-web-mcp")
   assert.equal(pkg.magpie.name, "gemini-web-mcp")
+  assert.equal(PROVIDER_ID, "gemini-web-mcp")
   assert.equal(PROVIDER_NAME, "gemini-web-mcp")
   assert.equal(pkg.magpie.page, undefined, "must not register a separate sidebar Console page")
   assert.equal(pkg.magpie.panels, undefined, "must not register a dead CSP-blocked provider panel")

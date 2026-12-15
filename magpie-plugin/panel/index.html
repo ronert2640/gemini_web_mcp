@@ -58,7 +58,7 @@
         const res = await fetch(base + "/health", { cache: "no-store" });
         if (!res.ok) throw new Error("HTTP " + res.status);
         const data = await res.json();
-        if (!data || data.service !== "gwm-magpie-plugin") {
+        if (!data || data.service !== "gemini-web-mcp") {
           throw new Error("Unexpected service");
         }
         const free = Number(data.freeSlots ?? 0);

@@ -74,7 +74,7 @@ flowchart LR
         MCP["gwm mcp 与 gwm agents (gemini_ask, 持久化任务, gemini_delegate)"]
         LOCALCDP["LocalCdpPool (alpha-mcp*.lock + GWM_PACE_FILE + WarmTabPool)"]
         EXTPOOL["ExternalWorkers (posix_spawn + pidfd SSH 启动器)"]
-        MPLUG["gwm-magpie-plugin (薄适配器, GwmPlugin, 端口 14330)"]
+        MPLUG["gemini-web-mcp (薄适配器, GwmPlugin, 端口 14330)"]
     end
 
     subgraph Browser["专用 Chromium 宿主机 (本地或远程 VPS)"]

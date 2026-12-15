@@ -74,7 +74,7 @@ flowchart LR
         MCP["gwm mcp & gwm agents (gemini_ask, durable tasks, gemini_delegate)"]
         LOCALCDP["LocalCdpPool (alpha-mcp*.lock + GWM_PACE_FILE + WarmTabPool)"]
         EXTPOOL["ExternalWorkers (posix_spawn + pidfd SSH Launchers)"]
-        MPLUG["gwm-magpie-plugin (Thin Adapter, GwmPlugin, port 14330)"]
+        MPLUG["gemini-web-mcp (Thin Adapter, GwmPlugin, port 14330)"]
     end
 
     subgraph Browser["Dedicated Chromium Host (Local or Remote VPS)"]

@@ -73,7 +73,7 @@ jobs:
         run: npm pack
       - uses: actions/upload-artifact@v4
         with:
-          name: gwm-magpie-plugin-tgz
+          name: gemini-web-mcp-tgz
           path: magpie-plugin/*.tgz
       - name: Publish to npm
         if: (startsWith(github.ref, 'refs/tags/v') || inputs.publish_npm == 'true') && env.NODE_AUTH_TOKEN != ''
