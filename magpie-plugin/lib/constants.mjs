@@ -8,14 +8,14 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 export const PROVIDER_ID = "gemini-web-mcp"
 export const PROVIDER_NAME = "gemini-web-mcp"
 export const PACKAGE_NAME = "@arnoldluo/gemini-web-mcp"
-export const PACKAGE_VERSION = "2.0.0"
+export const PACKAGE_VERSION = "2.0.1"
 
 export const VIRTUAL_HOST = "gemini-web-mcp.local"
 export const VIRTUAL_BASE_URL = `https://${VIRTUAL_HOST}/v1`
 
 export const DEFAULT_LOCAL_HOST = "127.0.0.1"
 export const DEFAULT_LOCAL_PORT = 14330
-export const DEFAULT_CDP_PORT = 29229
+export const DEFAULT_CDP_PORT = 29329
 export const DEFAULT_SLOTS = 5
 export const MAX_SLOTS = 12
 export const DEFAULT_MODE = "task"

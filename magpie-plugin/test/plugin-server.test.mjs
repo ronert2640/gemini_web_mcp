@@ -7,7 +7,7 @@ import os from "node:os"
 import path from "node:path"
 import { GwmPlugin } from "../index.mjs"
 import { GwmPlugin as OpencodeGwmPlugin } from "../opencode.mjs"
-import { DEFAULT_LOCAL_PORT, DEFAULT_MODELS, PROVIDER_ID, PROVIDER_NAME, VIRTUAL_BASE_URL, bundledBinaryName, findGwmBinary } from "../lib/constants.mjs"
+import { DEFAULT_CDP_PORT, DEFAULT_LOCAL_PORT, DEFAULT_MODELS, PACKAGE_VERSION, PROVIDER_ID, PROVIDER_NAME, VIRTUAL_BASE_URL, bundledBinaryName, findGwmBinary } from "../lib/constants.mjs"
 import { buildRemoteTargetUrl, parseAuthConfig, stopLocalService } from "../lib/auth.mjs"
 import { startServer } from "../server.mjs"
 
@@ -60,6 +60,7 @@ test("ESM entrypoints export ONLY GwmPlugin and package.json/UI manifest matches
 
   const pkg = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8"))
   assert.equal(pkg.name, "@arnoldluo/gemini-web-mcp")
+  assert.equal(pkg.version, PACKAGE_VERSION)
   assert.equal(pkg.publishConfig?.access, "public")
   assert.equal(pkg.magpie.name, "gemini-web-mcp")
   assert.equal(PROVIDER_ID, "gemini-web-mcp")
@@ -69,10 +70,51 @@ test("ESM entrypoints export ONLY GwmPlugin and package.json/UI manifest matches
   assert.equal(pkg.magpie.permissions, undefined, "must not request unnecessary providers:list permission")
   assert.equal(pkg.magpie.options.port, 14330)
   assert.equal(DEFAULT_LOCAL_PORT, 14330)
+  assert.equal(pkg.magpie.options.cdp_port, 29329)
+  assert.equal(DEFAULT_CDP_PORT, 29329)
+  assert.ok(pkg.magpie.summary.en.startsWith("Unofficial"), "EN summary must start with Unofficial")
+  assert.ok(pkg.magpie.summary.zh.startsWith("非官方"), "ZH summary must start with 非官方")
+  assert.ok(/windows/i.test(pkg.magpie.summary.en) && /windows/i.test(pkg.magpie.summary.zh), "summaries must note Windows unsupported")
+  assert.ok(!/no ban risk/i.test(pkg.magpie.summary.en) && !pkg.magpie.summary.zh.includes("无封号风险"), "must not promise no ban risk")
 
   const readme = fs.readFileSync(new URL("../README.md", import.meta.url), "utf8")
   assert.ok(readme.includes("./docs/architecture.svg"), "README must embed architecture.svg at the top")
   assert.ok(fs.existsSync(new URL("../docs/architecture.svg", import.meta.url)))
+  assert.ok(readme.includes("opencode-gemini-web-auth") && readme.includes("gemini-mcp-bridge"), "README must document differences vs existing Gemini Web entries")
+})
+
+test("Unsigned-in GwmPlugin load is strictly lazy: no state.json write, no port bind, no probes", async () => {
+  const freshBase = fs.mkdtempSync(path.join(os.tmpdir(), "gwm-lazy-init-"))
+  const freshDataDir = path.join(freshBase, "gemini-web-mcp")
+  const probeSrv = net.createServer()
+  await new Promise((r) => probeSrv.listen(0, "127.0.0.1", r))
+  const freePort = probeSrv.address().port
+  await new Promise((r) => probeSrv.close(r))
+
+  try {
+    // Do NOT pass disableWatch — exercise the real default Magpie plugin init path!
+    const hooks = await GwmPlugin({}, { dataDir: freshDataDir, port: freePort })
+    const cfg = {}
+    await hooks.config(cfg)
+    assert.equal(Object.keys(cfg.provider[PROVIDER_ID].models).length, 21)
+    assert.equal(Object.keys(await hooks.provider.models({})).length, 21)
+    assert.deepEqual(await hooks.auth.loader(() => null), {})
+    const usageUnsigned = await hooks.auth.usage(() => null)
+    assert.equal(usageUnsigned.signIn, "expired")
+
+    await new Promise((r) => setTimeout(r, 150))
+    assert.equal(fs.existsSync(freshDataDir), false, "unsigned-in plugin load must NOT create dataDir/state.json")
+
+    const checkSrv = net.createServer()
+    await new Promise((resolve, reject) => {
+      checkSrv.once("error", reject)
+      checkSrv.listen(freePort, "127.0.0.1", resolve)
+    })
+    await new Promise((r) => checkSrv.close(r))
+  } finally {
+    await stopLocalService().catch(() => {})
+    fs.rmSync(freshBase, { recursive: true, force: true })
+  }
 })
 
 test("parseAuthConfig and buildRemoteTargetUrl normalize local, remote, /raw, and /v1 paths", () => {

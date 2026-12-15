@@ -125,7 +125,15 @@ function watchLocalService(magpie, pluginOptions) {
 export const GwmPlugin = async (input = {}, options = {}) => {
   const magpie = input?.magpie
   const fetchImpl = options.fetchImpl || globalThis.fetch
-  watchLocalService(magpie, options)
+  // Lazy activation: do NOT write state.json, bind 127.0.0.1:14330, or schedule auth probes
+  // on unsigned-in plugin load. Start the local service watcher only once an account signs in
+  // or an authenticated request arrives.
+  let localWatchActivated = false
+  const activateLocalWatch = () => {
+    if (localWatchActivated || options?.disableWatch) return
+    localWatchActivated = true
+    watchLocalService(magpie, options)
+  }
 
   return {
     auth: {
@@ -223,6 +231,7 @@ export const GwmPlugin = async (input = {}, options = {}) => {
                     return { type: "failed", error: "Sign-in cancelled" }
                   }
                   if (done?.authenticated) {
+                    activateLocalWatch()
                     return { type: "success", key: "local" }
                   }
                   return {
@@ -250,6 +259,7 @@ export const GwmPlugin = async (input = {}, options = {}) => {
             },
           ],
           async callback(inputs = {}) {
+            activateLocalWatch()
             return { type: "success", key: String(inputs?.key || "local").trim() || "local" }
           },
         },
@@ -338,6 +348,7 @@ export const GwmPlugin = async (input = {}, options = {}) => {
               })
             }
 
+            activateLocalWatch()
             const svc = await ensureLocalService(port, {
               slots,
               cdpPort,
@@ -394,10 +405,20 @@ export const GwmPlugin = async (input = {}, options = {}) => {
       async usage(getAuth, _provider, opts = {}) {
         const stored =
           typeof getAuth === "function" ? await Promise.resolve().then(() => getAuth()).catch(() => null) : getAuth
+        if (!stored) {
+          return {
+            plan: "Gemini Web",
+            signIn: "expired",
+            error: "Google Web sign-in required; sign in first",
+            windows: [],
+            actions: [],
+          }
+        }
         const parsedAuth = parseAuthConfig(stored?.key || stored?.access || stored)
         if (parsedAuth.mode === "remote") {
           return { plan: "Remote GWM", signIn: "kept", windows: [] }
         }
+        activateLocalWatch()
         const port = getNumberOption(magpie, options, "port", DEFAULT_LOCAL_PORT, { min: 1, max: 65535, integer: true })
         const cdpPort = getNumberOption(magpie, options, "cdp_port", envDefaultCdpPort(), { min: 1, max: 65535, integer: true })
         const svc = await ensureLocalService(port, {
@@ -449,6 +470,14 @@ export const GwmPlugin = async (input = {}, options = {}) => {
       async action(getAuth, _provider, req = {}) {
         if (req?.id !== "clear-login") {
           throw new Error(`Unsupported action: ${req?.id || "unknown"}`)
+        }
+        const stored =
+          typeof getAuth === "function" ? await Promise.resolve().then(() => getAuth()).catch(() => null) : getAuth
+        if (!stored) {
+          return {
+            message: "No local Google Web sign-in is configured.",
+            messages: { zh: "当前尚未绑定本机 Google 登录态。" },
+          }
         }
         const port = getNumberOption(magpie, options, "port", DEFAULT_LOCAL_PORT, { min: 1, max: 65535, integer: true })
         const cdpPort = getNumberOption(magpie, options, "cdp_port", envDefaultCdpPort(), { min: 1, max: 65535, integer: true })

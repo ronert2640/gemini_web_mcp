@@ -1,7 +1,7 @@
 {
   "name": "@arnoldluo/gemini-web-mcp",
-  "version": "2.0.0",
-  "description": "Reuse your Google Gemini Web quota directly in Magpie with a lightweight pure-Rust engine and real-Chrome web sign-in (zero cookie extraction, no ban risk).",
+  "version": "2.0.1",
+  "description": "Unofficial Google Gemini Web provider for Magpie (macOS & Linux only; Windows not supported): bundled pure-Rust multi-slot CDP engine with native Tasks & thinking-effort modes, 1-click Web Login popup, and Magpie-native auth expiry monitoring.",
   "type": "module",
   "main": "./opencode.mjs",
   "exports": {
@@ -55,13 +55,13 @@
   "magpie": {
     "name": "gemini-web-mcp",
     "summary": {
-      "en": "Directly reuse your Google Gemini Web quota (Gemini 4 Carbon / Neon / Hydrogen) in Magpie. Powered by a lightweight bundled pure-Rust single binary with zero extra downloads, and uses pure real-Chrome manual web sign-in — zero cookie extraction, zero reverse-engineered private APIs, no ban risk. Includes 1-click Web Login popup, live expiry detection with Sign-in-again prompt, and 1-click Clear Google Sign-In. Loopback-only (127.0.0.1), requests no extra Magpie permissions, and reads no browser cookies. Source & docs: https://github.com/ronert2640/gemini_web_mcp",
-      "zh": "直接复用你的 Google Gemini Web 网页版额度（Gemini 4 Carbon / Neon / Hydrogen）接入 Magpie 与各类 AI 编程工具。纯 Rust 单二进制轻量化架构（随包内置，下载即用，零额外依赖）；纯真实 Chrome 网页手工登录，零 Cookie 抽取、零逆向私有接口，无封号风险。内置一键弹出网页登录、登录失效自动提醒重新登录与一键清除登录状态。仅监听本机 127.0.0.1，不申请额外权限，不读取任何浏览器 Cookie。源码与文档：https://github.com/ronert2640/gemini_web_mcp"
+      "en": "Unofficial Google Gemini Web bridge for Magpie (account risk is your own; macOS arm64/x64 & Linux x64/arm64 only — Windows is not supported). Differs from @magpie-community/opencode-gemini-web-auth (which calls StreamGenerate directly via cookies/guest in temporary chats) and from gemini-mcp-bridge (single-tab Node/JS bridge with a sidebar console on 14328/29229 and optional public trycloudflare MCP prompt tunnel): @arnoldluo/gemini-web-mcp ships a bundled pure-Rust single-binary engine (gwm) with 5 concurrent flock-locked warm Chrome tabs on loopback CDP 127.0.0.1:29329, exposes 21 model/mode variants covering both native Gemini Tasks (-task) and Temporary Chat with explicit thinking effort (-chat-high/-med/-low), never sends prompts over any public tunnel (all prompts stay on 127.0.0.1:14330; opt-in cloudflared is only for headless CLI sign-in), and uses Magpie-native UX with zero sidebar page (1-click interactive Web Login popup, live auth.usage() expiry alerts, and 1-click Clear Google Sign-In). Shares the same Google Gemini Web quota pool as the other two plugins. Starts lazily only after sign-in or first request, requests no extra Magpie permissions, and reads no browser cookies. Source: https://github.com/ronert2640/gemini_web_mcp",
+      "zh": "非官方 Google Gemini 网页端桥接插件（自动化网页操作存在账号风险，需自行承担；仅支持 macOS arm64/x64 与 Linux x64/arm64，暂不支持 Windows）。与已收录的两个同渠道插件的区别：区别于 @magpie-community/opencode-gemini-web-auth（直接复用 Cookie/访客调用 StreamGenerate 临时对话），也区别于 gemini-mcp-bridge（单标签 Node/JS 桥接 + 14328/29229 独立侧边栏控制台 + 可选公网 trycloudflare MCP 传提示词），本插件内置纯 Rust 单二进制引擎（gwm），默认使用 127.0.0.1:29329 独立 CDP 端口并支持 5 槽位并发暖池标签页；提供 21 个模型/模式变体，同时支持原生 Gemini Tasks（-task）与显式思考强度临时对话（-chat-high/-med/-low）；提示词全程仅走本机回环 127.0.0.1:14330，绝不经公网隧道发送提示词（可选 cloudflared 仅用于无头 CLI 远程登录）；不额外增加侧边栏页面，原生集成 Magpie 一键交互式网页登录弹窗、auth.usage() 登录失效提醒与一键清除登录状态。与前述两个插件共享同一 Google Gemini Web 账号额度池。仅在登录或首次请求时按需启动，不申请额外权限，不读取任何浏览器 Cookie。源码：https://github.com/ronert2640/gemini_web_mcp"
     },
     "icon": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAChklEQVR42u2ZiVITQRBA+RgURfECD5Tce2cR8b4PwBu8f9YkJJtE8PqItjbJWBTbQ4iZ6Vm386r6A97L1GRnZmpqwoShHAlrcDSswcxgjoU1OB7WYbbanxPVOpys1mGuNw04FTTgdNCAM4M5GzTgXLAN835/FvxtOD+YC34TLvpNuOT1Z9FrwmWvCVe8Vm+W3Bbk3BbkB1NwIyi6EZTicSIoOxFUnAgsp90b22mDY7fBtdswtvh0WIP/VT4ez+6Ab3dGDzG9/BWyIh/EY3Wgah0yRFblQ6sDy1YX2Cx7TH5ogKzLX7W6sHJQBA7yKxVJAC7y1ypdWMUicJK/XvmWDMBJXhqAi/wNLAAn+ZtlJAAn+VtYAE7y0gBc5G+Xd5IBOMnfwQKYkBdQy9/FApj45QXU8pIA9Mt+bwBK+XslJIApeQGl/H0sAPWGtx9K+Qel3WQAk/ICKnlpAKq/OhlU8g+xAKblBRTyj7AAaZAX6JZ/XEQCpEVeoFNeGiAt8gJd8k+K35MBKHf7UVEt/xQLoPMjRxWq5J/JAqg42FAxjjwaQNXBhopx5NcKSACV53ldjLvshfw6FkDHZYZKcZXyG4UfeABdNzn/iqoNb788GkD3NVaa5J9jASju8NIi/wILQHWBmQZ5aQCq21vT8i/zSADKq2vK3R6Tf5X/mQxAfW9vUv41FoD60ULnR84weWkA6hcbU/JvsAAmnqtUHWxGlX+LBTDxVqfqYDOq/GYOCWDyoZJafjP3CwnASH4LC8BJ/h0WgJP8eywAJ3lpAC7yH7AAnOQ/Lv1OBuAk/wkLwEkeDRDDWj6Gg/zngwLEsJaPybL8l8MEiGEtvxc2y34YmdvtJ0z4yx+Y2TdwKAPgiAAAAABJRU5ErkJggg==",
     "options": {
       "slots": 5,
-      "cdp_port": 29229,
+      "cdp_port": 29329,
       "port": 14330,
       "local_proxy": true,
       "default_mode": "task",
