@@ -465,12 +465,19 @@
 
         const sel = document.getElementById("testModel");
         if (!sel.options.length) {
-          for (const m of data.models || []) {
+          const FAST_MODEL = "gemini-4-hydrogen-chat-low";
+          const models = [...(data.models || [])].sort((a, b) =>
+            a.id === FAST_MODEL ? -1 : b.id === FAST_MODEL ? 1 : 0
+          );
+          for (const m of models) {
             const opt = document.createElement("option");
             opt.value = m.id;
-            opt.textContent = m.name ? `${m.name} (${m.id})` : m.id;
+            opt.textContent = m.id === FAST_MODEL
+              ? `⚡ ${m.name || m.id}（最快 · 推荐测试）`
+              : (m.name ? `${m.name} (${m.id})` : m.id);
             sel.appendChild(opt);
           }
+          if (models.some((m) => m.id === FAST_MODEL)) sel.value = FAST_MODEL;
         }
       } catch (err) {
         document.getElementById("meta").textContent =
