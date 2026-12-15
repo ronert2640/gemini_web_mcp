@@ -178,7 +178,9 @@
     let lastAuthStatus = "unknown";
 
     async function uiFetch(path, opts = {}) {
-      const res = await fetch(path, {
+      const rel = String(path || "").replace(/^\/+/, "");
+      const targetUrl = new URL(rel, location.href.endsWith("/") ? location.href : location.href.replace(/[^/]*$/, "")).href;
+      const res = await fetch(targetUrl, {
         ...opts,
         headers: {
           "Content-Type": "application/json",
@@ -293,9 +295,13 @@
         ? "正在拉起专用 Chrome 与一次性临时隧道，请稍候…"
         : "正在拉起网页登录窗口，请稍候…";
       try {
+        const reqBody = { force: Boolean(force), tunnel, timeoutSec: 900 };
+        if (location.hostname && !["127.0.0.1", "localhost", "::1", "[::1]"].includes(location.hostname)) {
+          reqBody.webHost = location.hostname;
+        }
         const out = await uiFetch("/api/ui/login", {
           method: "POST",
-          body: JSON.stringify({ force: Boolean(force), tunnel, timeoutSec: 900 }),
+          body: JSON.stringify(reqBody),
         });
         if (out.auth) renderAuth(out.auth);
         if (out.ok && out.url) {

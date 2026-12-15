@@ -285,7 +285,7 @@ export class AuthLoginManager {
     force = false,
     tunnel = false,
     timeoutSec = 900,
-    webHost = "127.0.0.1",
+    webHost = process.env.GWM_LOGIN_WEB_HOST || "127.0.0.1",
   } = {}) {
     if (this._stopped) {
       return { ok: false, error: "AuthLoginManager stopped", auth: this.getSnapshot() }

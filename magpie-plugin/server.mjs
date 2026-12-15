@@ -549,8 +549,8 @@ export async function startServer({
       res.writeHead(200, {
         "Content-Type": "text/html; charset=utf-8",
         "Cache-Control": "no-store",
-        "X-Frame-Options": "DENY",
-        "Content-Security-Policy": "frame-ancestors 'none'",
+        "X-Frame-Options": "SAMEORIGIN",
+        "Content-Security-Policy": "frame-ancestors 'self'",
       })
       res.end(html)
       return
@@ -596,10 +596,15 @@ export async function startServer({
           const st = err?.status === 413 ? 413 : 400
           return sendJson(res, st, { ok: false, error: err?.message || "Invalid JSON" }, cors)
         }
+        const rawWebHost = typeof body.webHost === "string" ? body.webHost.trim() : ""
+        const webHost = /^[a-zA-Z0-9._-]{1,128}$/.test(rawWebHost)
+          ? rawWebHost
+          : (process.env.GWM_LOGIN_WEB_HOST || "127.0.0.1")
         const out = await authMonitor.startWebLogin({
           force: Boolean(body.force),
           tunnel: Boolean(body.tunnel),
           timeoutSec: Number.isInteger(Number(body.timeoutSec)) ? Number(body.timeoutSec) : 900,
+          webHost,
         })
         pushLog({ type: "login", ok: out.ok, url: out.url ? "(web-login-url)" : null })
         return sendJson(res, out.ok ? 200 : 502, out, cors)

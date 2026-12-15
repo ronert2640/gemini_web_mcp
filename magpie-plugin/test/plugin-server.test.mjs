@@ -125,8 +125,8 @@ test("Thin server.mjs proxies API/SSE/health to upstream Rust gwm gateway with H
     // 3. GET / sends clickjacking defenses; /api/ui/* rejects Origin: null and requires X-UI-Token
     const homeRes = await fetch(`${base}/`)
     assert.equal(homeRes.status, 200)
-    assert.equal(homeRes.headers.get("x-frame-options"), "DENY")
-    assert.equal(homeRes.headers.get("content-security-policy"), "frame-ancestors 'none'")
+    assert.equal(homeRes.headers.get("x-frame-options"), "SAMEORIGIN")
+    assert.equal(homeRes.headers.get("content-security-policy"), "frame-ancestors 'self'")
 
     const nullOriginUi = await fetch(`${base}/api/ui/status`, {
       headers: { Origin: "null" },

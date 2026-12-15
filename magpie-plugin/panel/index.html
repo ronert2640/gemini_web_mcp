@@ -49,7 +49,20 @@
   <script>
     const params = new URLSearchParams(location.search);
     const port = Number(params.get("port")) || 14330;
-    const base = "http://127.0.0.1:" + port;
+    function resolveServiceBase() {
+      try {
+        const s = window.magpie && window.magpie.service;
+        if (typeof s === "string" && /^(https?:\/\/|\/)/.test(s)) {
+          return new URL(s, location.href).href.replace(/\/+$/, "");
+        }
+      } catch {}
+      try {
+        const m = String(location.pathname || "").match(/^(\/_magpie\/plugin\/[^/]+\/)/);
+        if (m) return new URL(m[1] + "_magpie/service", location.origin).href.replace(/\/+$/, "");
+      } catch {}
+      return "http://127.0.0.1:" + port;
+    }
+    const base = resolveServiceBase();
     const btn = document.getElementById("open");
     btn.href = base + "/";
     async function refresh() {
