@@ -470,4 +470,23 @@ GWM_MAX_HEAVY_SLOTS=2
 | **P1** | `rust/src/cdp.rs:1941-2256, 2907` & `slots.rs:1445` | 1. 将 `try_attach_prompt_file` 纳入 `ui_op_lock`，并在 `attached && !uploading` 后增加可配置 `GWM_UPLOAD_SETTLE_MS`（默认 `600ms`）；<br>2. 支持可选 `GWM_UPLOAD_FALLBACK_ON_GEN_ERR=1`：当同一请求 `attempt >= 1` 再次遇 `GW_WEB_GENERATION` 且 `delivery="upload"` 时，自动切换 `chunk` 发送以绕开 `.txt` 附件解析失败；<br>3. 扩展 `is_heavy` 为 `req.effort == "high" && (req.model == "gemini-4-carbon" || prompt_u16 > 50_000)`；`eval_timeout` 提至 `15s`。 | 1. 故障注入验证 `GW_WEB_GENERATION` 后切换 `chunk` 成功；<br>2. 大上下文 `neon/high` 正确进入 `heavy_sem` 与 `180s` 预算守卫。 |
 | **P2** | `rust/src/gateway.rs` | HTTP 错误响应头补充 `X-GW-Error-Detail`（仅输出脱敏枚举如 `gen_encountered_error` / `gen_hard_time`），便于调用方在不查 `journalctl` 的情况下做精细化降级。 | `502/500` 响应头可观测具体脱敏错误类。 |
 
-> **调用方侧协同优化（已同步落地于 `alpha_lab` `gwm_mcp`）**：`effort="default"` 改为路由 `-chat-med`（不再把 `Neon` 强拉至 `-chat-high`）、透传 `X-GW-Timeout-Sec` 与 `X-GW-Max-Retries: 1`、并将 `GW_WEB_GENERATION` 移出全局 15 分钟冷却名单，避免单次大附件报错拖死整机网关或白烧 20 分钟重试。
+> **调用方侧协同优化（已同步落地于 `alpha_lab` `gwm_mcp`）**：全链路统一 `chat` 模式（放弃 `task`），按角色精准分 3 档（核心思考 `carbon-chat-high`、文章深度拆解 `reader` 保持 `neon-chat-high` 不降智、仅 `format/intake` 用 `neon-chat-low`）、透传 `X-GW-Timeout-Sec` 与 `X-GW-Max-Retries: 1`、并将 `GW_WEB_GENERATION` 移出全局 15 分钟冷却名单。
+
+### 6.4 模型路由、Chat vs Task 模式与超长单行 `.txt` 附件实证补充（给 `gwm` 维护者）
+
+1. **`chat` 模式 vs `task` 模式实测结论 `[已证明]`**：
+   - 实测在当前 `--authuser 1` 账号上，`mode="task"`（裸模型名 / `-task`）直接返回 **`GW_TASK_UNAVAILABLE`**（`16:30:09` `#57`），而 `mode="chat"`（Temporary Chat）全档位可用且隔离上下文零串台（`hydrogen-chat` `4/4`、`neon-chat-low` `1/1`、`neon-chat-high` `26.8KB` `68.9s` 成功、`carbon-chat-high` `60KB` `72.9s` 成功）；
+   - **建议优化**：
+     - 网关/文档中明确建议外部调用方默认优先走 `-chat-high` / `-chat-med` / `-chat-low`（Temporary Chat），避免默认裸模型名落入 `task` 模式撞 `GW_TASK_UNAVAILABLE`；
+     - 可考虑提供服务端配置开关（如 `GWM_DEFAULT_MODE=chat`），让裸模型名在不开放 Task 模式的账号上直接映射到 `chat`，减少调用方后缀混乱。
+2. **`neon-chat-high` 并非不可用，问题精准定位在「超大单行压缩 JSON `.txt` 附件 + `High` 思考」 `[已证明 + 待验证假设]`**：
+   - 同一台机器、同一版 `gwm` v2.0.3 上：`gemini-4-neon-chat-high` 上传 `26,850 B` 在 **`68.9s` 一次成功**；此前 v2.0.2 上传多行缩进格式 `140,646 B` 也在 **`218.6s` 一次成功**；
+   - 唯独 `84,874 B` 的 `1a_x_reader` 样本（其中 **86.1% / 73 KB 被压在 3 条 2–3 万字符超长单行 minified JSON 里**）在 `delivery="upload"` 下连续 `3/3` 报 `GW_WEB_GENERATION`（`344s` / `696s` / `370s`），而同一份原文走 `agy` API `2/2` 在 `168–223s` 成功；
+   - **建议 `gwm` 上传器侧做防御性规整（零信息损失）**：
+     - 方案 A（推荐）：在 `delivery="upload"` 写入 `context_<nonce>.txt` 前，检测单行长度超过阈值（如 `> 4,096` 字符）的超长单行 JSON/文本时，提供可选的自动安全换行/轻度格式化或软折行（或仅对独立 JSON 行做 `serde_json::to_string_pretty`），同时做 `1-shot` A/B 验证（对照原单行 vs 折行 vs `chunk` 模式）确认是否根治 `gen_encountered_error`；
+     - 方案 B：在 `attempt >= 1` 遇 `GW_WEB_GENERATION` 且 `delivery="upload"` 时自动切 `chunk` 模式重试（`GWM_UPLOAD_FALLBACK_ON_GEN_ERR=1`），避免连续 3 次用同一份 `.txt` 附件撞同一堵墙。
+3. **重申 3 档最小清晰调用约定（消除路由混乱）**：
+   - `gwm` 内部无需把不同模型/模式规则搞复杂，只要保持「`chat` 模式为默认推荐 + `effort`（`low`/`medium`/`high`）显式且正交 + `X-GW-Timeout-Sec` / `X-GW-Max-Retries` 严格尊重调用方预算」，调用方即可用最干净的 3 档对齐业务：
+     - 深度推理/策略研发：`gemini-4-carbon-chat-high`
+     - 长文机制拆解：`gemini-4-neon-chat-high`
+     - 格式修复/轻量初筛：`gemini-4-neon-chat-low`
