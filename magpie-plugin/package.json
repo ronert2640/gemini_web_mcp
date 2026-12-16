@@ -1,6 +1,6 @@
 {
   "name": "@arnoldluo/gemini-web-mcp",
-  "version": "2.0.5",
+  "version": "2.0.6",
   "description": "Unofficial Google Gemini Web provider for Magpie (account risk is your own; macOS & Linux only — Windows is not supported): bundled gwm binary driving Chrome over loopback CDP with 5 concurrent tabs, Tasks and Temporary Chat modes.",
   "type": "module",
   "main": "./opencode.mjs",
