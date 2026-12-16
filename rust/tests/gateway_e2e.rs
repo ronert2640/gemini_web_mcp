@@ -269,10 +269,7 @@ fn gateway_e2e_routes_headers_auth_raw_prompt_ref_dedup_and_errors() {
             .iter()
             .map(|m| m["id"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(ids.len(), 21);
-        assert!(ids.contains(&"gemini-4-carbon-task".to_string()));
-        assert!(ids.contains(&"gemini-4-carbon-high".to_string()));
-        assert!(ids.contains(&"gemini-4-carbon-chat-med".to_string()));
+        assert_eq!(ids, vec!["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]);
         assert_eq!(r.json()["data"][0]["owned_by"], "gemini-web-mcp");
     }
 

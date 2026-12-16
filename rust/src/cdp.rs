@@ -140,6 +140,13 @@ fn default_retry_min_remaining_ms() -> u64 {
         .unwrap_or(0)
 }
 
+fn upload_fallback_on_gen_err() -> bool {
+    std::env::var("GWM_UPLOAD_FALLBACK_ON_GEN_ERR")
+        .ok()
+        .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false"))
+        .unwrap_or(true)
+}
+
 /// Configuration knobs for running a CDP request (customizable for Mock CDP tests).
 #[derive(Debug, Clone)]
 pub struct CdpRunOptions {
@@ -486,17 +493,32 @@ pub async fn close_target(
     Err(GwError::bad_gateway(CLEANUP_FAILED))
 }
 
+fn stream_rpc_name(url: &str) -> Option<&'static str> {
+    if url.contains("executeGraphqlStream") {
+        Some("executeGraphqlStream")
+    } else if url.contains("StreamGenerate") {
+        Some("StreamGenerate")
+    } else {
+        None
+    }
+}
+
 /// Detect true upstream rate-limit HTTP responses without false-positiving on
-/// non-critical telemetry/auxiliary requests. Covers Document, StreamGenerate, batchexecute, and `/sorry/`.
+/// non-critical telemetry/auxiliary requests. Covers Document, StreamGenerate,
+/// executeGraphqlStream, executeQuery, batchexecute, and `/sorry/`.
 pub fn is_rate_limit_response(resource_type: &str, status: u64, url: &str) -> bool {
     if url.starts_with("https://www.google.com/sorry/") {
         return true;
     }
+    let is_gemini_host = url.contains("gemini.google.com")
+        || url.contains("geminiweb-pa.clients6.google.com");
     status == 429
-        && url.contains("gemini.google.com")
+        && is_gemini_host
         && (resource_type == "Document"
             || url.contains("StreamGenerate")
-            || url.contains("batchexecute"))
+            || url.contains("batchexecute")
+            || url.contains("executeGraphqlStream")
+            || url.contains("executeQuery"))
 }
 
 /// Detect true top-level Google sign-in redirects without false-positiving on background
@@ -530,6 +552,7 @@ pub struct NetworkSignals {
     pub saw_auth_redirect: bool,
     pub inflight_requests: usize,
     pub active_stream_req_id: Option<String>,
+    pub stream_rpc: Option<&'static str>,
     pub stream_bytes_received: u64,
     pub stream_failed: bool,
 }
@@ -634,9 +657,12 @@ impl CdpSession {
                             {
                                 let mut net = network_r.lock().await;
                                 net.inflight_requests = net.inflight_requests.saturating_add(1);
-                                if !req_id.is_empty() && url.contains("StreamGenerate") {
-                                    net.active_stream_req_id = Some(req_id.to_string());
-                                    net.stream_failed = false;
+                                if !req_id.is_empty() {
+                                    if let Some(rpc) = stream_rpc_name(url) {
+                                        net.active_stream_req_id = Some(req_id.to_string());
+                                        net.stream_rpc = Some(rpc);
+                                        net.stream_failed = false;
+                                    }
                                 }
                                 if is_top_level_signin_redirect(rtype, url, doc_url) {
                                     net.saw_auth_redirect = true;
@@ -1944,17 +1970,23 @@ async fn try_attach_prompt_file(
     nonce: &str,
     timeout_ms: u64,
     pause_ms: u64,
+    ui_op_lock: Option<&Arc<Mutex<()>>>,
 ) -> Result<String, &'static str> {
     let stem = format!("context_{nonce}");
     let filename = format!("{stem}.txt");
-    let res = tab
-        .call(
+    let res = {
+        let _ui_guard = match ui_op_lock {
+            Some(m) => Some(m.lock().await),
+            None => None,
+        };
+        tab.call(
             "attach-file",
             json!({ "filename": &filename, "content": content }),
             Duration::from_secs(10),
         )
         .await
-        .map_err(|_| "attach_eval_failed")?;
+    }
+    .map_err(|_| "attach_eval_failed")?;
     if res.get("ok").and_then(Value::as_bool) != Some(true) {
         return Err("attach_input_missing");
     }
@@ -2054,8 +2086,9 @@ async fn run_cdp_attempt_until(
                     }
                     Err(e) => {
                         let mut t = t;
+                        let err_class = t.last_error_class();
                         let _ = t.close_verified().await;
-                        return Err(e);
+                        return Err(e.with_detail(err_class));
                     }
                 }
             }
@@ -2074,8 +2107,9 @@ async fn run_cdp_attempt_until(
                 }
                 Err(e) => {
                     let mut t = t;
+                    let err_class = t.last_error_class();
                     let _ = t.close_verified().await;
-                    return Err(e);
+                    return Err(e.with_detail(err_class));
                 }
             }
         }
@@ -2085,8 +2119,9 @@ async fn run_cdp_attempt_until(
         if let Err(e) =
             wait_tab_ready(&t, session_path.as_deref(), startup_deadline, opts.pause_ms).await
         {
+            let err_class = t.last_error_class();
             let _ = t.close_verified().await;
-            return Err(e);
+            return Err(e.with_detail(err_class));
         }
         t
     };
@@ -2103,6 +2138,9 @@ async fn run_cdp_attempt_until(
     let mut delivery = planned_delivery;
     let mut total_turns = 1usize;
     let mut pending_draft = false;
+    let mut max_stream_bytes: u64 = 0;
+    let mut max_thought_raw_chars: usize = 0;
+    let mut last_stream_rpc: Option<&'static str> = None;
 
     emit_diag(
         "req_start",
@@ -2131,6 +2169,9 @@ async fn run_cdp_attempt_until(
         let delivery_ref = &mut delivery;
         let total_turns_ref = &mut total_turns;
         let pending_draft_ref = &mut pending_draft;
+        let max_stream_bytes_ref = &mut max_stream_bytes;
+        let max_thought_raw_chars_ref = &mut max_thought_raw_chars;
+        let last_stream_rpc_ref = &mut last_stream_rpc;
         let body_fut = async {
             // 1. Activate mode (temporary chat vs native task; session mode skips toggle).
             // Hold optional cross-slot UI lock only across brief UI interactions (<2s).
@@ -2160,7 +2201,7 @@ async fn run_cdp_attempt_until(
                 }
             }
 
-            // 2. Choose delivery strategy for >24KB chat prompts (kept OUTSIDE ui_op_lock):
+            // 2. Choose delivery strategy for >24KB chat prompts (attach-status loop stays OUTSIDE ui_op_lock):
             //    Primary: single-file attachment upload (1 turn, 12x lower RPM);
             //    Fallback: 24,000 UTF-16 chunking with safe relaxed ACK verification.
             let mut upload_stem: Option<String> = None;
@@ -2178,6 +2219,7 @@ async fn run_cdp_attempt_until(
                     &nonce,
                     opts.upload_timeout_ms,
                     opts.pause_ms,
+                    opts.ui_op_lock.as_ref(),
                 )
                 .await
                 {
@@ -2383,11 +2425,12 @@ async fn run_cdp_attempt_until(
                         PROMPT_MISMATCH
                     };
                     loop {
-                        // Reset per-turn StreamGenerate tracking right before clicking Send so old
+                        // Reset per-turn StreamGenerate / executeGraphqlStream tracking right before clicking Send so old
                         // turns never keep a new turn alive.
                         {
                             let mut net = tab.session.network.lock().await;
                             net.active_stream_req_id = None;
+                            net.stream_rpc = None;
                             net.stream_bytes_received = 0;
                             net.stream_failed = false;
                         }
@@ -2435,16 +2478,28 @@ async fn run_cdp_attempt_until(
                 let ack_hard_limit = Duration::from_millis(opts.ack_turn_hard_timeout_ms);
 
                 let (final_body, final_thoughts, final_thread) = loop {
-                    // Fast-path check passive CDP network signals (429 / auth redirect / StreamGenerate).
-                    let (saw_auth_redirect, saw_rate_limit, stream_bytes, stream_failed) = {
+                    // Fast-path check passive CDP network signals (429 / auth redirect / stream RPC).
+                    let (
+                        saw_auth_redirect,
+                        saw_rate_limit,
+                        stream_bytes,
+                        stream_failed,
+                        stream_rpc,
+                    ) = {
                         let net = tab.session.network.lock().await;
                         (
                             net.saw_auth_redirect,
                             net.saw_rate_limit,
                             net.stream_bytes_received,
                             net.stream_failed,
+                            net.stream_rpc,
                         )
                     };
+                    if let Some(rpc) = stream_rpc {
+                        *last_stream_rpc_ref = Some(rpc);
+                    }
+                    let cur_stream_bytes = last_stream_bytes.max(stream_bytes);
+                    *max_stream_bytes_ref = (*max_stream_bytes_ref).max(cur_stream_bytes);
                     if saw_auth_redirect {
                         return Err(GwError::bad_gateway(NOT_AUTHENTICATED));
                     }
@@ -2484,7 +2539,7 @@ async fn run_cdp_attempt_until(
                                         "attempt": attempt,
                                         "delivery": *delivery_ref,
                                         "error_class": ec,
-                                        "stream_bytes": last_stream_bytes,
+                                        "stream_bytes": cur_stream_bytes,
                                         "thought_raw_chars": last_thought_raw_chars,
                                         "elapsed_ms": req_started.elapsed().as_millis() as u64,
                                         "err": e.code,
@@ -2521,6 +2576,8 @@ async fn run_cdp_attempt_until(
                         .get("thoughtRawChars")
                         .and_then(Value::as_u64)
                         .unwrap_or(0) as usize;
+                    *max_thought_raw_chars_ref =
+                        (*max_thought_raw_chars_ref).max(st_thought_raw_chars);
                     let st_thread = state.get("thread").and_then(Value::as_str).map(String::from);
 
                     let path_ok = if is_task {
@@ -2809,27 +2866,39 @@ async fn run_cdp_attempt_until(
     };
 
     cancel_guard.disarm();
+    {
+        let net = tab.session.network.lock().await;
+        max_stream_bytes = max_stream_bytes.max(net.stream_bytes_received);
+        if let Some(rpc) = net.stream_rpc {
+            last_stream_rpc = Some(rpc);
+        }
+    }
+    let mut err_class: Option<String> = None;
     match &body_res {
         Ok(env) => {
-            emit_diag(
-                "req_ok",
-                json!({
-                    "slot": opts.slot,
-                    "req_id": &req_id,
-                    "parent_req_id": parent_req_id,
-                    "attempt": attempt,
-                    "model": &env.model,
-                    "effort": &env.effort,
-                    "mode": mode_label,
-                    "delivery": delivery,
-                    "total_turns": total_turns,
-                    "prompt_u16": prompt_u16,
-                    "resp_bytes": env.response.len(),
-                    "elapsed_ms": req_started.elapsed().as_millis() as u64,
-                }),
-            );
+            let mut diag = json!({
+                "slot": opts.slot,
+                "req_id": &req_id,
+                "parent_req_id": parent_req_id,
+                "attempt": attempt,
+                "model": &env.model,
+                "effort": &env.effort,
+                "mode": mode_label,
+                "delivery": delivery,
+                "total_turns": total_turns,
+                "prompt_u16": prompt_u16,
+                "resp_bytes": env.response.len(),
+                "stream_bytes": max_stream_bytes,
+                "thought_raw_chars": max_thought_raw_chars,
+                "elapsed_ms": req_started.elapsed().as_millis() as u64,
+            });
+            if let Some(rpc) = last_stream_rpc {
+                diag["stream_rpc"] = json!(rpc);
+            }
+            emit_diag("req_ok", diag);
         }
         Err(e) => {
+            err_class = tab.last_error_class();
             let mut diag = json!({
                 "slot": opts.slot,
                 "req_id": &req_id,
@@ -2840,10 +2909,15 @@ async fn run_cdp_attempt_until(
                 "mode": mode_label,
                 "delivery": delivery,
                 "prompt_u16": prompt_u16,
+                "stream_bytes": max_stream_bytes,
+                "thought_raw_chars": max_thought_raw_chars,
                 "elapsed_ms": req_started.elapsed().as_millis() as u64,
                 "err": e.code,
             });
-            if let Some(ec) = tab.last_error_class() {
+            if let Some(rpc) = last_stream_rpc {
+                diag["stream_rpc"] = json!(rpc);
+            }
+            if let Some(ref ec) = err_class {
                 diag["error_class"] = json!(ec);
             }
             emit_diag("req_err", diag);
@@ -2869,8 +2943,8 @@ async fn run_cdp_attempt_until(
     }
     match (body_res, close_res) {
         (Ok(env), Ok(())) => Ok(env),
-        (Err(e), Ok(())) => Err(e),
-        (Err(e), Err(_)) if e.code == UNSAFE_UI => Err(e),
+        (Err(e), Ok(())) => Err(e.with_detail(err_class)),
+        (Err(e), Err(_)) if e.code == UNSAFE_UI => Err(e.with_detail(err_class)),
         (_, Err(close_err)) => Err(close_err),
     }
 }
@@ -2904,7 +2978,8 @@ pub async fn execute_cdp_request(
     let overall_deadline = Instant::now() + timeout;
     let parent_req_id = random_hex_16();
     let max_retries = req.max_retries.unwrap_or(opts.max_retries).min(MAX_RETRIES);
-    let is_heavy = req.model == "gemini-4-carbon" && req.effort == "high";
+    let prompt_u16 = utf16_len(&req.prompt);
+    let is_heavy = req.effort == "high" && (req.model == "gemini-4-carbon" || prompt_u16 > 50_000);
     let min_remaining = Duration::from_millis(if opts.retry_min_remaining_ms > 0 {
         opts.retry_min_remaining_ms
     } else if is_heavy {
@@ -2919,6 +2994,7 @@ pub async fn execute_cdp_request(
         let mut selection_retries = 0usize;
         let mut fragment_retries = 0usize;
         let mut idle_retries = 0usize;
+        let mut force_chunk_for_next_attempt = false;
         let mut last_err: Option<GwError> = None;
 
         for attempt in 0..=max_retries {
@@ -2946,9 +3022,20 @@ pub async fn execute_cdp_request(
                 (None, None)
             };
 
+            let attempt_opts;
+            let eff_opts = if force_chunk_for_next_attempt {
+                attempt_opts = CdpRunOptions {
+                    upload_threshold_u16: 0,
+                    ..opts.clone()
+                };
+                &attempt_opts
+            } else {
+                opts
+            };
+
             let attempt_fut = Box::pin(run_cdp_attempt_until(
                 req,
-                opts,
+                eff_opts,
                 warm_pool,
                 inner_tx.as_ref(),
                 overall_deadline,
@@ -3028,6 +3115,13 @@ pub async fn execute_cdp_request(
                     let remaining = overall_deadline.saturating_duration_since(Instant::now());
                     if remaining < min_remaining {
                         return Err(err);
+                    }
+                    if err.code == WEB_GENERATION
+                        && opts.upload_threshold_u16 > 0
+                        && prompt_u16 > opts.upload_threshold_u16
+                        && upload_fallback_on_gen_err()
+                    {
+                        force_chunk_for_next_attempt = true;
                     }
                     last_err = Some(err);
                     let delay = (opts.backoff_ms << attempt.min(4)).min(16_000);

@@ -19,7 +19,7 @@ use gwm::cdp::{
     window_target_params, CdpRunOptions, WarmTabPool, UI_LIMIT_UTF16,
 };
 use gwm::framing::utf16_len;
-use gwm::protocol::{sha256_hex, WorkerRequest, WEB_IDLE, WEB_LIMIT};
+use gwm::protocol::{sha256_hex, GwError, WorkerRequest, WEB_GENERATION, WEB_IDLE, WEB_LIMIT};
 use gwm::selectors::{load_selectors, BUNDLED_PAGE_JS};
 use gwm::slots::{
     admit_pace_jittered, admit_pace_with_clock, is_pace_cooling_down, record_pace_success,
@@ -32,6 +32,7 @@ enum Scenario {
     MultiTurnVerify { fail_turn1_first_menu: bool },
     PendingResponseStall,
     UploadCapture { fail_attach: bool, wrap_ack_in_backticks: bool },
+    UploadGenErrThenChunkOk,
     Batchexecute429LingerClose,
     UnhealthyWarmTab,
 }
@@ -372,6 +373,26 @@ async fn handle_ws(
                             });
                             let _ = ws.send(WsMsg::Text(ev.to_string().into())).await;
                         }
+                        if matches!(st.scenario, Scenario::UploadGenErrThenChunkOk) && network_enabled {
+                            let ev1 = json!({
+                                "method": "Network.requestWillBeSent",
+                                "params": {
+                                    "requestId": "req-gql-stream",
+                                    "request": {
+                                        "url": "https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream"
+                                    }
+                                }
+                            });
+                            let ev2 = json!({
+                                "method": "Network.dataReceived",
+                                "params": {
+                                    "requestId": "req-gql-stream",
+                                    "dataLength": 4096
+                                }
+                            });
+                            let _ = ws.send(WsMsg::Text(ev1.to_string().into())).await;
+                            let _ = ws.send(WsMsg::Text(ev2.to_string().into())).await;
+                        }
                         json!({"submitted": true})
                     }
                     "state" => {
@@ -399,6 +420,22 @@ async fn handle_ws(
                                 "responses": 0,
                                 "complete": false,
                                 "generating": true,
+                                "body": "",
+                                "thoughts": "",
+                                "liveChars": 0,
+                                "queryMatches": true,
+                                "temporary": temp_active
+                            }),
+                            Scenario::UploadGenErrThenChunkOk if attached_stem.is_some() => json!({
+                                "path": "/app",
+                                "thread": null,
+                                "task": false,
+                                "queries": sent_turns.len(),
+                                "responses": sent_turns.len(),
+                                "complete": true,
+                                "generating": false,
+                                "error": "web_generation",
+                                "detail": "gen_encountered_error",
                                 "body": "",
                                 "thoughts": "",
                                 "liveChars": 0,
@@ -633,9 +670,11 @@ proptest! {
 
 #[tokio::test]
 async fn test_5_antiban_429_escalation_sorry_instant_cooldown_and_warm_reaper() {
-    // 5a. Network 429 detection covers batchexecute, StreamGenerate, Document, and /sorry/, ignores telemetry
+    // 5a. Network 429 detection covers batchexecute, StreamGenerate, executeGraphqlStream, executeQuery, Document, and /sorry/, ignores telemetry
     assert!(is_rate_limit_response("XHR", 429, "https://gemini.google.com/_/BardChatUi/data/batchexecute"));
     assert!(is_rate_limit_response("Fetch", 429, "https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate"));
+    assert!(is_rate_limit_response("Fetch", 429, "https://geminiweb-pa.clients6.google.com/v1/executeGraphqlStream"));
+    assert!(is_rate_limit_response("Fetch", 429, "https://gemini.google.com/u/1/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery"));
     assert!(is_rate_limit_response("Document", 429, "https://gemini.google.com/app"));
     assert!(is_rate_limit_response("Document", 200, "https://www.google.com/sorry/index?continue=https://gemini.google.com"));
     assert!(!is_rate_limit_response("Fetch", 429, "https://play.google.com/log"));
@@ -727,7 +766,10 @@ async fn test_5_antiban_429_escalation_sorry_instant_cooldown_and_warm_reaper() 
     let o_w = fast_opts(&mock_warm.http_base);
     wp_reap.warm_slot(o_w.clone()).await;
     assert_eq!(wp_reap.len().await, 1);
-    tokio::time::sleep(Duration::from_millis(450)).await;
+    let reap_deadline = Instant::now() + Duration::from_secs(2);
+    while wp_reap.len().await != 0 && Instant::now() < reap_deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     assert_eq!(wp_reap.len().await, 0, "periodic reaper must sweep expired warm tabs");
     assert!(mock_warm.shared.targets.lock().unwrap().is_empty(), "swept warm tab must be closed");
     wp_reap.close_all().await;
@@ -878,4 +920,40 @@ fn test_9_page_js_does_not_classify_rate_limit_prose_as_web_limit() {
     assert!(BUNDLED_PAGE_JS.contains("thoughtRawChars"));
     assert!(BUNDLED_PAGE_JS.contains("gen_encountered_error"));
     assert!(BUNDLED_PAGE_JS.contains("banner_rate_limit"));
+}
+
+#[tokio::test]
+async fn test_10_upload_gen_err_falls_back_to_chunk_and_propagates_error_detail() {
+    use gwm::cdp::execute_cdp_request;
+
+    // Build a >24KB prompt (guaranteed to trigger upload primary path on attempt 0)
+    let big_prompt = "X".repeat(UI_LIMIT_UTF16 + 2000);
+
+    // 10a. With max_retries=0, upload GW_WEB_GENERATION propagates sanitized error_class onto GwError.detail
+    let mock_err = start_mock(Scenario::UploadGenErrThenChunkOk).await;
+    let mut opts_no_retry = fast_opts(&mock_err.http_base);
+    opts_no_retry.max_retries = 0;
+    let err = execute_cdp_request(&chat_req(big_prompt.clone()), &opts_no_retry, None, None)
+        .await
+        .expect_err("attempt 0 upload generation error must fail when max_retries=0");
+    assert_eq!(err.code, WEB_GENERATION);
+    assert_eq!(err.detail.as_deref(), Some("gen_encountered_error"));
+    assert_eq!(mock_err.shared.uploaded_files.lock().unwrap().len(), 1);
+
+    // 10b. With default retries, attempt 0 upload GW_WEB_GENERATION auto-falls back to chunk delivery on attempt 1
+    let mock_fb = start_mock(Scenario::UploadGenErrThenChunkOk).await;
+    let mut opts_fb = fast_opts(&mock_fb.http_base);
+    opts_fb.max_retries = 2;
+    opts_fb.retry_min_remaining_ms = 500;
+    let env = execute_cdp_request(&chat_req(big_prompt), &opts_fb, None, None)
+        .await
+        .expect("attempt 1 must auto-fallback from upload to chunk after GW_WEB_GENERATION");
+    assert_eq!(mock_fb.shared.uploaded_files.lock().unwrap().len(), 1, "attempt 1 must not re-upload");
+    assert!(env.response.starts_with("OK:turns="), "unexpected fallback response: {}", env.response);
+    let turns: usize = env.response.trim_start_matches("OK:turns=").parse().unwrap();
+    assert!(turns >= 2, "chunk fallback must send >=2 turns, got {turns}");
+
+    // 10c. GwError::with_detail builder sanity
+    let e = GwError::new(502, WEB_GENERATION).with_detail(Some("gen_encountered_error".into()));
+    assert_eq!(e.detail.as_deref(), Some("gen_encountered_error"));
 }

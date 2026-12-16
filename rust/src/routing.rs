@@ -12,8 +12,12 @@ pub struct RouteDecision {
 /// Resolve a requested model name, optional explicit mode, and optional explicit effort.
 ///
 /// Rules:
-/// - Bare model names default to `mode="task", effort="default"` unless an explicit
-///   thinking effort (`low`/`medium`/`high`) or `mode="chat"` is requested.
+/// - Bare model names default to Temporary Chat (`mode="chat"`) with per-model effort
+///   (`"gemini-4-hydrogen"` -> `"low"`, `"gemini-4-carbon"`/`"gemini-4-neon"` -> `"high"`),
+///   unless `GWM_DEFAULT_MODE=task` is set (which defaults bare models to `mode="task", effort="default"`)
+///   or an explicit `mode` / `effort` is requested.
+/// - Explicit `effort="default"` with `mode=None` selects `mode="task"`; explicit `low`/`medium`/`high`
+///   with `mode=None` selects `mode="chat"`.
 /// - Explicit suffixes:
 ///   - `-task` -> `mode="task", effort="default"`
 ///   - `-chat-high` -> `mode="chat", effort="high"`
@@ -108,8 +112,20 @@ pub fn route_model(
     let final_mode = match mode {
         Some(m) => m,
         None => match effort {
-            None | Some("default") => "task",
+            Some("default") => "task",
             Some(_) => "chat",
+            None => {
+                if std::env::var("GWM_DEFAULT_MODE")
+                    .ok()
+                    .as_deref()
+                    .map(|s| s.trim().eq_ignore_ascii_case("task"))
+                    .unwrap_or(false)
+                {
+                    "task"
+                } else {
+                    "chat"
+                }
+            }
         },
     };
 
@@ -118,6 +134,8 @@ pub fn route_model(
         None => {
             if final_mode == "task" {
                 "default"
+            } else if base == "gemini-4-hydrogen" {
+                "low"
             } else {
                 "high"
             }
@@ -135,14 +153,11 @@ pub fn route_model(
     })
 }
 
-/// Complete advertised model list for `GET /v1/models` (21 models: 3 bases × 7 suffixes).
+/// Advertised base model list for `GET /v1/models` (3 clean models; explicit suffixes remain accepted).
 pub fn advertised_models() -> Vec<String> {
-    let suffixes = ["", "-task", "-chat", "-high", "-chat-high", "-chat-med", "-chat-low"];
-    let mut out = Vec::with_capacity(MODELS.len() * suffixes.len());
-    for base in MODELS {
-        for suffix in suffixes {
-            out.push(format!("{base}{suffix}"));
-        }
-    }
-    out
+    vec![
+        "gemini-4-carbon".into(),
+        "gemini-4-neon".into(),
+        "gemini-4-hydrogen".into(),
+    ]
 }

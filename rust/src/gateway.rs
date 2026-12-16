@@ -391,8 +391,13 @@ fn error_response_with_headers(err: &GwError, extra_headers: &[(&str, &str)]) ->
             "code": err.code
         }
     });
-    let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(1 + extra_headers.len());
+    let mut hdrs: Vec<(&str, &str)> = Vec::with_capacity(2 + extra_headers.len());
     hdrs.push(("X-GW-Error-Tag", err.code));
+    if let Some(ref detail) = err.detail {
+        if !detail.is_empty() && detail.is_ascii() && HeaderValue::from_str(detail).is_ok() {
+            hdrs.push(("X-GW-Error-Detail", detail.as_str()));
+        }
+    }
     hdrs.extend_from_slice(extra_headers);
     json_response(status, &body, &hdrs)
 }

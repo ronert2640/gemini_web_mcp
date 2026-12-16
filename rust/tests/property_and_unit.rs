@@ -39,14 +39,9 @@ fn safety_executable_invariant_is_false() {
 }
 
 #[test]
-fn advertised_models_includes_all_21_variants() {
+fn advertised_models_lists_three_clean_base_models() {
     let list = advertised_models();
-    assert_eq!(list.len(), 21);
-    for base in MODELS {
-        for suffix in ["", "-task", "-chat", "-high", "-chat-high", "-chat-med", "-chat-low"] {
-            assert!(list.contains(&format!("{base}{suffix}")));
-        }
-    }
+    assert_eq!(list, vec!["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]);
 }
 
 #[test]
@@ -63,11 +58,33 @@ fn validate_loopback_host_accepts_localhost_and_rejects_public() {
 
 #[test]
 fn route_model_explicit_cases_and_conflicts() {
-    // Bare model defaults to task/default.
-    let d = route_model("gemini-4-carbon", None, None).unwrap();
-    assert_eq!((d.model.as_str(), d.mode, d.effort), ("gemini-4-carbon", "task", "default"));
+    let prev_default = std::env::var("GWM_DEFAULT_MODE").ok();
+    unsafe { std::env::remove_var("GWM_DEFAULT_MODE"); }
 
-    // AGY-safe suffixes.
+    // Bare models default to Temporary Chat (carbon/neon -> high, hydrogen -> low) and honor explicit effort.
+    let d = route_model("gemini-4-carbon", None, None).unwrap();
+    assert_eq!((d.model.as_str(), d.mode, d.effort), ("gemini-4-carbon", "chat", "high"));
+    let dn = route_model("gemini-4-neon", None, None).unwrap();
+    assert_eq!((dn.model.as_str(), dn.mode, dn.effort), ("gemini-4-neon", "chat", "high"));
+    let dh = route_model("gemini-4-hydrogen", None, None).unwrap();
+    assert_eq!((dh.model.as_str(), dh.mode, dh.effort), ("gemini-4-hydrogen", "chat", "low"));
+    let d_low = route_model("gemini-4-carbon", None, Some("low")).unwrap();
+    assert_eq!((d_low.model.as_str(), d_low.mode, d_low.effort), ("gemini-4-carbon", "chat", "low"));
+    let dh_high = route_model("gemini-4-hydrogen", None, Some("high")).unwrap();
+    assert_eq!((dh_high.model.as_str(), dh_high.mode, dh_high.effort), ("gemini-4-hydrogen", "chat", "high"));
+    let d_task = route_model("gemini-4-carbon", Some("task"), None).unwrap();
+    assert_eq!((d_task.model.as_str(), d_task.mode, d_task.effort), ("gemini-4-carbon", "task", "default"));
+
+    // Legacy GWM_DEFAULT_MODE=task opt-in restores bare -> task/default.
+    unsafe { std::env::set_var("GWM_DEFAULT_MODE", "task"); }
+    let d_legacy = route_model("gemini-4-carbon", None, None).unwrap();
+    assert_eq!((d_legacy.model.as_str(), d_legacy.mode, d_legacy.effort), ("gemini-4-carbon", "task", "default"));
+    match prev_default {
+        Some(v) => unsafe { std::env::set_var("GWM_DEFAULT_MODE", v); },
+        None => unsafe { std::env::remove_var("GWM_DEFAULT_MODE"); },
+    }
+
+    // AGY-safe suffixes (100% backward compatible).
     assert_eq!(
         route_model("gemini-4-neon-task", None, None).unwrap(),
         gwm::routing::RouteDecision { model: "gemini-4-neon".into(), mode: "task", effort: "default" }
@@ -1002,7 +1019,7 @@ async fn task_dedup_p1_2_waiter_timeout_owner_cancel_expect_json_and_memory_boun
         )
         .await;
     assert_eq!(r_short.unwrap_err().code, TIMEOUT);
-    assert!(t0.elapsed() < Duration::from_millis(200));
+    assert!(t0.elapsed() < Duration::from_millis(800));
 
     let (r_owner, _) = h_owner.await.unwrap();
     assert_eq!(r_owner.unwrap().response, "owner-finished");

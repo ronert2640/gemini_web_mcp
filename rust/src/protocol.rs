@@ -112,11 +112,21 @@ pub fn cooldown_seconds(tag: &str) -> Option<u64> {
 pub struct GwError {
     pub code: &'static str,
     pub status: u16,
+    pub detail: Option<String>,
 }
 
 impl GwError {
     pub const fn new(status: u16, code: &'static str) -> Self {
-        Self { code, status }
+        Self {
+            code,
+            status,
+            detail: None,
+        }
+    }
+
+    pub fn with_detail(mut self, detail: Option<String>) -> Self {
+        self.detail = detail;
+        self
     }
 
     pub const fn unauthorized() -> Self {

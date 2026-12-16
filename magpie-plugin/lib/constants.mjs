@@ -18,7 +18,7 @@ export const DEFAULT_LOCAL_PORT = 14330
 export const DEFAULT_CDP_PORT = 29329
 export const DEFAULT_SLOTS = 5
 export const MAX_SLOTS = 12
-export const DEFAULT_MODE = "task"
+export const DEFAULT_MODE = "chat"
 export const DEFAULT_PACE_SEC = 2
 export const DEFAULT_TOOL_BRIDGE = false
 export const DEFAULT_TIMEOUT_SEC = 1200
@@ -28,35 +28,35 @@ export const NPM_CHAT = "@ai-sdk/openai-compatible"
 export const GEMINI_APP_URL = "https://gemini.google.com/app"
 
 export const BASE_MODELS = Object.freeze([
-  { id: "gemini-4-carbon", label: "Gemini 4 Carbon", description: "Gemini Web 4 Carbon (Pro / Ultra)" },
-  { id: "gemini-4-neon", label: "Gemini 4 Neon", description: "Gemini Web 4 Neon (deep reasoning, Pro / Ultra)" },
-  { id: "gemini-4-hydrogen", label: "Gemini 4 Hydrogen", description: "Gemini Web 4 Hydrogen (fast, standard accounts)" },
-])
-
-const SUFFIX_SPECS = Object.freeze([
-  { suffix: "", nameSuffix: "", descriptionSuffix: "Default mode (Tasks unless thinking effort is set)" },
-  { suffix: "-task", nameSuffix: " (Task)", descriptionSuffix: "Explicit native Gemini Task mode" },
-  { suffix: "-high", nameSuffix: " (High)", descriptionSuffix: "Quick temporary chat with high thinking effort" },
-  { suffix: "-chat", nameSuffix: " (Chat)", descriptionSuffix: "Temporary chat (defaults to high thinking effort)" },
-  { suffix: "-chat-high", nameSuffix: " (Chat High)", descriptionSuffix: "Temporary chat with explicit high thinking effort" },
-  { suffix: "-chat-med", nameSuffix: " (Chat Medium)", descriptionSuffix: "Temporary chat with explicit medium thinking effort" },
-  { suffix: "-chat-low", nameSuffix: " (Chat Low)", descriptionSuffix: "Temporary chat with explicit low thinking effort" },
+  {
+    id: "gemini-4-carbon",
+    label: "Gemini 4 Carbon",
+    description: "Deep reasoning & complex coding (Temporary Chat, default high effort; follows client reasoning_effort)",
+  },
+  {
+    id: "gemini-4-neon",
+    label: "Gemini 4 Neon",
+    description: "Balanced deep thinking & long-context analysis (Temporary Chat, default high effort; follows client reasoning_effort)",
+  },
+  {
+    id: "gemini-4-hydrogen",
+    label: "Gemini 4 Hydrogen",
+    description: "Fast everyday responses (Temporary Chat, default low effort; follows client reasoning_effort)",
+  },
 ])
 
 export const DEFAULT_MODELS = Object.freeze(
-  BASE_MODELS.flatMap((base) =>
-    SUFFIX_SPECS.map((spec) => ({
-      id: `${base.id}${spec.suffix}`,
-      baseModel: base.id,
-      name: `${base.label}${spec.nameSuffix}`,
-      description: `${base.description} — ${spec.descriptionSuffix}`,
-      context: 1_000_000,
-      output: 65_536,
-      reasoning: true,
-      attachment: false,
-      tool_call: true,
-    })),
-  ),
+  BASE_MODELS.map((base) => ({
+    id: base.id,
+    baseModel: base.id,
+    name: base.label,
+    description: base.description,
+    context: 1_000_000,
+    output: 65_536,
+    reasoning: true,
+    attachment: false,
+    tool_call: true,
+  })),
 )
 
 export function toConfigModel(m) {

@@ -7,7 +7,7 @@ import os from "node:os"
 import path from "node:path"
 import { GwmPlugin } from "../index.mjs"
 import { GwmPlugin as OpencodeGwmPlugin } from "../opencode.mjs"
-import { DEFAULT_CDP_PORT, DEFAULT_LOCAL_PORT, DEFAULT_MODELS, PACKAGE_VERSION, PROVIDER_ID, PROVIDER_NAME, VIRTUAL_BASE_URL, bundledBinaryName, findGwmBinary } from "../lib/constants.mjs"
+import { DEFAULT_CDP_PORT, DEFAULT_LOCAL_PORT, DEFAULT_MODE, DEFAULT_MODELS, PACKAGE_VERSION, PROVIDER_ID, PROVIDER_NAME, VIRTUAL_BASE_URL, bundledBinaryName, findGwmBinary } from "../lib/constants.mjs"
 import { buildRemoteTargetUrl, parseAuthConfig, stopLocalService } from "../lib/auth.mjs"
 import { startServer } from "../server.mjs"
 
@@ -54,7 +54,11 @@ test("ESM entrypoints export ONLY GwmPlugin and package.json/UI manifest matches
       assert.ok(p.message && p.messages?.zh, `prompt ${p.key} must have EN and ZH messages`)
     }
   }
-  // Regression: model display names must be unique across all 21 models
+  // Regression: expose only the 3 clean base models with unique display names
+  assert.deepEqual(
+    DEFAULT_MODELS.map((m) => m.id),
+    ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"],
+  )
   const modelNames = DEFAULT_MODELS.map((m) => m.name)
   assert.equal(new Set(modelNames).size, modelNames.length, "DEFAULT_MODELS must have unique display names")
 
@@ -72,6 +76,8 @@ test("ESM entrypoints export ONLY GwmPlugin and package.json/UI manifest matches
   assert.equal(DEFAULT_LOCAL_PORT, 14330)
   assert.equal(pkg.magpie.options.cdp_port, 29329)
   assert.equal(DEFAULT_CDP_PORT, 29329)
+  assert.equal(pkg.magpie.options.default_mode, "chat")
+  assert.equal(DEFAULT_MODE, "chat")
   assert.ok(pkg.magpie.summary.en.startsWith("Unofficial"), "EN summary must start with Unofficial")
   assert.ok(pkg.magpie.summary.zh.startsWith("非官方"), "ZH summary must start with 非官方")
   assert.ok(/windows/i.test(pkg.magpie.summary.en) && /windows/i.test(pkg.magpie.summary.zh), "summaries must note Windows unsupported")
@@ -96,8 +102,11 @@ test("Unsigned-in GwmPlugin load is strictly lazy: no state.json write, no port 
     const hooks = await GwmPlugin({}, { dataDir: freshDataDir, port: freePort })
     const cfg = {}
     await hooks.config(cfg)
-    assert.equal(Object.keys(cfg.provider[PROVIDER_ID].models).length, 21)
-    assert.equal(Object.keys(await hooks.provider.models({})).length, 21)
+    assert.deepEqual(
+      Object.keys(cfg.provider[PROVIDER_ID].models),
+      ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"],
+    )
+    assert.equal(Object.keys(await hooks.provider.models({})).length, 3)
     assert.deepEqual(await hooks.auth.loader(() => null), {})
     const usageUnsigned = await hooks.auth.usage(() => null)
     assert.equal(usageUnsigned.signIn, "expired")
@@ -214,7 +223,7 @@ test("Thin server.mjs proxies API/SSE/health to upstream Rust gwm gateway with H
     assert.equal(unauthUi.status, 401)
     const authUi = await fetch(`${base}/api/ui/status`, { headers: { "X-UI-Token": svc.store.uiToken } })
     assert.equal(authUi.status, 200)
-    assert.equal((await authUi.json()).models.length, 21)
+    assert.equal((await authUi.json()).models.length, 3)
 
     // 3b. /api/ui/settings rejects non-loopback cdpUrl, accepts loopback, and /api/ui/rotate-key rotates >=32 char key
     const badSettings = await fetch(`${base}/api/ui/settings`, {
@@ -292,7 +301,7 @@ test("Thin server.mjs proxies API/SSE/health to upstream Rust gwm gateway with H
 
     const plugin = await GwmPlugin({}, { disableWatch: true, port: svc.port, dataDir, upstreamUrl: mockUrl })
     const models = await plugin.provider.models({})
-    assert.equal(Object.keys(models).length, 21)
+    assert.equal(Object.keys(models).length, 3)
 
     const remoteLoaded = await plugin.auth.loader(() => ({
       key: JSON.stringify({ baseUrl: mockUrl, apiKey: "remote_tok" }),
