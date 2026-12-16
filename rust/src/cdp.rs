@@ -143,8 +143,8 @@ fn default_retry_min_remaining_ms() -> u64 {
 fn upload_fallback_on_gen_err() -> bool {
     std::env::var("GWM_UPLOAD_FALLBACK_ON_GEN_ERR")
         .ok()
-        .map(|s| !matches!(s.trim().to_ascii_lowercase().as_str(), "0" | "false"))
-        .unwrap_or(true)
+        .map(|s| matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true"))
+        .unwrap_or(false)
 }
 
 /// Configuration knobs for running a CDP request (customizable for Mock CDP tests).
@@ -3123,8 +3123,14 @@ pub async fn execute_cdp_request(
                     {
                         force_chunk_for_next_attempt = true;
                     }
+                    let is_gen_err = err.code == WEB_GENERATION;
                     last_err = Some(err);
-                    let delay = (opts.backoff_ms << attempt.min(4)).min(16_000);
+                    let base = if is_gen_err && opts.backoff_ms >= 1000 {
+                        8_000
+                    } else {
+                        opts.backoff_ms
+                    };
+                    let delay = (base << attempt.min(3)).min(30_000);
                     if delay > 0 {
                         tokio::time::sleep(Duration::from_millis(delay).min(remaining)).await;
                     }

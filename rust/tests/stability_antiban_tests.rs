@@ -929,25 +929,33 @@ async fn test_10_upload_gen_err_falls_back_to_chunk_and_propagates_error_detail(
     // Build a >24KB prompt (guaranteed to trigger upload primary path on attempt 0)
     let big_prompt = "X".repeat(UI_LIMIT_UTF16 + 2000);
 
-    // 10a. With max_retries=0, upload GW_WEB_GENERATION propagates sanitized error_class onto GwError.detail
+    // 10a. Default (GWM_UPLOAD_FALLBACK_ON_GEN_ERR unset): stays pure upload across retries and propagates sanitized error_class
+    let prev_fb = std::env::var("GWM_UPLOAD_FALLBACK_ON_GEN_ERR").ok();
+    unsafe { std::env::remove_var("GWM_UPLOAD_FALLBACK_ON_GEN_ERR"); }
     let mock_err = start_mock(Scenario::UploadGenErrThenChunkOk).await;
-    let mut opts_no_retry = fast_opts(&mock_err.http_base);
-    opts_no_retry.max_retries = 0;
-    let err = execute_cdp_request(&chat_req(big_prompt.clone()), &opts_no_retry, None, None)
+    let mut opts_pure_upload = fast_opts(&mock_err.http_base);
+    opts_pure_upload.max_retries = 2;
+    opts_pure_upload.retry_min_remaining_ms = 500;
+    let err = execute_cdp_request(&chat_req(big_prompt.clone()), &opts_pure_upload, None, None)
         .await
-        .expect_err("attempt 0 upload generation error must fail when max_retries=0");
+        .expect_err("default pure-upload retries must stay on upload (not chunk) and fail with GW_WEB_GENERATION");
     assert_eq!(err.code, WEB_GENERATION);
     assert_eq!(err.detail.as_deref(), Some("gen_encountered_error"));
-    assert_eq!(mock_err.shared.uploaded_files.lock().unwrap().len(), 1);
+    assert_eq!(mock_err.shared.uploaded_files.lock().unwrap().len(), 3, "all 3 attempts (0..=2) must use pure upload");
 
-    // 10b. With default retries, attempt 0 upload GW_WEB_GENERATION auto-falls back to chunk delivery on attempt 1
+    // 10b. Opt-in (GWM_UPLOAD_FALLBACK_ON_GEN_ERR=1): attempt 1 switches from upload to chunk after GW_WEB_GENERATION
+    unsafe { std::env::set_var("GWM_UPLOAD_FALLBACK_ON_GEN_ERR", "1"); }
     let mock_fb = start_mock(Scenario::UploadGenErrThenChunkOk).await;
     let mut opts_fb = fast_opts(&mock_fb.http_base);
     opts_fb.max_retries = 2;
     opts_fb.retry_min_remaining_ms = 500;
     let env = execute_cdp_request(&chat_req(big_prompt), &opts_fb, None, None)
         .await
-        .expect("attempt 1 must auto-fallback from upload to chunk after GW_WEB_GENERATION");
+        .expect("opt-in GWM_UPLOAD_FALLBACK_ON_GEN_ERR=1 must fallback to chunk on attempt 1");
+    match prev_fb {
+        Some(v) => unsafe { std::env::set_var("GWM_UPLOAD_FALLBACK_ON_GEN_ERR", v); },
+        None => unsafe { std::env::remove_var("GWM_UPLOAD_FALLBACK_ON_GEN_ERR"); },
+    }
     assert_eq!(mock_fb.shared.uploaded_files.lock().unwrap().len(), 1, "attempt 1 must not re-upload");
     assert!(env.response.starts_with("OK:turns="), "unexpected fallback response: {}", env.response);
     let turns: usize = env.response.trim_start_matches("OK:turns=").parse().unwrap();

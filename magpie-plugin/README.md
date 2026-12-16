@@ -16,7 +16,7 @@
 |    gwm  (Single Rust Binary Engine)     |
 |  - 5-Tab Concurrent Pool + Warm Tabs    |
 |  - Anti-Ban Pace, Jitter & 429 Cooldown |
-|  - >24KB File Upload + Auto Chunking    |
+|  - >24KB Single-File Upload + Retries   |
 +--------------------+--------------------+
                      | Local Chrome CDP (127.0.0.1:29329)
                      | Real browser sign-in, zero cookie export
@@ -46,7 +46,7 @@
   - 精简呈现 3 个清晰模型（`gemini-4-carbon`、`gemini-4-neon`、`gemini-4-hydrogen`）：默认走 **Temporary Chat（临时对话，不污染侧边栏历史）** 并自动跟随客户端思考等级（`reasoning_effort`）；需要保存进 Gemini 任务历史时，显式使用 `-task`（如 `gemini-4-carbon-task`）或设置 `default_mode: "task"` 即可（旧 `-chat*` / `-high` 别名全兼容）。
 - **全链路防护与稳定性机制 / Built-in Anti-Ban & Stability Protections**
   - **智能节流与冷却**：随机请求抖动（Jitter）+ HTTP `429` / `/sorry/` 实时识别与指数级退避冷却。
-  - **超长提示词稳定送达**：超过 `24KB` 自动以单文件 `.txt` 附件上传，遇到网页生成异常时自动无感降级为安全分片发送。
+  - **超长提示词稳定送达**：超过 `24KB` 自动以单文件 `.txt` 附件上传，遇瞬时生成错误自动换干净标签页同模式重试（退避 `8s / 16s / 30s`）。
   - **强校验与防泄漏**：抗缩放视口锁定（`1280x900`）、发送前模型/思考等级核验（杜绝静默降级）、实时流接口监控与自动标签页回收。
   - **隐私留在本地**：所有提示词仅走本地回环 `127.0.0.1:14330`（附带令牌保护网页控制台），绝不经第三方公网中继；本地状态文件权限 `0600`，无需额外 Magpie 权限。
 
@@ -67,7 +67,7 @@
 | Dimension / 对比维度 | `@magpie-community/opencode-gemini-web-auth` | `gemini-mcp-bridge` | `@arnoldluo/gemini-web-mcp` |
 | :--- | :--- | :--- | :--- |
 | **登录与驱动** | Cookie / 访客直调 HTTP 端点 | Chrome CDP (`29229`)，Node/JS 驱动 | Chrome CDP (`29329`，不冲突)，原生 Rust `gwm` + 交互式弹窗登录与失效监测 |
-| **并发与模式** | 仅临时对话 | 单标签页，保存在历史记录 | **5 路并发标签页**；默认临时对话（跟随思考等级），可选 `-task` 持久化；`>24KB` 单文件上传 + 自动分片降级 |
+| **并发与模式** | 仅临时对话 | 单标签页，保存在历史记录 | **5 路并发标签页**；默认临时对话（跟随思考等级），可选 `-task` 持久化；`>24KB` 单文件上传 + 干净标签页重试 |
 | **提示词传输** | 直连 Google HTTP | 可选通过公网 `trycloudflare.com` 转发 | **100% 留在本机 `127.0.0.1:14330`**（不经公网转发提示词） |
 | **本地界面** | 无 | Magpie 侧边栏页面 (`14328`) | 令牌保护本地控制台 `http://127.0.0.1:14330/`（无额外 Magpie 权限） |
 | **支持平台** | 跨平台 | 跨平台 | macOS (`arm64`/`x64`) & Linux (`x64`/`arm64`) |

@@ -28,28 +28,35 @@ jobs:
             target: aarch64-unknown-linux-gnu
             out_name: gwm-linux-arm64
           - os: macos-latest
-            target: aarch64-apple-darwin
-            out_name: gwm-darwin-arm64
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            out_name: gwm-darwin-x64
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            pairs: aarch64-apple-darwin:gwm-darwin-arm64 x86_64-apple-darwin:gwm-darwin-x64
+            artifact_name: gwm-darwin-all
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets || matrix.target }}
       - name: Build stripped Rust gwm binary
-        run: cargo build --release --bin gwm --target ${{ matrix.target }}
-      - name: Stage binary
         run: |
           mkdir -p staged-bin
-          cp target/${{ matrix.target }}/release/gwm staged-bin/${{ matrix.out_name }}
-          chmod 0755 staged-bin/${{ matrix.out_name }}
+          if [ -n "${{ matrix.pairs }}" ]; then
+            for pair in ${{ matrix.pairs }}; do
+              tgt="${pair%%:*}"
+              out="${pair##*:}"
+              cargo build --release --bin gwm --target "$tgt"
+              cp "target/$tgt/release/gwm" "staged-bin/$out"
+              chmod 0755 "staged-bin/$out"
+            done
+          else
+            cargo build --release --bin gwm --target "${{ matrix.target }}"
+            cp "target/${{ matrix.target }}/release/gwm" "staged-bin/${{ matrix.out_name }}"
+            chmod 0755 "staged-bin/${{ matrix.out_name }}"
+          fi
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.out_name }}
-          path: staged-bin/${{ matrix.out_name }}
+          name: ${{ matrix.artifact_name || matrix.out_name }}
+          path: staged-bin/gwm-*
 
   pack-and-publish:
     needs: build-binaries
