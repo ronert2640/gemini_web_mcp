@@ -522,24 +522,59 @@ fn parse_header_timeout(req: &Request<Incoming>, max_timeout: u64) -> Result<u64
     Ok(parsed.min(max_timeout))
 }
 
-fn parse_header_bool(req: &Request<Incoming>, name: &str, default: bool) -> Result<bool, GwError> {
+fn parse_header_opt_bool(req: &Request<Incoming>, name: &str) -> Result<Option<bool>, GwError> {
     let vals: Vec<_> = req.headers().get_all(name).iter().collect();
     if vals.is_empty() {
-        return Ok(default);
+        return Ok(None);
     }
     if vals.len() != 1 {
         return Err(GwError::bad_request());
     }
     let s = vals[0].to_str().map_err(|_| GwError::bad_request())?.trim();
     match s.to_ascii_lowercase().as_str() {
-        "1" | "true" => Ok(true),
-        "0" | "false" => Ok(false),
+        "1" | "true" => Ok(Some(true)),
+        "0" | "false" => Ok(Some(false)),
         _ => Err(GwError::bad_request()),
     }
 }
 
-fn parse_header_expect_json(req: &Request<Incoming>) -> Result<bool, GwError> {
-    parse_header_bool(req, "x-gw-expect-json", false)
+fn parse_header_bool(req: &Request<Incoming>, name: &str, default: bool) -> Result<bool, GwError> {
+    Ok(parse_header_opt_bool(req, name)?.unwrap_or(default))
+}
+
+fn parse_header_expect_json(req: &Request<Incoming>) -> Result<Option<bool>, GwError> {
+    parse_header_opt_bool(req, "x-gw-expect-json")
+}
+
+fn parse_header_opt_u64_range(
+    req: &Request<Incoming>,
+    name: &str,
+    max_val: u64,
+) -> Result<Option<u64>, GwError> {
+    let vals: Vec<_> = req.headers().get_all(name).iter().collect();
+    if vals.is_empty() {
+        return Ok(None);
+    }
+    if vals.len() != 1 {
+        return Err(GwError::bad_request());
+    }
+    let s = vals[0].to_str().map_err(|_| GwError::bad_request())?.trim();
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(GwError::bad_request());
+    }
+    let parsed: u64 = s.parse().map_err(|_| GwError::bad_request())?;
+    if parsed > max_val {
+        return Err(GwError::bad_request());
+    }
+    Ok(Some(parsed))
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct RequestOverrides {
+    expect_json_object: Option<bool>,
+    first_signal_timeout_sec: Option<u64>,
+    stalled_progress_timeout_sec: Option<u64>,
+    max_retries: Option<usize>,
 }
 
 async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Response<RespBody> {
@@ -665,6 +700,32 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Res
         Ok(v) => v,
         Err(e) => return error_response(&e),
     };
+    let first_signal_timeout_sec = match parse_header_opt_u64_range(
+        &req,
+        "x-gw-first-signal-timeout-sec",
+        MAX_TIMEOUT,
+    ) {
+        Ok(v) => v,
+        Err(e) => return error_response(&e),
+    };
+    let stalled_progress_timeout_sec = match parse_header_opt_u64_range(
+        &req,
+        "x-gw-stalled-timeout-sec",
+        MAX_TIMEOUT,
+    ) {
+        Ok(v) => v,
+        Err(e) => return error_response(&e),
+    };
+    let max_retries = match parse_header_opt_u64_range(&req, "x-gw-max-retries", 5) {
+        Ok(v) => v.map(|n| n as usize),
+        Err(e) => return error_response(&e),
+    };
+    let overrides = RequestOverrides {
+        expect_json_object: expect_json,
+        first_signal_timeout_sec,
+        stalled_progress_timeout_sec,
+        max_retries,
+    };
     let include_thoughts = match parse_header_bool(&req, "x-gw-include-thoughts", false) {
         Ok(v) => v,
         Err(e) => return error_response(&e),
@@ -708,7 +769,7 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Res
     drop(raw_body);
 
     match endpoint {
-        ParsedEndpoint::Mcp => handle_mcp(state, parsed_json, req_timeout_sec, permit).await,
+        ParsedEndpoint::Mcp => handle_mcp(state, parsed_json, req_timeout_sec, overrides, permit).await,
         ParsedEndpoint::Inference {
             route,
             profile,
@@ -721,7 +782,7 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Res
                 path_model,
                 parsed_json,
                 req_timeout_sec,
-                expect_json,
+                overrides,
                 include_thoughts,
                 verified_stream,
                 permit,
@@ -1239,7 +1300,7 @@ async fn handle_inference(
     path_model: Option<String>,
     body: Value,
     req_timeout_sec: u64,
-    expect_json: bool,
+    overrides: RequestOverrides,
     header_include_thoughts: bool,
     verified_stream: bool,
     permit: tokio::sync::OwnedSemaphorePermit,
@@ -1429,6 +1490,8 @@ async fn handle_inference(
             ct
         }
     });
+    let expect_json_opt = overrides.expect_json_object;
+    let expect_json = expect_json_opt == Some(true);
     let mut worker_req = match validate_worker_request(
         framed.prompt,
         &decision.model,
@@ -1444,6 +1507,10 @@ async fn handle_inference(
         worker_req.include_thoughts = Some(true);
     }
     worker_req.session_id = normalized_session_id;
+    worker_req.expect_json_object = expect_json_opt;
+    worker_req.first_signal_timeout_sec = overrides.first_signal_timeout_sec;
+    worker_req.stalled_progress_timeout_sec = overrides.stalled_progress_timeout_sec;
+    worker_req.max_retries = overrides.max_retries;
 
     let timeout = Duration::from_secs(req_timeout_sec);
     if is_stream {
@@ -1740,6 +1807,7 @@ async fn handle_mcp(
     state: Arc<GatewayState>,
     body: Value,
     server_timeout: u64,
+    overrides: RequestOverrides,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Response<RespBody> {
     let _permit = permit;
@@ -1885,11 +1953,13 @@ async fn handle_mcp(
                 Some(Value::String(s)) => Some(s.as_str()),
                 Some(_) => return rpc_error(id, -32602, INVALID_REQUEST),
             };
-            let expect_json = match args.get("expect_json_object") {
-                None => false,
-                Some(Value::Bool(b)) => *b,
+            let mcp_expect_json = match args.get("expect_json_object") {
+                None => None,
+                Some(Value::Bool(b)) => Some(*b),
                 Some(_) => return rpc_error(id, -32602, INVALID_REQUEST),
             };
+            let expect_json_opt = mcp_expect_json.or(overrides.expect_json_object);
+            let expect_json = expect_json_opt == Some(true);
 
             let resolved_mode_str = if raw_mode == Some("auto") {
                 let is_auto_task = prompt.starts_with("[task]")
@@ -1908,7 +1978,7 @@ async fn handle_mcp(
                 Ok(d) => d,
                 Err(_) => return rpc_error(id, -32602, INVALID_REQUEST),
             };
-            let worker_req = match validate_worker_request(
+            let mut worker_req = match validate_worker_request(
                 prompt.to_string(),
                 &decision.model,
                 decision.effort,
@@ -1919,6 +1989,10 @@ async fn handle_mcp(
                 Ok(r) => r,
                 Err(_) => return rpc_error(id, -32602, INVALID_REQUEST),
             };
+            worker_req.expect_json_object = expect_json_opt;
+            worker_req.first_signal_timeout_sec = overrides.first_signal_timeout_sec;
+            worker_req.stalled_progress_timeout_sec = overrides.stalled_progress_timeout_sec;
+            worker_req.max_retries = overrides.max_retries;
 
             let (outcome, _) = execute_with_dedup(
                 &state,

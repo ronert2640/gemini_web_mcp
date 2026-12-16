@@ -253,99 +253,180 @@ async function proxyToUpstream(req, res, upstreamBase, pathnameAndQuery, apiKey,
   const headers = {}
   for (const [k, v] of Object.entries(req.headers)) {
     const lk = k.toLowerCase()
-    if (lk === "host" || lk === "origin" || lk === "connection" || lk === "content-length") continue
+    if (lk === "host" || lk === "origin" || lk === "connection" || lk === "content-length" || lk === "transfer-encoding") continue
     if (v !== undefined) headers[k] = v
   }
   if (apiKey) {
+    for (const k of Object.keys(headers)) {
+      if (k.toLowerCase() === "authorization") delete headers[k]
+    }
     headers.authorization = `Bearer ${apiKey}`
   }
 
-  const ac = new AbortController()
-  res.on("close", () => {
-    if (!res.writableEnded) ac.abort()
-  })
-
-  try {
-    const init = { method: req.method, headers, signal: ac.signal }
-    if (req.method !== "GET" && req.method !== "HEAD") {
-      init.body = bodyBuf ?? (await readReqBody(req))
-    }
-    const upstreamRes = await fetch(target.href, init)
-    const outHeaders = { ...cors }
-    upstreamRes.headers.forEach((v, k) => {
-      if (k.toLowerCase() !== "transfer-encoding") outHeaders[k] = v
-    })
-    const errTag = String(upstreamRes.headers.get("x-gw-error-tag") || "").trim()
-    let signaledExpiry = false
-    if (errTag === "GW_NOT_AUTHENTICATED") {
-      signaledExpiry = true
-      onAuthExpired?.()
-    }
-    res.writeHead(upstreamRes.status, outHeaders)
-    if (!upstreamRes.body) {
-      if (!res.writableEnded) res.end()
+  let body = null
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    try {
+      body = bodyBuf ?? (await readReqBody(req))
+    } catch (err) {
+      if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+        if (err?.status === 413) {
+          sendJson(
+            res,
+            413,
+            { error: { message: "GW_LIMIT", code: "GW_LIMIT" } },
+            { ...cors, "X-GW-Error-Tag": "GW_LIMIT" },
+          )
+          return
+        }
+        sendJson(
+          res,
+          400,
+          { error: { message: err?.message || "Invalid request body", code: "GW_INVALID_REQUEST" } },
+          { ...cors, "X-GW-Error-Tag": "GW_INVALID_REQUEST" },
+        )
+      }
       return
     }
-    const reader = upstreamRes.body.getReader()
-    let streamFailed = false
-    try {
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        if (value && !res.destroyed && !res.writableEnded) {
-          const buf = Buffer.from(value)
+    headers["content-length"] = String(Buffer.isBuffer(body) ? body.length : Buffer.byteLength(body))
+  }
+
+  if (res.destroyed || res.writableEnded) return
+
+  await new Promise((resolve) => {
+    let settled = false
+    let upResRef = null
+    let onDrain = null
+
+    const cleanup = () => {
+      res.off("close", onClientClose)
+      if (onDrain) {
+        res.off("drain", onDrain)
+        onDrain = null
+      }
+    }
+
+    const finish = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve()
+    }
+
+    const fail = (err) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+        sendJson(
+          res,
+          502,
+          { error: { message: err?.message || "GW_BROWSER_UNAVAILABLE", code: "GW_BROWSER_UNAVAILABLE" } },
+          { ...cors, "X-GW-Error-Tag": "GW_BROWSER_UNAVAILABLE" },
+        )
+      } else if (!res.destroyed && !res.writableEnded) {
+        res.destroy(err)
+      }
+      resolve()
+    }
+
+    // Use native http.request with timeout: 0 so Node 22 Undici's 300s headersTimeout/bodyTimeout
+    // never kills >5-minute non-streaming deep-thinking requests.
+    const upReq = http.request(
+      target,
+      {
+        method: req.method,
+        headers,
+        timeout: 0,
+      },
+      (upRes) => {
+        upResRef = upRes
+        const outHeaders = { ...cors }
+        for (const [k, v] of Object.entries(upRes.headers)) {
+          const lk = k.toLowerCase()
+          if (lk === "transfer-encoding" || lk === "connection") continue
+          if (v !== undefined) outHeaders[k] = v
+        }
+        const rawTag = upRes.headers["x-gw-error-tag"]
+        const errTag = String(Array.isArray(rawTag) ? rawTag[0] || "" : rawTag || "").trim()
+        let signaledExpiry = false
+        if (errTag === "GW_NOT_AUTHENTICATED") {
+          signaledExpiry = true
+          onAuthExpired?.()
+        }
+
+        if (res.destroyed || res.writableEnded) {
+          upRes.destroy()
+          finish()
+          return
+        }
+
+        res.writeHead(upRes.statusCode || 502, outHeaders)
+
+        onDrain = () => {
+          if (!upRes.destroyed) upRes.resume()
+        }
+        res.on("drain", onDrain)
+
+        upRes.on("data", (chunk) => {
+          if (res.destroyed || res.writableEnded) return
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
           if (!signaledExpiry && buf.includes("GW_NOT_AUTHENTICATED")) {
             signaledExpiry = true
             onAuthExpired?.()
           }
-          const ok = res.write(buf)
-          if (!ok) {
-            await new Promise((resolve) => {
-              const onDone = () => {
-                res.off("drain", onDone)
-                res.off("close", onDone)
-                resolve()
-              }
-              res.once("drain", onDone)
-              res.once("close", onDone)
-            })
-            if (res.destroyed || res.writableEnded) break
+          if (!res.write(buf)) {
+            upRes.pause()
           }
-        }
+        })
+
+        upRes.on("end", () => {
+          if (!res.destroyed && !res.writableEnded) {
+            res.end()
+          }
+          finish()
+        })
+
+        upRes.on("error", (streamErr) => {
+          fail(streamErr)
+        })
+
+        upRes.on("close", () => {
+          if (!settled) {
+            if (!upRes.complete) {
+              fail(new Error("Upstream response closed prematurely"))
+            } else {
+              if (!res.destroyed && !res.writableEnded) res.end()
+              finish()
+            }
+          }
+        })
+      },
+    )
+
+    const onClientClose = () => {
+      if (!res.writableEnded) {
+        upReq.destroy()
+        if (upResRef && !upResRef.destroyed) upResRef.destroy()
+        finish()
       }
-    } catch (streamErr) {
-      streamFailed = true
-      try {
-        await reader.cancel()
-      } catch {}
-      if (!res.destroyed) res.destroy(streamErr)
-    } finally {
-      try {
-        reader.releaseLock()
-      } catch {}
-      if (!streamFailed && !res.destroyed && !res.writableEnded) res.end()
     }
-  } catch (err) {
-    if (!res.headersSent) {
-      if (err?.status === 413) {
-        sendJson(
-          res,
-          413,
-          { error: { message: "GW_LIMIT", code: "GW_LIMIT" } },
-          { ...cors, "X-GW-Error-Tag": "GW_LIMIT" },
-        )
-        return
-      }
-      sendJson(
-        res,
-        503,
-        { error: { message: err?.message || "GW_BROWSER_UNAVAILABLE", code: "GW_BROWSER_UNAVAILABLE" } },
-        { ...cors, "X-GW-Error-Tag": "GW_BROWSER_UNAVAILABLE" },
-      )
-    } else if (!res.destroyed) {
-      res.destroy(err)
+    res.on("close", onClientClose)
+
+    upReq.setTimeout(0)
+    upReq.on("socket", (socket) => {
+      socket.setTimeout(0)
+    })
+
+    upReq.on("error", (err) => {
+      fail(err)
+    })
+
+    if (body !== null) {
+      upReq.end(body)
+    } else {
+      upReq.end()
     }
-  }
+  })
 }
 
 export async function startServer({

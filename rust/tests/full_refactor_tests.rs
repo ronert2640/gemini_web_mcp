@@ -567,6 +567,7 @@ fn fast_cdp_opts(http_base: &str) -> CdpRunOptions {
     opts.close_timeout_ms = 200;
     opts.temporary_settle_ms = 500;
     opts.startup_timeout_ms = 3000;
+    opts.retry_min_remaining_ms = 500;
     opts
 }
 
@@ -580,6 +581,9 @@ fn make_req(prompt: &str, mode: &str, effort: &str) -> WorkerRequest {
         expect_json_object: None,
         include_thoughts: None,
         session_id: None,
+        first_signal_timeout_sec: None,
+        stalled_progress_timeout_sec: None,
+        max_retries: None,
     }
 }
 
@@ -2168,7 +2172,7 @@ fn sse_responses_error_monotonic_sequence_and_safe_streaming_prefix() {
         assert!(w[1] > w[0], "sequence_number must stay strictly monotonic: {seqs:?}");
     }
 
-    // Non-prefix edit in finish() recovers trailing tail instead of dropping content
+    // Non-prefix edit in finish() MUST fail loudly with GW_RESPONSE_INCOMPLETE instead of fabricating corrupted text
     let mut enc2 = LiveSseEncoder::new(WireRoute::Chat, "gemini-4-carbon-chat-high".into());
     let _ = enc2.push_text_delta("hello world");
     let fin = enc2.finish(&WorkerEnvelope {
@@ -2178,7 +2182,14 @@ fn sse_responses_error_monotonic_sequence_and_safe_streaming_prefix() {
         reasoning: None,
         session_id: None,
     });
-    assert!(fin.contains("there"), "finish must recover non-prefix tail: {fin}");
+    assert!(
+        fin.contains("GW_RESPONSE_INCOMPLETE"),
+        "finish must emit GW_RESPONSE_INCOMPLETE on prefix divergence: {fin}"
+    );
+    assert!(
+        !fin.contains("[DONE]"),
+        "finish must not emit [DONE] after prefix divergence error: {fin}"
+    );
 
     // safe_streaming_prefix holds back auto-closed trailing markdown code fences
     assert_eq!(safe_streaming_prefix("Intro line\n```rust\nfn main()\n```"), "Intro line\n");

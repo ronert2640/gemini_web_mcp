@@ -560,24 +560,14 @@ impl LiveSseEncoder {
             let rendered = render_json(self.route, env);
             return encode_sse_blob(self.route, &rendered);
         }
-        // Flush any unsent suffix if final body extends what was emitted (or recover tail after
-        // longest common UTF-8 char prefix so formatting adjustments never silently truncate output).
+        // Flush any unsent suffix if final body strictly extends what was emitted;
+        // fail loudly on prefix divergence rather than fabricating corrupted text.
         if env.response != self.full_text {
             if env.response.len() > self.full_text.len() && env.response.starts_with(&self.full_text) {
                 let rem = env.response[self.full_text.len()..].to_string();
                 out.push_str(&self.push_text_delta(&rem));
             } else {
-                let common_bytes: usize = self
-                    .full_text
-                    .chars()
-                    .zip(env.response.chars())
-                    .take_while(|(a, b)| a == b)
-                    .map(|(a, _)| a.len_utf8())
-                    .sum();
-                if common_bytes < env.response.len() {
-                    let rem = env.response[common_bytes..].to_string();
-                    out.push_str(&self.push_text_delta(&rem));
-                }
+                return self.encode_error(crate::protocol::RESPONSE_INCOMPLETE);
             }
         }
 

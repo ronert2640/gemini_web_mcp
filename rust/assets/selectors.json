@@ -50,6 +50,7 @@
     "approvalLabels": "^(?:Approve|Allow|Allow once|Always allow|Run tool|批准|允许|仅允许一次|始终允许|运行工具)$",
     "taskPermissionLabels": "^(?:接管|允许|始终允许|仅允许一次|Take control|Allow|Always allow|Allow once)$",
     "genericError": "(?:something went wrong|try again later|rate limit|reached your (?:usage )?limit|quota exceeded|unable to load|network error|response was blocked|出了点问题|发生错误|稍后再试|重试可能有效|达到.{0,12}上限|发生了错误|遇到.{0,8}问题|网络错误)",
+    "bodyError": "(?:something went wrong|try again later|unable to load|network error|出了点问题|发生错误|发生了错误|稍后再试|重试可能有效|网络错误)",
     "rateLimitError": "rate limit|reached your (?:usage )?limit|quota exceeded|达到.{0,12}上限",
     "blockedError": "response was blocked",
     "networkError": "network error|unable to load|网络错误",

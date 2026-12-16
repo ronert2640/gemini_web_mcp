@@ -473,6 +473,9 @@ fn chat_req(prompt: String) -> WorkerRequest {
         include_thoughts: Some(false),
         expect_json_object: Some(false),
         session_id: None,
+        first_signal_timeout_sec: None,
+        stalled_progress_timeout_sec: None,
+        max_retries: None,
     }
 }
 
@@ -772,4 +775,107 @@ fn test_6_multi_account_authuser_url_and_login_probe_detection() {
         Some(v) => unsafe { std::env::set_var("GWM_AUTHUSER", v); },
         None => unsafe { std::env::remove_var("GWM_AUTHUSER"); },
     }
+}
+
+#[tokio::test]
+async fn test_7_slot_cancel_during_rpm_wait_releases_flock_raii() {
+    let tmp = TempDir::new().unwrap();
+    let lock_dir = tmp.path().join("locks");
+    std::fs::create_dir_all(&lock_dir).unwrap();
+    std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let prev_rpm = std::env::var("GWM_MAX_RPM").ok();
+    unsafe { std::env::set_var("GWM_MAX_RPM", "1"); }
+    let mut pool = LocalCdpPool::new("http://127.0.0.1:29229".into(), 1, None, None, false).unwrap();
+    match prev_rpm {
+        Some(v) => unsafe { std::env::set_var("GWM_MAX_RPM", v); },
+        None => unsafe { std::env::remove_var("GWM_MAX_RPM"); },
+    }
+    pool.runtime_dir = lock_dir;
+    pool.login_lease_path = tmp.path().join("no-lease");
+
+    // First lease consumes the sole RPM slot (1/1) then drops its flock.
+    let lease1 = pool.acquire_slot(Duration::from_secs(2)).await.expect("first lease");
+    drop(lease1);
+
+    // Second acquire_slot obtains global_fd + slot_fd, then blocks in admit_rpm_budget().await.
+    // Cancel it mid-await; RAII FlockFdGuard MUST close both FDs so slot lock is NOT leaked!
+    let pool_clone = pool.clone();
+    let h = tokio::spawn(async move {
+        let _ = pool_clone.acquire_slot(Duration::from_secs(30)).await;
+    });
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    h.abort();
+    let _ = h.await;
+
+    // Verify both global lock and slot-1 lock can be acquired immediately without EWOULDBLOCK!
+    let pool_unlimited = {
+        let prev = std::env::var("GWM_MAX_RPM").ok();
+        unsafe { std::env::set_var("GWM_MAX_RPM", "0"); }
+        let mut p = LocalCdpPool::new("http://127.0.0.1:29229".into(), 1, None, None, false).unwrap();
+        match prev {
+            Some(v) => unsafe { std::env::set_var("GWM_MAX_RPM", v); },
+            None => unsafe { std::env::remove_var("GWM_MAX_RPM"); },
+        }
+        p.runtime_dir = pool.runtime_dir.clone();
+        p.login_lease_path = tmp.path().join("no-lease");
+        p
+    };
+    let lease_after_cancel = pool_unlimited
+        .acquire_slot(Duration::from_millis(500))
+        .await
+        .expect("cancelled acquire_slot must not leak flock FDs");
+    assert_eq!(lease_after_cancel.slot, 1);
+    drop(lease_after_cancel);
+    pool.shutdown().await;
+    pool_unlimited.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_8_deep_thinking_900s_defaults_zero_disable_and_no_sentinel_discard() {
+    use gwm::cdp::{execute_cdp_request, JSON_SUFFIX_SENTINEL};
+    use gwm::config::DEFAULT_TIMEOUT_SEC;
+
+    assert_eq!(DEFAULT_TIMEOUT_SEC, 1200, "default total timeout must exceed 900s inner thinking timeout");
+    let def = CdpRunOptions::default_for("http://127.0.0.1:29229".into(), 1, load_selectors(None).unwrap());
+    assert_eq!(def.first_signal_timeout_ms, 900_000);
+    assert_eq!(def.stalled_progress_timeout_ms, 900_000);
+    assert_eq!(def.max_retries, 3);
+
+    // Prompt ending with JSON_SUFFIX_SENTINEL returning non-JSON text with expect_json_object: None
+    // MUST succeed without silent discard/retry!
+    let mock = start_mock(Scenario::ZoomedMobile { initial_dpr: 1.0 }).await;
+    let mut opts = fast_opts(&mock.http_base);
+    opts.retry_min_remaining_ms = 500;
+    let mut req = chat_req(format!("Analyze this.\n{JSON_SUFFIX_SENTINEL}"));
+    req.expect_json_object = None;
+    let env = execute_cdp_request(&req, &opts, None, None)
+        .await
+        .expect("JSON_SUFFIX_SENTINEL must not implicitly discard valid response when expect_json_object is None");
+    assert_eq!(env.response, "OK:turns=1");
+
+    // Setting first_signal_timeout_sec=Some(0) & stalled_progress_timeout_sec=Some(0) disables early abort
+    // (must NOT treat 0 as Duration::ZERO instant timeout!).
+    let mut req_zero = chat_req("hello zero".into());
+    req_zero.first_signal_timeout_sec = Some(0);
+    req_zero.stalled_progress_timeout_sec = Some(0);
+    let env_zero = execute_cdp_request(&req_zero, &opts, None, None)
+        .await
+        .expect("0 timeout must disable early abort, not trigger instant timeout");
+    assert_eq!(env_zero.response, "OK:turns=1");
+}
+
+#[test]
+fn test_9_page_js_does_not_classify_rate_limit_prose_as_web_limit() {
+    // Verify bundled selectors.json bodyError excludes rate-limit/quota prose while genericError retains it for banners
+    let sel = load_selectors(None).unwrap();
+    let body_err = sel["regex"]["bodyError"].as_str().expect("bodyError regex must exist");
+    let gen_err = sel["regex"]["genericError"].as_str().expect("genericError regex must exist");
+    assert!(!body_err.contains("rate limit"), "bodyError must never match normal 'rate limit' prose");
+    assert!(!body_err.contains("quota exceeded"), "bodyError must never match normal 'quota exceeded' prose");
+    assert!(gen_err.contains("rate limit"), "genericError for real UI banners must still match rate limit");
+    // Verify BUNDLED_PAGE_JS contains thoughtRawChars and error detail enums
+    assert!(BUNDLED_PAGE_JS.contains("thoughtRawChars"));
+    assert!(BUNDLED_PAGE_JS.contains("gen_encountered_error"));
+    assert!(BUNDLED_PAGE_JS.contains("banner_rate_limit"));
 }

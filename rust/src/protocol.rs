@@ -180,6 +180,12 @@ pub struct WorkerRequest {
     pub include_thoughts: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_signal_timeout_sec: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stalled_progress_timeout_sec: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_retries: Option<usize>,
 }
 
 /// Validated response envelope returned by a worker.
@@ -307,6 +313,9 @@ pub fn validate_worker_request(
         expect_json_object: if expect_json_object { Some(true) } else { None },
         include_thoughts: None,
         session_id: None,
+        first_signal_timeout_sec: None,
+        stalled_progress_timeout_sec: None,
+        max_retries: None,
     })
 }
 

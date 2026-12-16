@@ -1069,7 +1069,7 @@ pub async fn run_worker_call(
 // In-process Native Rust CDP Cooperative Slot Pool & Unified WorkerBackend
 // =============================================================================
 
-fn open_flock_file(path: &Path, shared: bool) -> Result<Option<RawFd>, GwError> {
+fn open_flock_file(path: &Path, shared: bool) -> Result<Option<FlockFdGuard>, GwError> {
     let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| GwError::bad_request())?;
     let fd = unsafe {
         libc::open(
@@ -1081,11 +1081,9 @@ fn open_flock_file(path: &Path, shared: bool) -> Result<Option<RawFd>, GwError> 
     if fd < 0 {
         return Err(GwError::bad_gateway(BROWSER_UNAVAILABLE));
     }
+    let guard = FlockFdGuard(fd);
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut st) } != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        unsafe {
-            libc::close(fd);
-        }
+    if unsafe { libc::fstat(guard.0, &mut st) } != 0 || (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         return Err(GwError::bad_request());
     }
     let op = if shared {
@@ -1093,43 +1091,38 @@ fn open_flock_file(path: &Path, shared: bool) -> Result<Option<RawFd>, GwError> 
     } else {
         libc::LOCK_EX | libc::LOCK_NB
     };
-    if unsafe { libc::flock(fd, op) } != 0 {
-        unsafe {
-            libc::close(fd);
-        }
+    if unsafe { libc::flock(guard.0, op) } != 0 {
         let err = std::io::Error::last_os_error().raw_os_error();
         if err == Some(libc::EWOULDBLOCK) || err == Some(libc::EAGAIN) {
             return Ok(None);
         }
         return Err(GwError::bad_gateway(BROWSER_UNAVAILABLE));
     }
-    Ok(Some(fd))
+    Ok(Some(guard))
 }
 
 struct FlockFdGuard(RawFd);
 
 impl Drop for FlockFdGuard {
     fn drop(&mut self) {
-        unsafe {
-            libc::close(self.0);
+        if self.0 >= 0 {
+            unsafe {
+                libc::close(self.0);
+            }
         }
     }
 }
 
-struct CdpSlotLease {
-    slot: usize,
-    global_fd: RawFd,
-    slot_fd: RawFd,
+pub struct CdpSlotLease {
+    pub slot: usize,
+    _slot_fd: FlockFdGuard,
+    _global_fd: FlockFdGuard,
     busy: Arc<AtomicUsize>,
 }
 
 impl Drop for CdpSlotLease {
     fn drop(&mut self) {
         self.busy.fetch_sub(1, Ordering::Relaxed);
-        unsafe {
-            libc::close(self.slot_fd);
-            libc::close(self.global_fd);
-        }
     }
 }
 
@@ -1331,7 +1324,7 @@ impl LocalCdpPool {
         }
     }
 
-    async fn acquire_slot(&self, timeout: Duration) -> Result<CdpSlotLease, GwError> {
+    pub async fn acquire_slot(&self, timeout: Duration) -> Result<CdpSlotLease, GwError> {
         let _ = ensure_private_dir(&self.runtime_dir);
         let deadline = std::time::Instant::now() + timeout;
         loop {
@@ -1360,7 +1353,7 @@ impl LocalCdpPool {
                 continue;
             };
             let start = self.cursor.fetch_add(1, Ordering::Relaxed) % self.slots;
-            let mut chosen: Option<(usize, RawFd)> = None;
+            let mut chosen: Option<(usize, FlockFdGuard)> = None;
             for i in 0..self.slots {
                 let slot = ((start + i) % self.slots) + 1;
                 if let Some(sfd) = open_flock_file(&self.slot_lock_path(slot), false)? {
@@ -1369,53 +1362,30 @@ impl LocalCdpPool {
                 }
             }
             let Some((slot, slot_fd)) = chosen else {
-                unsafe {
-                    libc::close(global_fd);
-                }
+                drop(global_fd);
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
             // Jittered 2.0s..3.5s CSPRNG pace admission (avoids mechanical fixed-interval fingerprints).
-            match admit_pace_jittered(self.pace_file.as_deref(), None, 1500, monotonic_ms) {
-                Ok(true) => {
-                    if self.is_login_lease_active() {
-                        unsafe {
-                            libc::close(slot_fd);
-                            libc::close(global_fd);
-                        }
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                    if let Err(e) = self.admit_rpm_budget(deadline).await {
-                        unsafe {
-                            libc::close(slot_fd);
-                            libc::close(global_fd);
-                        }
-                        return Err(e);
-                    }
-                    self.busy.fetch_add(1, Ordering::Relaxed);
-                    return Ok(CdpSlotLease {
-                        slot,
-                        global_fd,
-                        slot_fd,
-                        busy: self.busy.clone(),
-                    });
-                }
-                Ok(false) => {
-                    unsafe {
-                        libc::close(slot_fd);
-                        libc::close(global_fd);
-                    }
+            if admit_pace_jittered(self.pace_file.as_deref(), None, 1500, monotonic_ms)? {
+                if self.is_login_lease_active() {
+                    drop(slot_fd);
+                    drop(global_fd);
                     tokio::time::sleep(Duration::from_millis(50)).await;
+                    continue;
                 }
-                Err(e) => {
-                    unsafe {
-                        libc::close(slot_fd);
-                        libc::close(global_fd);
-                    }
-                    return Err(e);
-                }
+                self.admit_rpm_budget(deadline).await?;
+                self.busy.fetch_add(1, Ordering::Relaxed);
+                return Ok(CdpSlotLease {
+                    slot,
+                    _slot_fd: slot_fd,
+                    _global_fd: global_fd,
+                    busy: self.busy.clone(),
+                });
             }
+            drop(slot_fd);
+            drop(global_fd);
+            tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
 
@@ -1502,6 +1472,7 @@ impl LocalCdpPool {
         opts.upload_threshold_u16 = self.upload_threshold_u16;
         opts.pace_file = self.pace_file.clone();
         opts.ui_op_lock = Some(self.ui_op_lock.clone());
+        opts.rpm_window = (self.max_rpm > 0).then(|| (self.rpm_window.clone(), self.max_rpm));
         opts.on_rate_limit = self.build_rate_limit_hook(lease.slot, rate_limit_recorded.clone());
 
         let res = Box::pin(execute_cdp_request(
@@ -1539,17 +1510,15 @@ impl LocalCdpPool {
                         {
                             return;
                         }
-                        let Ok(Some(gfd)) = open_flock_file(&pool_c.global_lock_path(), true)
+                        let Ok(Some(_gfd_guard)) = open_flock_file(&pool_c.global_lock_path(), true)
                         else {
                             return;
                         };
-                        let _gfd_guard = FlockFdGuard(gfd);
-                        let Ok(Some(sfd)) =
+                        let Ok(Some(_sfd_guard)) =
                             open_flock_file(&pool_c.slot_lock_path(slot_for_warm), false)
                         else {
                             return;
                         };
-                        let _sfd_guard = FlockFdGuard(sfd);
                         let pace_ok = matches!(
                             admit_pace_jittered(
                                 pool_c.pace_file.as_deref(),

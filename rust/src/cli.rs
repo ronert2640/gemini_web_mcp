@@ -89,7 +89,7 @@ pub enum Commands {
         #[arg(long)]
         port: Option<u16>,
 
-        /// Maximum per-request timeout in seconds (1..=7200; default: GWM_TIMEOUT_SEC or 600)
+        /// Maximum per-request timeout in seconds (1..=7200; default: GWM_TIMEOUT_SEC or 1200)
         #[arg(long = "timeout-sec")]
         timeout_sec: Option<u64>,
 
@@ -120,6 +120,22 @@ pub enum Commands {
         /// Google multi-account index for `/u/<N>/app` (0..=9; default: GWM_AUTHUSER or /app)
         #[arg(long = "authuser")]
         authuser: Option<u8>,
+
+        /// First-signal timeout in seconds while waiting for silent thinking/output (0 disables; 1..=7200; default: GWM_FIRST_SIGNAL_TIMEOUT_SEC or 900)
+        #[arg(long = "first-signal-timeout-sec")]
+        first_signal_timeout_sec: Option<u64>,
+
+        /// Stalled-progress timeout in seconds during active generation (0 disables; 1..=7200; default: GWM_STALLED_PROGRESS_TIMEOUT_SEC or 900)
+        #[arg(long = "stalled-progress-timeout-sec")]
+        stalled_progress_timeout_sec: Option<u64>,
+
+        /// Max internal retries on retryable chat failures (0..=5; default: GWM_MAX_RETRIES or 3)
+        #[arg(long = "max-retries")]
+        max_retries: Option<usize>,
+
+        /// Minimum remaining budget in seconds required before starting a retry (0..=7200; default: GWM_RETRY_MIN_REMAINING_SEC or auto)
+        #[arg(long = "retry-min-remaining-sec")]
+        retry_min_remaining_sec: Option<u64>,
     },
 
     /// One-shot stdin/stdout native Rust CDP worker (drop-in replacement for worker.mjs on local or remote VPS)
@@ -164,7 +180,7 @@ pub enum Commands {
         session_id: Option<String>,
 
         /// Timeout in seconds (1..=7200)
-        #[arg(long = "timeout-sec", default_value_t = 600)]
+        #[arg(long = "timeout-sec", default_value_t = 1200)]
         timeout_sec: u64,
 
         /// Request strict JSON object validation + retry in worker
@@ -473,13 +489,26 @@ fn resolve_timeout_from_env(timeout_sec: Option<u64>) -> Result<u64, GwError> {
                 .trim()
                 .parse::<u64>()
                 .map_err(|_| GwError::bad_request())?,
-            _ => 600,
+            _ => 1200,
         }
     };
     if !(1..=MAX_TIMEOUT).contains(&val) {
         return Err(GwError::bad_request());
     }
     Ok(val)
+}
+
+fn apply_bounded_env_u64(var_name: &str, opt: Option<u64>, max_val: u64) -> Result<(), ExitCode> {
+    if let Some(v) = opt {
+        if v > max_val {
+            eprintln!("{INVALID_REQUEST}");
+            return Err(ExitCode::from(1));
+        }
+        unsafe {
+            std::env::set_var(var_name, v.to_string());
+        }
+    }
+    Ok(())
 }
 
 fn resolve_prompt_ref_from_env(allow_prompt_ref: Option<PathBuf>) -> Option<PathBuf> {
@@ -579,6 +608,10 @@ pub fn run_sync() -> ExitCode {
             max_heavy_slots,
             upload_threshold_u16,
             authuser,
+            first_signal_timeout_sec,
+            stalled_progress_timeout_sec,
+            max_retries,
+            retry_min_remaining_sec,
         } => {
             if let Some(v) = max_rpm {
                 unsafe {
@@ -603,6 +636,34 @@ pub fn run_sync() -> ExitCode {
                 unsafe {
                     std::env::set_var("GWM_AUTHUSER", v.to_string());
                 }
+            }
+            if let Err(code) = apply_bounded_env_u64(
+                "GWM_FIRST_SIGNAL_TIMEOUT_SEC",
+                first_signal_timeout_sec,
+                MAX_TIMEOUT,
+            ) {
+                return code;
+            }
+            if let Err(code) = apply_bounded_env_u64(
+                "GWM_STALLED_PROGRESS_TIMEOUT_SEC",
+                stalled_progress_timeout_sec,
+                MAX_TIMEOUT,
+            ) {
+                return code;
+            }
+            if let Err(code) = apply_bounded_env_u64(
+                "GWM_MAX_RETRIES",
+                max_retries.map(|v| u64::try_from(v).unwrap_or(u64::MAX)),
+                5,
+            ) {
+                return code;
+            }
+            if let Err(code) = apply_bounded_env_u64(
+                "GWM_RETRY_MIN_REMAINING_SEC",
+                retry_min_remaining_sec,
+                MAX_TIMEOUT,
+            ) {
+                return code;
             }
             // Read token and immediately scrub from process env so children never inherit it.
             let token = std::env::var("GWM_GATEWAY_TOKEN")

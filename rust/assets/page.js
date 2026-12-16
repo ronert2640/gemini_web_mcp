@@ -141,7 +141,7 @@
   const rx = (key, fallback, flags = 'iu') => new RegExp(R[key] ?? fallback, flags);
 
   const requestDocument = Symbol.for(`gw-mcp-${token}`);
-  const error = (label) => ({ error: label });
+  const error = (label, detail) => (detail ? { error: label, detail } : { error: label });
   if (operation === 'ready' && location.href === `about:blank#gw-mcp-${token}`) return { ready: false };
   if (location.origin === 'https://accounts.google.com') return error('not_authenticated');
   const path = location.pathname;
@@ -332,14 +332,15 @@
 
   const banners = all(S.banners);
   const genericError = rx('genericError', '(?:something went wrong|try again later|rate limit|reached your (?:usage )?limit|quota exceeded|unable to load|network error|response was blocked|出了点问题|发生错误|稍后再试|重试可能有效|达到.{0,12}上限|发生了错误|遇到.{0,8}问题|网络错误)');
+  const bodyError = rx('bodyError', '(?:something went wrong|try again later|unable to load|network error|出了点问题|发生错误|发生了错误|稍后再试|重试可能有效|网络错误)');
   const rateLimitRe = rx('rateLimitError', 'rate limit|reached your (?:usage )?limit|quota exceeded|达到.{0,12}上限');
   const blockedRe = rx('blockedError', 'response was blocked');
   const networkRe = rx('networkError', 'network error|unable to load|网络错误');
   function webFailure(message, fallback) {
-    if (rateLimitRe.test(message)) return error('web_limit');
-    if (blockedRe.test(message)) return error('web_blocked');
-    if (networkRe.test(message)) return error('web_network');
-    return error(fallback);
+    if (rateLimitRe.test(message)) return error('web_limit', 'banner_rate_limit');
+    if (blockedRe.test(message)) return error('web_blocked', 'banner_blocked');
+    if (networkRe.test(message)) return error('web_network', 'banner_network');
+    return error(fallback, 'banner_generic');
   }
   const failures = banners.filter(element => genericError.test(element.innerText))
     .map(element => webFailure(element.innerText, 'web_banner'));
@@ -613,15 +614,29 @@
       const knownFailure = rx('knownFailure', '^(?:I encountered an error doing what you asked\\.|I seem to be encountering an error\\.|I[\'’]m having a hard time fulfilling your request\\.|抱歉[，, ]?我(?:无法|不能)(?:帮助|完成|处理|回答)|I (?:can[\'’]t|cannot|am unable to) (?:assist with|help with|fulfill) (?:that|this request)\\b)');
       const knownGeneration = rx('knownGeneration', '^(?:I encountered|I seem|I[\'’]m having)');
       if (knownFailure.test(body)) {
-        return error(knownGeneration.test(body) ? 'web_generation' : 'web_refusal');
+        if (knownGeneration.test(body)) {
+          const detail = /^I encountered/iu.test(body)
+            ? 'gen_encountered_error'
+            : (/^I seem/iu.test(body) ? 'gen_seem_error' : 'gen_hard_time');
+          return error('web_generation', detail);
+        }
+        return error('web_refusal', 'model_refusal');
       }
-      if (body.length < 260 && genericError.test(body) && !body.includes('```')) return webFailure(body, 'web_error');
+      if (body.length < 260 && bodyError.test(body) && !body.includes('```')) {
+        if (networkRe.test(body)) return error('web_network', 'body_network');
+        return error('web_error', 'body_generic');
+      }
     }
     const mdLen = mdNodes.length
       ? mdNodes.reduce((n, el) => n + (el.textContent || '').trim().length, 0)
       : (latest ? renderMarkdown(latest, visible, S.excludedMarkdown).length : 0);
     const thoughtLen = (latest && S.thoughtsContainer)
       ? all(S.thoughtsContainer, latest)
+          .filter((el, idx, arr) => !arr.some((other, oi) => oi !== idx && other.contains(el)))
+          .reduce((n, el) => n + (el.textContent || '').trim().length, 0)
+      : 0;
+    const thoughtRawChars = (latest && S.thoughtsContainer)
+      ? Array.from(latest.querySelectorAll(S.thoughtsContainer))
           .filter((el, idx, arr) => !arr.some((other, oi) => oi !== idx && other.contains(el)))
           .reduce((n, el) => n + (el.textContent || '').trim().length, 0)
       : 0;
@@ -637,6 +652,7 @@
       body,
       thoughts,
       liveChars,
+      thoughtRawChars,
       queryMatches,
       temporary: mode.history,
       viewport: viewportInfo(),

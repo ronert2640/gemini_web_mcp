@@ -21,7 +21,7 @@ export const MAX_SLOTS = 12
 export const DEFAULT_MODE = "task"
 export const DEFAULT_PACE_SEC = 2
 export const DEFAULT_TOOL_BRIDGE = false
-export const DEFAULT_TIMEOUT_SEC = 600
+export const DEFAULT_TIMEOUT_SEC = 1200
 export const MAX_TIMEOUT_SEC = 7200
 
 export const NPM_CHAT = "@ai-sdk/openai-compatible"
