@@ -527,7 +527,10 @@ fn parse_header_timeout(req: &Request<Incoming>, max_timeout: u64) -> Result<u64
     Ok(parsed.min(max_timeout))
 }
 
-fn parse_header_opt_bool(req: &Request<Incoming>, name: &str) -> Result<Option<bool>, GwError> {
+fn parse_header_single_trimmed<'a>(
+    req: &'a Request<Incoming>,
+    name: &str,
+) -> Result<Option<&'a str>, GwError> {
     let vals: Vec<_> = req.headers().get_all(name).iter().collect();
     if vals.is_empty() {
         return Ok(None);
@@ -535,7 +538,13 @@ fn parse_header_opt_bool(req: &Request<Incoming>, name: &str) -> Result<Option<b
     if vals.len() != 1 {
         return Err(GwError::bad_request());
     }
-    let s = vals[0].to_str().map_err(|_| GwError::bad_request())?.trim();
+    Ok(Some(vals[0].to_str().map_err(|_| GwError::bad_request())?.trim()))
+}
+
+fn parse_header_opt_bool(req: &Request<Incoming>, name: &str) -> Result<Option<bool>, GwError> {
+    let Some(s) = parse_header_single_trimmed(req, name)? else {
+        return Ok(None);
+    };
     match s.to_ascii_lowercase().as_str() {
         "1" | "true" => Ok(Some(true)),
         "0" | "false" => Ok(Some(false)),
@@ -549,6 +558,20 @@ fn parse_header_bool(req: &Request<Incoming>, name: &str, default: bool) -> Resu
 
 fn parse_header_expect_json(req: &Request<Incoming>) -> Result<Option<bool>, GwError> {
     parse_header_opt_bool(req, "x-gw-expect-json")
+}
+
+fn parse_header_verified_stream(req: &Request<Incoming>) -> Result<Option<bool>, GwError> {
+    let Some(s) = parse_header_single_trimmed(req, "x-gw-verified-stream")? else {
+        return Ok(None);
+    };
+    if s.is_empty() {
+        return Ok(None);
+    }
+    match s.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" => Ok(Some(true)),
+        "0" | "false" | "no" => Ok(Some(false)),
+        _ => Err(GwError::bad_request()),
+    }
 }
 
 fn parse_header_opt_u64_range(
@@ -735,7 +758,7 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Res
         Ok(v) => v,
         Err(e) => return error_response(&e),
     };
-    let verified_stream = match parse_header_bool(&req, "x-gw-verified-stream", false) {
+    let verified_stream_opt = match parse_header_verified_stream(&req) {
         Ok(v) => v,
         Err(e) => return error_response(&e),
     };
@@ -789,7 +812,7 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Res
                 req_timeout_sec,
                 overrides,
                 include_thoughts,
-                verified_stream,
+                verified_stream_opt,
                 permit,
             )
             .await
@@ -1307,7 +1330,7 @@ async fn handle_inference(
     req_timeout_sec: u64,
     overrides: RequestOverrides,
     header_include_thoughts: bool,
-    verified_stream: bool,
+    verified_stream_opt: Option<bool>,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Response<RespBody> {
     let mut obj = match body {
@@ -1519,8 +1542,10 @@ async fn handle_inference(
 
     let timeout = Duration::from_secs(req_timeout_sec);
     if is_stream {
-        // Default live incremental streaming when backend supports it, UNLESS caller requires
-        // strict JSON validation, tool-call parsing, or explicit verified-stream mode.
+        // Default to verified-stream (10s SSE keepalive + full multi-attempt retries + zero transient
+        // "正在思考…" placeholder / Markdown prefix-divergence failures); callers can explicitly opt
+        // into raw live incremental deltas with `X-GW-Verified-Stream: 0`.
+        let verified_stream = verified_stream_opt.unwrap_or(true);
         let use_live_stream = state.backend.supports_live_streaming()
             && !expect_json
             && !verified_stream

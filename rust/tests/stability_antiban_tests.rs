@@ -629,7 +629,22 @@ async fn test_4_upload_primary_sha256_exact_and_chunk_fallback_with_safe_ack() {
     assert!(files[0].0.starts_with("context_") && files[0].0.ends_with(".txt"));
     assert_eq!(sha256_hex(files[0].1.as_bytes()), expected_sha, "uploaded bytes must match prompt SHA-256 bit-exact");
 
-    // 4b. Fault-injected upload failure -> seamless fallback to chunking + relaxed safe ACK (backticks + period)
+    // 4b. Default (GWM_ALLOW_CHUNK_FALLBACK unset): upload failure returns retryable GW_WEB_GENERATION
+    //     so execute_cdp_request opens a fresh clean tab instead of silently dropping into broken chunking.
+    let prev_chunk = std::env::var("GWM_ALLOW_CHUNK_FALLBACK").ok();
+    unsafe { std::env::remove_var("GWM_ALLOW_CHUNK_FALLBACK"); }
+    let mock_no_fb = start_mock(Scenario::UploadCapture {
+        fail_attach: true,
+        wrap_ack_in_backticks: true,
+    })
+    .await;
+    let err_no_fb = run_cdp_attempt(&chat_req(prompt.clone()), &fast_opts(&mock_no_fb.http_base), None, None)
+        .await
+        .expect_err("default upload failure must return retryable GW_WEB_GENERATION, not silent chunk fallback");
+    assert_eq!(err_no_fb.code, WEB_GENERATION);
+
+    // 4c. Explicit opt-in (GWM_ALLOW_CHUNK_FALLBACK=1): upload failure falls back to chunking + relaxed safe ACK
+    unsafe { std::env::set_var("GWM_ALLOW_CHUNK_FALLBACK", "1"); }
     let mock_fb = start_mock(Scenario::UploadCapture {
         fail_attach: true,
         wrap_ack_in_backticks: true,
@@ -638,7 +653,11 @@ async fn test_4_upload_primary_sha256_exact_and_chunk_fallback_with_safe_ack() {
     let opts_fb = fast_opts(&mock_fb.http_base);
     let env_fb = run_cdp_attempt(&chat_req(prompt.clone()), &opts_fb, None, None)
         .await
-        .expect("upload failure must transparently fall back to chunking");
+        .expect("opt-in GWM_ALLOW_CHUNK_FALLBACK=1 must fall back to chunking");
+    match prev_chunk {
+        Some(v) => unsafe { std::env::set_var("GWM_ALLOW_CHUNK_FALLBACK", v); },
+        None => unsafe { std::env::remove_var("GWM_ALLOW_CHUNK_FALLBACK"); },
+    }
     let expected_turns = context_parts(&prompt, "0123456789abcdef").len();
     assert_eq!(env_fb.response, format!("OK:turns={expected_turns}"));
 }
@@ -878,11 +897,13 @@ async fn test_8_deep_thinking_900s_defaults_zero_disable_and_no_sentinel_discard
     use gwm::cdp::{execute_cdp_request, JSON_SUFFIX_SENTINEL};
     use gwm::config::DEFAULT_TIMEOUT_SEC;
 
-    assert_eq!(DEFAULT_TIMEOUT_SEC, 1200, "default total timeout must exceed 900s inner thinking timeout");
+    assert_eq!(DEFAULT_TIMEOUT_SEC, 3600, "default total timeout must cover multi-attempt deep thinking");
     let def = CdpRunOptions::default_for("http://127.0.0.1:29229".into(), 1, load_selectors(None).unwrap());
     assert_eq!(def.first_signal_timeout_ms, 900_000);
     assert_eq!(def.stalled_progress_timeout_ms, 900_000);
-    assert_eq!(def.max_retries, 3);
+    assert_eq!(def.upload_timeout_ms, 60_000);
+    assert_eq!(def.max_retries, 5);
+    assert_eq!(gwm::cdp::MAX_RETRIES, 8);
 
     // Prompt ending with JSON_SUFFIX_SENTINEL returning non-JSON text with expect_json_object: None
     // MUST succeed without silent discard/retry!

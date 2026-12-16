@@ -30,6 +30,7 @@ use crate::cli_ops::{
 use crate::config::{
     default_config_dir, default_state_dir, load_merged_env, parse_cdp_url,
     resolve_token_with_fallback, DEFAULT_CDP_URL, DEFAULT_GATEWAY_PORT, DEFAULT_SLOTS,
+    DEFAULT_TIMEOUT_SEC,
 };
 use crate::gateway::{serve, GatewayConfig};
 use crate::mcp::run_mcp_stdio;
@@ -89,7 +90,7 @@ pub enum Commands {
         #[arg(long)]
         port: Option<u16>,
 
-        /// Maximum per-request timeout in seconds (1..=7200; default: GWM_TIMEOUT_SEC or 1200)
+        /// Maximum per-request timeout in seconds (1..=7200; default: GWM_TIMEOUT_SEC or 3600)
         #[arg(long = "timeout-sec")]
         timeout_sec: Option<u64>,
 
@@ -180,7 +181,7 @@ pub enum Commands {
         session_id: Option<String>,
 
         /// Timeout in seconds (1..=7200)
-        #[arg(long = "timeout-sec", default_value_t = 1200)]
+        #[arg(long = "timeout-sec", default_value_t = DEFAULT_TIMEOUT_SEC)]
         timeout_sec: u64,
 
         /// Request strict JSON object validation + retry in worker
@@ -489,7 +490,7 @@ fn resolve_timeout_from_env(timeout_sec: Option<u64>) -> Result<u64, GwError> {
                 .trim()
                 .parse::<u64>()
                 .map_err(|_| GwError::bad_request())?,
-            _ => 1200,
+            _ => DEFAULT_TIMEOUT_SEC,
         }
     };
     if !(1..=MAX_TIMEOUT).contains(&val) {

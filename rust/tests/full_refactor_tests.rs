@@ -704,7 +704,9 @@ async fn cdp_24k_utf16_chunking_with_uuid_ack_and_emoji_safety() {
     assert!(parts.len() >= 2, "must split into multiple chunks");
 
     let req = make_req(&big_prompt, "chat", "high");
-    let env = execute_cdp_request(&req, &fast_cdp_opts(&mock.http_base), None, None)
+    let mut opts = fast_cdp_opts(&mock.http_base);
+    opts.upload_threshold_u16 = 0; // Explicitly exercise multi-chunk delivery path
+    let env = execute_cdp_request(&req, &opts, None, None)
         .await
         .expect("multi-chunk chat must succeed with UUID ACK");
 

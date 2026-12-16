@@ -14,7 +14,7 @@ pub const DEFAULT_CDP_URL: &str = "http://127.0.0.1:29229";
 pub const DEFAULT_GATEWAY_HOST: &str = "127.0.0.1";
 pub const DEFAULT_GATEWAY_PORT: u16 = 8765;
 pub const DEFAULT_SLOTS: usize = 5;
-pub const DEFAULT_TIMEOUT_SEC: u64 = 1200;
+pub const DEFAULT_TIMEOUT_SEC: u64 = 3600;
 pub const DEFAULT_LOGIN_LEASE_FILE: &str = "/run/gemini-console/approved";
 
 const SHELL_META: &[u8] = b";|&$`()<>\\\"'{}";

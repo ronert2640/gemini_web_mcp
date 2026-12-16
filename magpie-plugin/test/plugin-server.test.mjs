@@ -7,7 +7,7 @@ import os from "node:os"
 import path from "node:path"
 import { GwmPlugin } from "../index.mjs"
 import { GwmPlugin as OpencodeGwmPlugin } from "../opencode.mjs"
-import { DEFAULT_CDP_PORT, DEFAULT_LOCAL_PORT, DEFAULT_MODE, DEFAULT_MODELS, PACKAGE_VERSION, PROVIDER_ID, PROVIDER_NAME, VIRTUAL_BASE_URL, bundledBinaryName, findGwmBinary } from "../lib/constants.mjs"
+import { DEFAULT_CDP_PORT, DEFAULT_LOCAL_PORT, DEFAULT_MODE, DEFAULT_MODELS, DEFAULT_TIMEOUT_SEC, PACKAGE_VERSION, PROVIDER_ID, PROVIDER_NAME, VIRTUAL_BASE_URL, bundledBinaryName, findGwmBinary } from "../lib/constants.mjs"
 import { buildRemoteTargetUrl, parseAuthConfig, stopLocalService } from "../lib/auth.mjs"
 import { startServer } from "../server.mjs"
 
@@ -619,5 +619,182 @@ if (args[0] === "login") {
     await svc.stop()
     await new Promise((r) => mockGw.close(r))
     fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test("DEFAULT_TIMEOUT_SEC is 3600 and GwmPlugin default fetch handles JSON, immediate SSE, null-body, and AbortSignal", async () => {
+  assert.equal(DEFAULT_TIMEOUT_SEC, 3600)
+
+  let releaseSecondChunk = null
+  let headersRequestArrival = null
+  let headersRequestClosed = null
+  let streamAbortClosed = null
+
+  const upstream = http.createServer((req, res) => {
+    if (req.url === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ ok: true, cdpReachable: true, totalSlots: 2, freeSlots: 2, busySlots: 0 }))
+      return
+    }
+    if (req.method === "HEAD") {
+      res.writeHead(200, { "X-Head-Ok": "1" })
+      res.end()
+      return
+    }
+    if (req.url?.endsWith("/no-content")) {
+      res.writeHead(204, { "X-Empty": "true" })
+      res.end()
+      return
+    }
+
+    const chunks = []
+    req.on("data", (c) => chunks.push(c))
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8")
+      const body = raw ? JSON.parse(raw) : {}
+
+      if (body.mode === "sse") {
+        res.writeHead(200, {
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache",
+        })
+        res.flushHeaders?.()
+        res.write('data: {"chunk":1}\n\n')
+        new Promise((r) => {
+          releaseSecondChunk = r
+        }).then(() => {
+          if (!res.destroyed && !res.writableEnded) {
+            res.write('data: {"chunk":2}\n\ndata: [DONE]\n\n')
+            res.end()
+          }
+        })
+        return
+      }
+
+      if (body.mode === "hang-headers") {
+        headersRequestArrival?.()
+        res.on("close", () => headersRequestClosed?.())
+        return
+      }
+
+      if (body.mode === "hang-stream") {
+        res.writeHead(200, { "Content-Type": "text/event-stream; charset=utf-8" })
+        res.flushHeaders?.()
+        res.write('data: {"part":1}\n\n')
+        res.on("close", () => streamAbortClosed?.())
+        return
+      }
+
+      res.writeHead(200, { "Content-Type": "application/json" })
+      res.end(JSON.stringify({ ok: true, auth: req.headers.authorization || "", echo: body.echo || null }))
+    })
+  })
+  await new Promise((r) => upstream.listen(0, "127.0.0.1", r))
+  const mockUrl = `http://127.0.0.1:${upstream.address().port}`
+
+  const dataDir = path.join(tmpDir, "long-fetch-srv")
+  const svc = await startServer({ port: 0, dataDir, upstreamUrl: mockUrl, disableAuthWatch: true })
+  const proxyUrl = `http://127.0.0.1:${svc.port}`
+  const apiKey = svc.store.get().apiKey
+
+  try {
+    // Do NOT inject options.fetch or options.fetchImpl so GwmPlugin uses longTimeoutFetch
+    const plugin = await GwmPlugin({}, { disableWatch: true })
+    const proxyLoaded = await plugin.auth.loader(() => ({
+      key: JSON.stringify({ baseUrl: proxyUrl, apiKey }),
+    }))
+    const directLoaded = await plugin.auth.loader(() => ({
+      key: JSON.stringify({ baseUrl: mockUrl, apiKey: "tok_direct" }),
+    }))
+
+    // 1. JSON response via default fetch with Uint8Array body
+    const jsonRes = await directLoaded.fetch(`${VIRTUAL_BASE_URL}/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: new TextEncoder().encode(JSON.stringify({ echo: "hello-json" })),
+    })
+    assert.equal(jsonRes.status, 200)
+    assert.deepEqual(await jsonRes.json(), {
+      ok: true,
+      auth: "Bearer tok_direct",
+      echo: "hello-json",
+    })
+
+    // 2. Streaming SSE through server.mjs proxy: first chunk MUST arrive before server emits second chunk
+    const decoder = new TextDecoder()
+    const ssePromise = proxyLoaded.fetch(`${VIRTUAL_BASE_URL}/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "sse" }),
+    })
+    const sseRes = await ssePromise
+    assert.equal(sseRes.status, 200)
+    const reader = sseRes.body.getReader()
+    const first = await reader.read()
+    assert.equal(first.done, false)
+    assert.ok(decoder.decode(first.value, { stream: true }).includes('{"chunk":1}'))
+    releaseSecondChunk()
+    let rest = ""
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      rest += decoder.decode(value, { stream: true })
+    }
+    rest += decoder.decode()
+    assert.ok(rest.includes('{"chunk":2}') && rest.includes("[DONE]"))
+
+    // 3. 204 & HEAD responses produce null-body Response objects cleanly
+    const res204 = await directLoaded.fetch(`${mockUrl}/v1/no-content`, { method: "GET" })
+    assert.equal(res204.status, 204)
+    assert.equal(res204.headers.get("x-empty"), "true")
+    assert.equal(await res204.text(), "")
+
+    const resHead = await directLoaded.fetch(`${mockUrl}/v1/chat/completions`, { method: "HEAD" })
+    assert.equal(resHead.status, 200)
+    assert.equal(resHead.headers.get("x-head-ok"), "1")
+    assert.equal(await resHead.text(), "")
+
+    // 4a. Already-aborted signal rejects immediately
+    const preAborted = new AbortController()
+    preAborted.abort()
+    await assert.rejects(
+      () => directLoaded.fetch(`${VIRTUAL_BASE_URL}/chat/completions`, { method: "GET", signal: preAborted.signal }),
+      (err) => err?.name === "AbortError",
+    )
+
+    // 4b. AbortController.abort() aborts an in-flight request waiting for headers and closes server socket
+    const arrivedP = new Promise((r) => { headersRequestArrival = r })
+    const closedP = new Promise((r) => { headersRequestClosed = r })
+    const acHeaders = new AbortController()
+    const hangPromise = directLoaded.fetch(`${VIRTUAL_BASE_URL}/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "hang-headers" }),
+      signal: acHeaders.signal,
+    })
+    await arrivedP
+    acHeaders.abort()
+    await assert.rejects(hangPromise, (err) => err?.name === "AbortError")
+    await closedP
+
+    // 4c. AbortController.abort() aborts an active SSE stream mid-flight and closes upstream response
+    const streamClosedP = new Promise((r) => { streamAbortClosed = r })
+    const acStream = new AbortController()
+    const streamRes = await directLoaded.fetch(`${VIRTUAL_BASE_URL}/chat/completions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mode: "hang-stream" }),
+      signal: acStream.signal,
+    })
+    const streamReader = streamRes.body.getReader()
+    const firstPart = await streamReader.read()
+    assert.equal(firstPart.done, false)
+    assert.ok(decoder.decode(firstPart.value).includes('{"part":1}'))
+    acStream.abort()
+    await assert.rejects(() => streamReader.read(), (err) => err?.name === "AbortError")
+    await streamClosedP
+  } finally {
+    await svc.stop()
+    await new Promise((r) => upstream.close(r))
   }
 })

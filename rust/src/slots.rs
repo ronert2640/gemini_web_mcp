@@ -1442,7 +1442,8 @@ impl LocalCdpPool {
         stream_tx: Option<mpsc::UnboundedSender<CdpStreamEvent>>,
     ) -> Result<WorkerEnvelope, GwError> {
         let start = std::time::Instant::now();
-        let is_heavy = req.model == "gemini-4-carbon" && req.effort == "high";
+        let is_heavy = req.effort == "high"
+            && (req.model == "gemini-4-carbon" || crate::framing::utf16_len(&req.prompt) > 50_000);
         let _heavy_permit = if is_heavy {
             if let Some(ref sem) = self.heavy_sem {
                 match tokio::time::timeout(timeout, sem.clone().acquire_owned()).await {

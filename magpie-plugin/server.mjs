@@ -437,6 +437,7 @@ async function proxyToUpstream(req, res, upstreamBase, pathnameAndQuery, apiKey,
         }
 
         res.writeHead(upRes.statusCode || 502, outHeaders)
+        if (typeof res.flushHeaders === "function") res.flushHeaders()
 
         onDrain = () => {
           if (!upRes.destroyed) upRes.resume()
