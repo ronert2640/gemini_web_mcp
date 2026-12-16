@@ -29,7 +29,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message as WsMsg;
 
-use crate::cdp::{list_targets, probe_cdp_version, CdpSession, GEMINI_APP_URL};
+use crate::cdp::{default_gemini_app_url, list_targets, probe_cdp_version, CdpSession};
 use crate::config::{ensure_private_dir, parse_cdp_url, which_in_path};
 use crate::protocol::{random_hex_8, sha256_hex, GwError, BROWSER_UNAVAILABLE, WORKER_FAILED};
 use crate::remote_mcp::generate_stealth_secret;
@@ -162,9 +162,13 @@ impl Drop for RunningWebLogin {
 pub const GOOGLE_ACCOUNT_CHOOSER_URL: &str =
     "https://accounts.google.com/AccountChooser?continue=https://gemini.google.com/app";
 
-/// Best-effort navigate the active Chrome login tab to Google's Account Chooser so
-/// `gwm login --force` lands directly on account switching instead of closing on the old session.
-pub async fn navigate_login_tab_to_account_chooser(cdp_url: &str) {
+/// URL that opens Google's AddSession flow directly so a new account can be added without
+/// signing out or clearing existing accounts (`/u/0`, `/u/1`, ...).
+pub const GOOGLE_ADD_SESSION_URL: &str =
+    "https://accounts.google.com/AddSession?continue=https://gemini.google.com/app";
+
+/// Best-effort navigate the active Chrome login tab to an explicit Google login/account URL.
+pub async fn navigate_login_tab_to_url(cdp_url: &str, target_url: &str) {
     let Ok((page_ws_url, _)) = resolve_login_page_ws(cdp_url).await else {
         return;
     };
@@ -177,11 +181,19 @@ pub async fn navigate_login_tab_to_account_chooser(cdp_url: &str) {
     let _ = session
         .send(
             "Page.navigate",
-            json!({"url": GOOGLE_ACCOUNT_CHOOSER_URL}),
+            json!({"url": target_url}),
             Duration::from_secs(3),
         )
         .await;
     session.close();
+}
+
+/// Best-effort navigate the active Chrome login tab to Google's Account Chooser so
+/// `gwm login --force` lands directly on account switching instead of closing on the old session.
+pub async fn navigate_login_tab_to_account_chooser(cdp_url: &str) {
+    let continue_url = default_gemini_app_url();
+    let url = format!("https://accounts.google.com/AccountChooser?continue={continue_url}");
+    navigate_login_tab_to_url(cdp_url, &url).await;
 }
 
 /// Start the temporary one-click Web Login HTTP/WS server bound to `host:port`,
@@ -501,7 +513,7 @@ async fn resolve_login_page_ws(cdp_url: &str) -> Result<(String, bool), GwError>
     let created = browser
         .send(
             "Target.createTarget",
-            json!({"url": GEMINI_APP_URL}),
+            json!({"url": default_gemini_app_url()}),
             Duration::from_secs(4),
         )
         .await?;
@@ -611,7 +623,7 @@ async fn bridge_ws_to_cdp(
     // Focus & foreground the real Chrome tab once on connect so clicks work cleanly.
     send_cdp("Page.bringToFront", json!({}));
     if needs_nav {
-        send_cdp("Page.navigate", json!({"url": GEMINI_APP_URL}));
+        send_cdp("Page.navigate", json!({"url": default_gemini_app_url()}));
     }
     // Query CSS visual viewport immediately so HiDPI / zoomed Chrome coordinates map 1:1.
     let _ = cdp_cmd_tx.send(

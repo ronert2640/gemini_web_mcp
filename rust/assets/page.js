@@ -1,16 +1,26 @@
 // Browser-evaluated Gemini Web DOM routines embedded into the Rust `gwm` binary.
 // Zero Node.js dependencies; executed directly inside Chromium via Runtime.evaluate.
 (function (payload) {
+  const iconLigatureRe = /^(?:check(?:_small)?|keyboard_arrow_(?:down|up|right|left)|expand_more|chevron_right|arrow_drop_down|close)$/iu;
+  function stripIconLines(text) {
+    return String(text || '')
+      .split(/\r?\n/u)
+      .map((part) => part.trim().replace(/\s+/gu, ' '))
+      .filter((part) => part && !iconLigatureRe.test(part));
+  }
+
   function readMenuOption(label, config) {
-    const lines = String(label || '').split(/\r?\n/u).map((part) => part.trim().replace(/\s+/gu, ' ')).filter(Boolean);
+    const lines = stripIconLines(label);
     const modelRe = config?.regex?.modelOption ? new RegExp(config.regex.modelOption, 'u') : /^4 (Carbon|Neon|Hydrogen)$/u;
     const autoRe = config?.regex?.autoOption ? new RegExp(config.regex.autoOption, 'iu') : /^(?:Auto|自动)$/iu;
     const effortMap = config?.effortLabels ?? { '低': 'low', '中': 'medium', '高': 'high', Low: 'low', Medium: 'medium', High: 'high' };
     const model = lines.map((part) => modelRe.exec(part)).filter(Boolean);
     if (model.length === 1) return { group: 'model', value: `gemini-4-${model[0][1].toLowerCase()}` };
-    if (autoRe.test(lines[0] ?? '')) return { group: 'model', value: 'auto' };
-    const value = effortMap[lines[0]];
-    return typeof value === 'string' ? { group: 'effort', value } : null;
+    if (lines.some((part) => autoRe.test(part))) return { group: 'model', value: 'auto' };
+    for (const part of lines) {
+      if (typeof effortMap[part] === 'string') return { group: 'effort', value: effortMap[part] };
+    }
+    return null;
   }
 
   function renderMarkdown(root, visible, excludedSelector) {
@@ -136,12 +146,15 @@
   if (location.origin === 'https://accounts.google.com') return error('not_authenticated');
   const path = location.pathname;
   const scoped = document[requestDocument];
-  const isThreadPath = /^\/app\/[a-zA-Z0-9_-]{8,128}$/u.test(path);
+  const expectedAppPath = (typeof args.appPath === 'string' && /^\/(?:u\/[0-9]\/)?app$/u.test(args.appPath))
+    ? args.appPath
+    : '/app';
+  const isThreadPath = new RegExp(`^${expectedAppPath.replace(/\//gu, '\\/')}\\/[a-zA-Z0-9_-]{8,128}$`, 'u').test(path);
   const taskThread = operation === 'state' && scoped?.task && scoped.sent.length === 1 && isThreadPath;
   const sessionThread = Boolean(args.sessionPath && path === args.sessionPath && isThreadPath);
   if (scoped?.thread && scoped.thread !== path) return error('unsafe_page');
   if (location.origin === 'https://www.google.com' && path.startsWith('/sorry/')) return error('web_limit');
-  if (location.origin !== 'https://gemini.google.com' || (path !== '/app' && !taskThread && !sessionThread) || location.search || location.hash) {
+  if (location.origin !== 'https://gemini.google.com' || (path !== expectedAppPath && !taskThread && !sessionThread) || location.search || location.hash) {
     return error('unsafe_page');
   }
   if (operation !== 'ready' && operation !== 'probe-ui' && !scoped) return error('unsafe_page');
@@ -156,6 +169,14 @@
       }
     }
     return true;
+  }
+  function viewportInfo() {
+    return {
+      w: Math.round(window.innerWidth || 0),
+      h: Math.round(window.innerHeight || 0),
+      dpr: Number(window.devicePixelRatio || 1),
+      mobile: Boolean(document.querySelector('.is-mobile')),
+    };
   }
   const all = (selector, scope = document) => Array.from(scope.querySelectorAll(selector)).filter(visible);
   function unique(selector) {
@@ -172,8 +193,19 @@
     const baseOffset = scoped?.baseQueries ?? 0;
     const roots = queryNodes[baseOffset + turn]?.querySelectorAll(S.queryText);
     if (roots?.length > 1) return false;
-    const lines = roots?.[0]?.querySelectorAll(S.queryTextLine);
-    return lines?.length ? Array.from(lines, (line) => line.textContent).join('\n') === scoped.sent[turn] : null;
+    const root = roots?.[0];
+    if (!root) return null;
+    const classicLines = root.querySelectorAll('p.query-text-line');
+    if (classicLines.length) {
+      return Array.from(classicLines, (line) => line.textContent).join('\n') === scoped.sent[turn];
+    }
+    const lines = root.querySelectorAll(S.queryTextLine);
+    if (lines.length) {
+      const joined = Array.from(lines, (line) => (line.textContent === '\u00a0' ? '' : line.textContent)).join('\n');
+      return joined === scoped.sent[turn] || joined.trimEnd() === scoped.sent[turn].trimEnd();
+    }
+    const fallback = (root.innerText || root.textContent || '').replace(/\r\n/gu, '\n').trim();
+    return fallback ? fallback === scoped.sent[turn].trim() : null;
   }
 
   function prefixMatches(turn) {
@@ -183,11 +215,21 @@
     return true;
   }
 
+  function isQuillEditor() {
+    return Boolean(editor && editor.classList.contains('ql-editor'));
+  }
+
   function editorText() {
     if (!editor) return null;
     const paragraphs = Array.from(editor.children);
-    if (paragraphs.length !== editor.childNodes.length || paragraphs.some((child) => child.tagName !== 'P')) return null;
-    return paragraphs.map((child) => child.textContent).join('\n');
+    if (paragraphs.length === editor.childNodes.length && paragraphs.every((child) => child.tagName === 'P')) {
+      return paragraphs.map((child) => child.textContent).join('\n');
+    }
+    if (isQuillEditor()) return null;
+    if (paragraphs.length === editor.childNodes.length && paragraphs.every((child) => child.tagName === 'P' || child.tagName === 'DIV')) {
+      return paragraphs.map((child) => child.textContent).join('\n');
+    }
+    return (editor.innerText ?? '').replace(/\r\n/gu, '\n').replace(/\n$/u, '');
   }
 
   function replaceEditor(text, inputType) {
@@ -209,7 +251,16 @@
     if (!draft || draft.editor !== editor || draft.path !== path || draft.turn !== queries
         || draft.turn !== responses.length || editorText() !== draft.text) return { cleared: false };
     delete scoped.draft;
-    replaceEditor('', 'deleteContentBackward');
+    if (isQuillEditor()) {
+      replaceEditor('', 'deleteContentBackward');
+    } else {
+      editor.focus();
+      try {
+        document.execCommand('selectAll', false, null);
+        document.execCommand('delete', false, null);
+      } catch {}
+      if (editor.textContent) replaceEditor('', 'deleteContentBackward');
+    }
     return { cleared: true };
   }
 
@@ -270,6 +321,7 @@
       modeButtonText: (button?.innerText ?? '').trim(),
       models: options.filter(({ option }) => option?.group === 'model').map(({ option }) => option.value),
       path,
+      viewport: viewportInfo(),
     };
   }
 
@@ -299,7 +351,7 @@
     if (!sessionThread && (responses.length || queries)) return error('fresh_chat_required');
     if (signedOut()) return { ready: false, login: document.readyState === 'complete' };
     if (sessionThread && document.readyState !== 'complete') return { ready: false };
-    if (!button || !editor) return { ready: false };
+    if (!button || !editor) return { ready: false, viewport: viewportInfo() };
     if (editor.textContent) return error('fresh_chat_required');
     document[requestDocument] = {
       sent: [],
@@ -308,7 +360,7 @@
       baseQueries: sessionThread ? queries : 0,
       baseResponses: sessionThread ? responses.length : 0,
     };
-    return { ready: true, responses: responses.length, queries, path };
+    return { ready: true, responses: responses.length, queries, path, viewport: viewportInfo() };
   }
 
   if (operation === 'task') {
@@ -348,10 +400,10 @@
       .map(({ element, option }) => [option.value, element.getAttribute('aria-checked') === 'true']);
     return { models: group('model'), efforts: group('effort') };
   }
-  const thinkingMenuRe = rx('thinkingMenu', '^(?:思考等级|Thinking level)$');
+  const thinkingMenuRe = rx('thinkingMenu', '^(?:思考等级|Thinking level)(?:\\b|\\s|$)');
   if (operation === 'model' || operation === 'effort' || operation === 'effort-menu') {
     const choices = operation === 'effort-menu'
-      ? all(S.overlayMenuItem).filter((item) => thinkingMenuRe.test(item.innerText.trim()))
+      ? all(S.overlayMenuItem).filter((item) => stripIconLines(item.innerText).some((line) => thinkingMenuRe.test(line)))
       : options.filter(({ option }) => option?.group === operation && option.value === args.value).map(({ element }) => element);
     if (choices.length > 1) return { clicked: false };
     if (!enabled(choices[0])) return { clicked: false };
@@ -359,21 +411,122 @@
     return { clicked: true };
   }
 
-  const modeHeaderRe = rx('modeButtonHeader', '^(?:Gemini)?(Carbon|Neon|Hydrogen)([中高低])?$', 'u');
+  const modeHeaderRe = rx('modeButtonHeader', '^(?:Gemini)?\\s*(Carbon|Neon|Hydrogen)\\s*([中高低]|Low|Medium|High)?$', 'u');
   function selectionOnButton() {
-    const text = (button?.innerText ?? '').trim();
+    const cleanLines = stripIconLines(button?.innerText ?? '');
+    const text = cleanLines.join('\n').trim();
     if (scoped.task) return args.effort === 'default' && 'gemini-4-' + text.toLowerCase() === args.model;
     const header = modeHeaderRe.exec(text);
     if (header) {
       const accessible = button.getAttribute('aria-label') ?? '';
       if (accessible.startsWith('打开模式选择器')
-          && accessible.replace(/ /gu, '') !== `打开模式选择器，当前模式为“${text}”`) return false;
+          && accessible.replace(/ /gu, '') !== `打开模式选择器，当前模式为“${text.replace(/ /gu, '')}”`) return false;
       return `gemini-4-${header[1].toLowerCase()}` === args.model
         && readMenuOption(header[2] ?? '低', manifest)?.value === args.effort;
     }
-    const [model, effort, unexpected] = text.split(/\r?\n/u).map((part) => part.trim()).filter(Boolean);
+    const tokens = cleanLines.flatMap((line) => line.split(/\s+/u)).filter(Boolean);
+    if (tokens.length > 1 && (tokens[0] === '4' || /^Gemini$/iu.test(tokens[0]))) tokens.shift();
+    const [model, effort, unexpected] = tokens;
     const shown = readMenuOption(effort ?? '', manifest)?.value ?? (effort ? null : 'low');
     return !unexpected && `gemini-4-${model?.toLowerCase()}` === args.model && shown === args.effort;
+  }
+
+  if (operation === 'verify-selection') {
+    const overlayOpen = radios.length > 0 || all(S.overlayMenuItem).length > 0;
+    return {
+      ok: Boolean(button && !overlayOpen && selectionOnButton()),
+      overlayOpen,
+      buttonText: (button?.innerText ?? '').trim(),
+      viewport: viewportInfo(),
+    };
+  }
+
+  if (operation === 'close-overlay') {
+    const backdrop = all('.cdk-overlay-backdrop')[0];
+    if (backdrop) {
+      backdrop.click();
+      return { clicked: true };
+    }
+    const safeArea = all('main, rich-textarea, .input-area')[0];
+    if (safeArea) {
+      safeArea.click();
+      return { clicked: true };
+    }
+    return { clicked: false };
+  }
+
+  if (operation === 'attach-file') {
+    if (signedOut()) return error('not_authenticated');
+    const inp = document.querySelector('uploader input[type="file"][accept*=".txt"]')
+      || document.querySelector('images-files-uploader input[type="file"][accept*=".txt"]')
+      || document.querySelector('input[type="file"][accept*=".txt"]')
+      || Array.from(document.querySelectorAll('input[type="file"]')).find((el) => {
+        const acc = (el.getAttribute('accept') || '').trim();
+        return !acc || acc.includes('.txt') || acc.includes('text/plain') || acc.includes('*/*');
+      });
+    if (!inp) return { ok: false, reason: 'no_file_input' };
+    try {
+      const dt = new DataTransfer();
+      const file = new File([String(args.content ?? '')], String(args.filename || 'context.txt'), {
+        type: 'text/plain;charset=utf-8',
+      });
+      dt.items.add(file);
+      inp.files = dt.files;
+      inp.dispatchEvent(new Event('change', { bubbles: true }));
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, reason: String(e?.message || e) };
+    }
+  }
+
+  if (operation === 'attach-status') {
+    const stem = String(args.stem || '');
+    const wrap = document.querySelector('.attachment-preview-wrapper');
+    const text = (wrap?.innerText ?? '').trim();
+    const rawText = (wrap?.textContent ?? '').trim();
+    const removeBtns = stem
+      ? Array.from(document.querySelectorAll('button[aria-label]'))
+          .filter((b) => b.isConnected && (b.getAttribute('aria-label') || '').includes(stem))
+      : [];
+    const closeMatched = removeBtns.length > 0;
+    const descMatched = stem
+      ? Array.from(document.querySelectorAll('[id^="cdk-describedby-message"]'))
+          .some((el) => (el.textContent || '').includes(stem))
+      : false;
+    const chip = removeBtns[0]?.parentElement?.parentElement || removeBtns[0]?.parentElement;
+    const uploading = wrap
+      ? (all('mat-spinner,mat-progress-spinner,mat-progress-bar,[role="progressbar"]', wrap).length > 0
+        || Boolean(wrap.querySelector('.gem-attachment-content.loading')))
+      : (chip
+        ? chip.querySelectorAll('mat-spinner,mat-progress-spinner,mat-progress-bar,[role="progressbar"]').length > 0
+        : false);
+    const attached = Boolean(stem && (
+      (wrap && (text.includes(stem) || rawText.includes(stem) || descMatched))
+      || closeMatched
+    ));
+    return { attached, uploading, text: text || (removeBtns[0]?.getAttribute('aria-label') ?? '') };
+  }
+
+  if (operation === 'clear-attachments') {
+    const wrap = document.querySelector('.attachment-preview-wrapper');
+    let removed = 0;
+    if (wrap) {
+      const btns = all(
+        'button[aria-label*="Remove" i],button[aria-label*="移除"],button[aria-label*="Delete" i],button[aria-label*="删除"],button[aria-label*="Cancel" i],button[aria-label*="取消"],button[aria-label*="close" i],.gem-attachment-close-button button',
+        wrap,
+      );
+      for (const b of btns) {
+        b.click();
+        removed += 1;
+      }
+    } else {
+      const btns = Array.from(document.querySelectorAll('button[aria-label*="移除“"],button[aria-label*="Remove "]'));
+      for (const b of btns) {
+        b.click();
+        removed += 1;
+      }
+    }
+    return { removed };
   }
 
   if (operation === 'fill' || operation === 'send') {
@@ -395,10 +548,23 @@
       if (editor.textContent) return error(scoped.task ? 'fresh_chat_required' : 'prompt_mismatch');
       scoped.draft = { editor, path, turn: queries, text: args.text };
       editor.focus();
-      replaceEditor(args.text, 'insertText');
-      return {};
+      if (isQuillEditor()) {
+        replaceEditor(args.text, 'insertText');
+        return {};
+      }
+      try {
+        const dt = new DataTransfer();
+        dt.setData('text/plain', args.text);
+        editor.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt }));
+        return { pasted: true };
+      } catch {}
+      return { needsCdpInsert: true };
     }
-    if (editorText() !== args.text) return error('prompt_mismatch');
+    const currentText = editorText();
+    const textMatches = isQuillEditor()
+      ? currentText === args.text
+      : (currentText === args.text || (typeof currentText === 'string' && currentText.trimEnd() === String(args.text).trimEnd()));
+    if (!textMatches) return error('prompt_mismatch');
     const send = all(S.sendButton);
     if (send.length > 1) return error('unsafe_ui');
     if (!enabled(send[0])) return { submitted: false };
@@ -431,8 +597,10 @@
 
     // Render body both on complete AND incrementally while streaming when latest response exists.
     const shouldRenderBody = complete || (Boolean(args.streaming) && verified && queryMatches === true && Boolean(latest));
-    const roots = shouldRenderBody && latest ? all(S.responseMarkdown, latest)
+    const mdNodes = latest ? all(S.responseMarkdown, latest)
       .filter((element) => !element.closest(S.nestedMarkdownExclusions)) : [];
+    const effectiveRoots = mdNodes.length ? mdNodes : (latest ? [latest] : []);
+    const roots = shouldRenderBody ? effectiveRoots : [];
     const body = roots.map((root) => renderMarkdown(root, visible, S.excludedMarkdown)).filter(Boolean).join('\n\n');
 
     let thoughts = '';
@@ -449,8 +617,17 @@
       }
       if (body.length < 260 && genericError.test(body) && !body.includes('```')) return webFailure(body, 'web_error');
     }
+    const mdLen = mdNodes.length
+      ? mdNodes.reduce((n, el) => n + (el.textContent || '').trim().length, 0)
+      : (latest ? renderMarkdown(latest, visible, S.excludedMarkdown).length : 0);
+    const thoughtLen = (latest && S.thoughtsContainer)
+      ? all(S.thoughtsContainer, latest)
+          .filter((el, idx, arr) => !arr.some((other, oi) => oi !== idx && other.contains(el)))
+          .reduce((n, el) => n + (el.textContent || '').trim().length, 0)
+      : 0;
+    const liveChars = mdLen + thoughtLen;
     return {
-      path: scoped.task ? '/app' : path,
+      path: scoped.task ? '/app' : (path === expectedAppPath ? '/app' : path),
       thread: scoped.thread || (isThreadPath ? path : null),
       task: !!scoped.task,
       queries: queries - (scoped.baseQueries ?? 0),
@@ -459,8 +636,10 @@
       generating,
       body,
       thoughts,
+      liveChars,
       queryMatches,
       temporary: mode.history,
+      viewport: viewportInfo(),
     };
   }
   return error('internal_error');

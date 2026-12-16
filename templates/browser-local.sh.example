@@ -22,6 +22,7 @@ CHROME_ARGS=(
   "--disable-background-networking"
   "--disable-component-update"
   "--disable-sync"
+  "--force-device-scale-factor=1"
   "--window-size=1280,900"
   "about:blank"
 )

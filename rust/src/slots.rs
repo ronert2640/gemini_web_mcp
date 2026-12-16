@@ -1,23 +1,24 @@
 //! Cooperative Linux `flock` slot pool, `GW_PACE_FILE` monotonic pacing & 429 cooldown,
 //! and fast `posix_spawn` (`POSIX_SPAWN_SETSID`) worker dispatch with disconnect cancellation & kill-on-drop.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::CString;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::{FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
 use tokio::io::unix::AsyncFd;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::unix::pipe;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 
 use crate::cdp::{
-    execute_cdp_request, probe_cdp_version, CdpRunOptions, CdpStreamEvent, WarmTabPool,
+    default_upload_threshold_u16, emit_diag, execute_cdp_request, probe_cdp_version,
+    CdpRunOptions, CdpStreamEvent, RateLimitHook, WarmTabPool,
 };
 use crate::config::{
     default_login_lease_path, default_runtime_lock_dir, ensure_private_dir, parse_cdp_url,
@@ -77,10 +78,48 @@ pub fn monotonic_ms() -> u64 {
         .saturating_add((ts.tv_nsec as u64) / 1_000_000)
 }
 
-/// Cooperative `GW_PACE_FILE` monotonic pacing & 429 cooldown admission check.
+fn random_jitter_ms(max_ms: u64) -> u64 {
+    if max_ms == 0 {
+        return 0;
+    }
+    let mut bytes = [0u8; 8];
+    if getrandom::getrandom(&mut bytes).is_err() {
+        return 0;
+    }
+    u64::from_le_bytes(bytes) % (max_ms + 1)
+}
+
+fn parse_pace_record(raw: &str) -> (u64, u32, u32) {
+    let mut parts = raw.split_whitespace();
+    let after = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+    let consec_limits = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    let consec_ok = parts.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+    (after, consec_limits, consec_ok)
+}
+
+/// Escalating 429 cooldown schedule: 60s -> 180s -> 600s (`/sorry/` -> 1800s).
+pub fn escalated_limit_cooldown_sec(consec_limits: u32) -> u64 {
+    match consec_limits {
+        0 | 1 => 60,
+        2 => 180,
+        _ => 600,
+    }
+}
+
+/// Cooperative `GW_PACE_FILE` monotonic pacing & exponential 429 cooldown admission check.
 pub fn admit_pace_with_clock<F: Fn() -> u64>(
     pace_path: Option<&Path>,
     failure: Option<&str>,
+    clock_ms: F,
+) -> Result<bool, GwError> {
+    admit_pace_jittered(pace_path, failure, 0, clock_ms)
+}
+
+/// Jittered cooperative `GW_PACE_FILE` admission & exponential circuit breaker (`60s -> 180s -> 600s`, `/sorry/` -> `1800s`).
+pub fn admit_pace_jittered<F: Fn() -> u64>(
+    pace_path: Option<&Path>,
+    failure: Option<&str>,
+    jitter_max_ms: u64,
     clock_ms: F,
 ) -> Result<bool, GwError> {
     let Some(path) = pace_path else {
@@ -132,27 +171,46 @@ pub fn admit_pace_with_clock<F: Fn() -> u64>(
     }
 
     let current = clock_ms();
-    let mut buf = [0u8; 32];
+    let mut buf = [0u8; 64];
     let n = unsafe { libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
-    let mut after: u64 = if n > 0 {
+    let (mut after, mut consec_limits, mut consec_ok) = if n > 0 {
         let s = std::str::from_utf8(&buf[..n as usize]).unwrap_or("0").trim();
-        s.parse::<u64>().unwrap_or(0)
+        parse_pace_record(s)
     } else {
-        0
+        (0, 0, 0)
     };
-    if after > current.saturating_add(60_000) {
+    // Allow up to 1,900s (covering 1800s /sorry/ circuit breaker) before treating stamp as corrupt/clock-jump.
+    if after > current.saturating_add(1_900_000) {
         after = 0;
+        consec_limits = 0;
     }
     if failure.is_none() && current < after {
         return Ok(false);
     }
 
-    let delay_sec = match failure {
-        Some(tag) => cooldown_seconds(tag).unwrap_or(2),
-        None => 2,
+    let delay_ms = match failure {
+        Some("GW_WEB_SORRY") => {
+            consec_limits = consec_limits.saturating_add(1).max(3);
+            consec_ok = 0;
+            1_800_000
+        }
+        Some("GW_WEB_LIMIT") => {
+            consec_limits = consec_limits.saturating_add(1);
+            consec_ok = 0;
+            escalated_limit_cooldown_sec(consec_limits).saturating_mul(1000)
+        }
+        Some(tag) => {
+            consec_ok = 0;
+            cooldown_seconds(tag).unwrap_or(2).saturating_mul(1000)
+        }
+        None => 2000u64.saturating_add(random_jitter_ms(jitter_max_ms)),
     };
-    let next_stamp = after.max(current.saturating_add(delay_sec.saturating_mul(1000)));
-    let stamp_str = next_stamp.to_string();
+    let next_stamp = after.max(current.saturating_add(delay_ms));
+    let stamp_str = if consec_limits == 0 && consec_ok == 0 {
+        next_stamp.to_string()
+    } else {
+        format!("{next_stamp} {consec_limits} {consec_ok}")
+    };
     let stamp_bytes = stamp_str.as_bytes();
     let written = unsafe {
         libc::pwrite(
@@ -169,6 +227,82 @@ pub fn admit_pace_with_clock<F: Fn() -> u64>(
         return Err(GwError::bad_gateway(WORKER_FAILED));
     }
     Ok(true)
+}
+
+/// Record a successful completion in `pace_path`; after 3 consecutive successes, resets `consecutive_limits`.
+pub fn record_pace_success(pace_path: Option<&Path>) {
+    let Some(path) = pace_path else {
+        return;
+    };
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return;
+    };
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return;
+    }
+    if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+        let mut buf = [0u8; 64];
+        let n = unsafe { libc::pread(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len(), 0) };
+        if n > 0 {
+            let s = std::str::from_utf8(&buf[..n as usize]).unwrap_or("0").trim();
+            let (after, mut consec_limits, mut consec_ok) = parse_pace_record(s);
+            if consec_limits > 0 {
+                consec_ok = consec_ok.saturating_add(1);
+                if consec_ok >= 3 {
+                    consec_limits = 0;
+                    consec_ok = 0;
+                }
+                let out = if consec_limits == 0 && consec_ok == 0 {
+                    after.to_string()
+                } else {
+                    format!("{after} {consec_limits} {consec_ok}")
+                };
+                let bytes = out.as_bytes();
+                let _ = unsafe {
+                    libc::pwrite(fd, bytes.as_ptr() as *const libc::c_void, bytes.len(), 0)
+                };
+                let _ = unsafe { libc::ftruncate(fd, bytes.len() as libc::off_t) };
+            }
+        }
+    }
+    unsafe {
+        libc::close(fd);
+    }
+}
+
+/// Read-only check for whether global pace/cooldown is currently active.
+pub fn is_pace_cooling_down<F: Fn() -> u64>(pace_path: Option<&Path>, clock_ms: F) -> bool {
+    let Some(path) = pace_path else {
+        return false;
+    };
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let current = clock_ms();
+    let (after, _, _) = parse_pace_record(text.trim());
+    after <= current.saturating_add(1_900_000) && current < after
+}
+
+/// Returns remaining cooldown in ms when an active 429/`/sorry/` circuit breaker (`consec_limits > 0`) is in effect.
+pub fn active_limit_cooldown_remaining_ms<F: Fn() -> u64>(
+    pace_path: Option<&Path>,
+    clock_ms: F,
+) -> Option<u64> {
+    let path = pace_path?;
+    let text = std::fs::read_to_string(path).ok()?;
+    let current = clock_ms();
+    let (after, consec_limits, _) = parse_pace_record(text.trim());
+    if consec_limits > 0 && after <= current.saturating_add(1_900_000) && current < after {
+        Some(after - current)
+    } else {
+        None
+    }
 }
 
 pub fn default_pace_file() -> Option<PathBuf> {
@@ -972,6 +1106,16 @@ fn open_flock_file(path: &Path, shared: bool) -> Result<Option<RawFd>, GwError> 
     Ok(Some(fd))
 }
 
+struct FlockFdGuard(RawFd);
+
+impl Drop for FlockFdGuard {
+    fn drop(&mut self) {
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
 struct CdpSlotLease {
     slot: usize,
     global_fd: RawFd,
@@ -989,8 +1133,25 @@ impl Drop for CdpSlotLease {
     }
 }
 
-/// Cooperative in-process Rust CDP slot pool sharing `alpha-mcp*.lock`, `GWM_PACE_FILE`,
-/// `/run/gemini-console/approved` login lease, and optional `WarmTabPool`.
+/// Default account-level sliding 60s RPM cap (`GWM_MAX_RPM`, 0 disables).
+pub fn default_max_rpm() -> usize {
+    std::env::var("GWM_MAX_RPM")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(12)
+}
+
+/// Default concurrent heavy (`carbon` + `high`) reasoning slot cap (`GWM_MAX_HEAVY_SLOTS`, 0 disables).
+pub fn default_max_heavy_slots() -> usize {
+    std::env::var("GWM_MAX_HEAVY_SLOTS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(3)
+}
+
+/// Cooperative in-process Rust CDP slot pool sharing `alpha-mcp*.lock`, jittered `GWM_PACE_FILE`,
+/// `/run/gemini-console/approved` login lease, sliding RPM limiter, heavy-slot cap, short UI mutex,
+/// and hardened optional `WarmTabPool`.
 #[derive(Clone)]
 pub struct LocalCdpPool {
     pub cdp_url: String,
@@ -1001,6 +1162,11 @@ pub struct LocalCdpPool {
     pub pace_file: Option<PathBuf>,
     pub selectors: serde_json::Value,
     pub warm_pool: Option<WarmTabPool>,
+    pub max_rpm: usize,
+    pub upload_threshold_u16: usize,
+    ui_op_lock: Arc<Mutex<()>>,
+    rpm_window: Arc<Mutex<VecDeque<Instant>>>,
+    heavy_sem: Option<Arc<Semaphore>>,
     busy: Arc<AtomicUsize>,
     cursor: Arc<AtomicUsize>,
 }
@@ -1012,6 +1178,29 @@ impl LocalCdpPool {
         pace_file: Option<PathBuf>,
         selectors_path: Option<&Path>,
         enable_warm_pool: bool,
+    ) -> Result<Self, GwError> {
+        Self::new_with_limits(
+            cdp_url,
+            slots,
+            pace_file,
+            selectors_path,
+            enable_warm_pool,
+            default_max_rpm(),
+            default_max_heavy_slots(),
+            default_upload_threshold_u16(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_limits(
+        cdp_url: String,
+        slots: usize,
+        pace_file: Option<PathBuf>,
+        selectors_path: Option<&Path>,
+        enable_warm_pool: bool,
+        max_rpm: usize,
+        max_heavy_slots: usize,
+        upload_threshold_u16: usize,
     ) -> Result<Self, GwError> {
         let ep = parse_cdp_url(&cdp_url)?;
         if !(1..=MAX_WORKERS).contains(&slots) {
@@ -1025,6 +1214,11 @@ impl LocalCdpPool {
         } else {
             None
         };
+        let heavy_sem = if max_heavy_slots > 0 {
+            Some(Arc::new(Semaphore::new(max_heavy_slots.min(slots))))
+        } else {
+            None
+        };
         Ok(Self {
             cdp_url: ep.http_base,
             slots,
@@ -1034,6 +1228,11 @@ impl LocalCdpPool {
             pace_file,
             selectors,
             warm_pool,
+            max_rpm,
+            upload_threshold_u16,
+            ui_op_lock: Arc::new(Mutex::new(())),
+            rpm_window: Arc::new(Mutex::new(VecDeque::new())),
+            heavy_sem,
             busy: Arc::new(AtomicUsize::new(0)),
             cursor: Arc::new(AtomicUsize::new(0)),
         })
@@ -1095,11 +1294,49 @@ impl LocalCdpPool {
         true
     }
 
+    async fn admit_rpm_budget(&self, deadline: Instant) -> Result<(), GwError> {
+        if self.max_rpm == 0 {
+            return Ok(());
+        }
+        loop {
+            if Instant::now() >= deadline {
+                return Err(GwError::rate_limited(BUSY));
+            }
+            let wait_for = {
+                let mut q = self.rpm_window.lock().await;
+                let now = Instant::now();
+                while let Some(&front) = q.front() {
+                    if now.duration_since(front) >= Duration::from_secs(60) {
+                        q.pop_front();
+                    } else {
+                        break;
+                    }
+                }
+                if q.len() < self.max_rpm {
+                    q.push_back(now);
+                    None
+                } else {
+                    let oldest = *q.front().unwrap();
+                    Some(
+                        Duration::from_secs(60)
+                            .saturating_sub(now.duration_since(oldest))
+                            .min(Duration::from_millis(250)),
+                    )
+                }
+            };
+            match wait_for {
+                None => return Ok(()),
+                Some(d) => tokio::time::sleep(d.max(Duration::from_millis(25))).await,
+            }
+        }
+    }
+
     async fn acquire_slot(&self, timeout: Duration) -> Result<CdpSlotLease, GwError> {
         let _ = ensure_private_dir(&self.runtime_dir);
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            if std::time::Instant::now() >= deadline {
+            let now = std::time::Instant::now();
+            if now >= deadline {
                 return Err(if self.is_login_lease_active() {
                     GwError::rate_limited(BUSY)
                 } else {
@@ -1109,6 +1346,14 @@ impl LocalCdpPool {
             if self.is_login_lease_active() {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
+            }
+            let rem_ms = deadline.saturating_duration_since(now).as_millis() as u64;
+            if let Some(cool_rem_ms) =
+                active_limit_cooldown_remaining_ms(self.pace_file.as_deref(), monotonic_ms)
+            {
+                if cool_rem_ms > rem_ms {
+                    return Err(GwError::rate_limited(crate::protocol::WEB_LIMIT));
+                }
             }
             let Some(global_fd) = open_flock_file(&self.global_lock_path(), true)? else {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1130,7 +1375,8 @@ impl LocalCdpPool {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
-            match admit_pace_with_clock(self.pace_file.as_deref(), None, monotonic_ms) {
+            // Jittered 2.0s..3.5s CSPRNG pace admission (avoids mechanical fixed-interval fingerprints).
+            match admit_pace_jittered(self.pace_file.as_deref(), None, 1500, monotonic_ms) {
                 Ok(true) => {
                     if self.is_login_lease_active() {
                         unsafe {
@@ -1139,6 +1385,13 @@ impl LocalCdpPool {
                         }
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
+                    }
+                    if let Err(e) = self.admit_rpm_budget(deadline).await {
+                        unsafe {
+                            libc::close(slot_fd);
+                            libc::close(global_fd);
+                        }
+                        return Err(e);
                     }
                     self.busy.fetch_add(1, Ordering::Relaxed);
                     return Ok(CdpSlotLease {
@@ -1171,11 +1424,45 @@ impl LocalCdpPool {
             return;
         }
         for _ in 0..100 {
-            match admit_pace_with_clock(self.pace_file.as_deref(), Some(tag), monotonic_ms) {
+            match admit_pace_jittered(self.pace_file.as_deref(), Some(tag), 0, monotonic_ms) {
                 Ok(true) | Err(_) => return,
                 Ok(false) => tokio::time::sleep(Duration::from_millis(10)).await,
             }
         }
+    }
+
+    fn build_rate_limit_hook(
+        &self,
+        slot: usize,
+        recorded: Arc<AtomicBool>,
+    ) -> Option<RateLimitHook> {
+        let pace_file = self.pace_file.clone()?;
+        Some(RateLimitHook(Arc::new(move |is_sorry: bool| {
+            let tag = if is_sorry {
+                "GW_WEB_SORRY"
+            } else {
+                "GW_WEB_LIMIT"
+            };
+            emit_diag(
+                "rate_limit",
+                serde_json::json!({
+                    "slot": slot,
+                    "sorry": is_sorry,
+                    "tag": tag,
+                }),
+            );
+            // Immediate synchronous atomic cooldown write (< 5ms, before waiting for tab close).
+            for _ in 0..20 {
+                match admit_pace_jittered(Some(&pace_file), Some(tag), 0, monotonic_ms) {
+                    Ok(true) => {
+                        recorded.store(true, Ordering::SeqCst);
+                        break;
+                    }
+                    Err(_) => break,
+                    Ok(false) => std::thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        })))
     }
 
     pub async fn run_call(
@@ -1185,32 +1472,108 @@ impl LocalCdpPool {
         stream_tx: Option<mpsc::UnboundedSender<CdpStreamEvent>>,
     ) -> Result<WorkerEnvelope, GwError> {
         let start = std::time::Instant::now();
-        let lease = self.acquire_slot(timeout).await?;
+        let is_heavy = req.model == "gemini-4-carbon" && req.effort == "high";
+        let _heavy_permit = if is_heavy {
+            if let Some(ref sem) = self.heavy_sem {
+                match tokio::time::timeout(timeout, sem.clone().acquire_owned()).await {
+                    Ok(Ok(p)) => Some(p),
+                    _ => return Err(GwError::timeout()),
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let remaining_after_heavy = timeout.saturating_sub(start.elapsed());
+        if remaining_after_heavy.is_zero() {
+            return Err(GwError::timeout());
+        }
+        let lease = self.acquire_slot(remaining_after_heavy).await?;
         let remaining = timeout.saturating_sub(start.elapsed());
         if remaining.is_zero() {
             return Err(GwError::timeout());
         }
         let mut bounded_req = req.clone();
         bounded_req.timeout_sec = remaining.as_secs().max(1);
-        let opts = CdpRunOptions::default_for(self.cdp_url.clone(), lease.slot, self.selectors.clone());
-        let res = execute_cdp_request(&bounded_req, &opts, self.warm_pool.as_ref(), stream_tx).await;
-        if let Err(ref err) = res {
-            self.record_failure(err.code).await;
+        let rate_limit_recorded = Arc::new(AtomicBool::new(false));
+        let mut opts =
+            CdpRunOptions::default_for(self.cdp_url.clone(), lease.slot, self.selectors.clone());
+        opts.upload_threshold_u16 = self.upload_threshold_u16;
+        opts.pace_file = self.pace_file.clone();
+        opts.ui_op_lock = Some(self.ui_op_lock.clone());
+        opts.on_rate_limit = self.build_rate_limit_hook(lease.slot, rate_limit_recorded.clone());
+
+        let res = Box::pin(execute_cdp_request(
+            &bounded_req,
+            &opts,
+            self.warm_pool.as_ref(),
+            stream_tx,
+        ))
+        .await;
+        match &res {
+            Ok(_) => record_pace_success(self.pace_file.as_deref()),
+            Err(err) => {
+                // Skip duplicate cooldown write if on_rate_limit already wrote it for this request.
+                if !rate_limit_recorded.load(Ordering::SeqCst) {
+                    self.record_failure(err.code).await;
+                }
+            }
         }
         let slot_for_warm = lease.slot;
+        let ok_to_warm = res.is_ok();
         drop(lease);
 
-        // Asynchronously warm next fresh blank tab in background if WarmTabPool is enabled.
-        if let Some(ref wp) = self.warm_pool {
-            let wp_c = wp.clone();
-            let opts_c = CdpRunOptions::default_for(
-                self.cdp_url.clone(),
-                slot_for_warm,
-                self.selectors.clone(),
-            );
-            tokio::spawn(async move {
-                wp_c.warm_slot(opts_c).await;
-            });
+        // Hardened WarmTabPool invariant: NEVER warm after any error, during login-lease,
+        // or during global cooldown; and always acquire slot lock + jittered pace first!
+        if ok_to_warm {
+            if let Some(ref wp) = self.warm_pool {
+                if !self.is_login_lease_active()
+                    && !is_pace_cooling_down(self.pace_file.as_deref(), monotonic_ms)
+                {
+                    let pool_c = self.clone();
+                    let wp_c = wp.clone();
+                    tokio::spawn(async move {
+                        if pool_c.is_login_lease_active()
+                            || is_pace_cooling_down(pool_c.pace_file.as_deref(), monotonic_ms)
+                        {
+                            return;
+                        }
+                        let Ok(Some(gfd)) = open_flock_file(&pool_c.global_lock_path(), true)
+                        else {
+                            return;
+                        };
+                        let _gfd_guard = FlockFdGuard(gfd);
+                        let Ok(Some(sfd)) =
+                            open_flock_file(&pool_c.slot_lock_path(slot_for_warm), false)
+                        else {
+                            return;
+                        };
+                        let _sfd_guard = FlockFdGuard(sfd);
+                        let pace_ok = matches!(
+                            admit_pace_jittered(
+                                pool_c.pace_file.as_deref(),
+                                None,
+                                1500,
+                                monotonic_ms
+                            ),
+                            Ok(true)
+                        );
+                        if pace_ok && !pool_c.is_login_lease_active() {
+                            let warm_recorded = Arc::new(AtomicBool::new(false));
+                            let mut opts_c = CdpRunOptions::default_for(
+                                pool_c.cdp_url.clone(),
+                                slot_for_warm,
+                                pool_c.selectors.clone(),
+                            );
+                            opts_c.pace_file = pool_c.pace_file.clone();
+                            opts_c.on_rate_limit =
+                                pool_c.build_rate_limit_hook(slot_for_warm, warm_recorded);
+                            wp_c.warm_slot(opts_c).await;
+                        }
+                    });
+                }
+            }
         }
         res
     }
@@ -1343,7 +1706,7 @@ impl WorkerBackend {
         stream_tx: Option<mpsc::UnboundedSender<CdpStreamEvent>>,
     ) -> Result<WorkerEnvelope, GwError> {
         match self {
-            Self::LocalCdp(pool) => pool.run_call(req, timeout, stream_tx).await,
+            Self::LocalCdp(pool) => Box::pin(pool.run_call(req, timeout, stream_tx)).await,
             Self::ExternalWorkers(pool) => {
                 let env = run_worker_call(pool, req, timeout).await?;
                 if let Some(tx) = stream_tx {

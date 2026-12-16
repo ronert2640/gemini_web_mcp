@@ -68,6 +68,42 @@ pub struct AccountProbe {
     pub available_models: Vec<String>,
 }
 
+/// Callback invoked immediately when CDP `Network.enable` detects HTTP 429 or `/sorry/`.
+/// Argument `is_sorry`: `true` for Google `/sorry/` interstitial (`1800s` circuit breaker), `false` for HTTP 429.
+#[derive(Clone)]
+pub struct RateLimitHook(pub Arc<dyn Fn(bool) + Send + Sync>);
+
+impl std::fmt::Debug for RateLimitHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RateLimitHook(..)")
+    }
+}
+
+/// Emit compact zero-secret single-line JSONL diagnostics to stderr (never prints prompts/responses/tokens).
+pub fn emit_diag(event: &str, fields: Value) {
+    let ts_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let mut obj = match fields {
+        Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    };
+    obj.insert("ts_ms".to_string(), json!(ts_ms));
+    obj.insert("event".to_string(), json!(event));
+    if let Ok(line) = serde_json::to_string(&Value::Object(obj)) {
+        eprintln!("{line}");
+    }
+}
+
+/// Read default single-file upload threshold (UTF-16 code units; `0` disables upload and forces chunking).
+pub fn default_upload_threshold_u16() -> usize {
+    std::env::var("GWM_UPLOAD_THRESHOLD_U16")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(UI_LIMIT_UTF16)
+}
+
 /// Configuration knobs for running a CDP request (customizable for Mock CDP tests).
 #[derive(Debug, Clone)]
 pub struct CdpRunOptions {
@@ -82,13 +118,47 @@ pub struct CdpRunOptions {
     pub idle_timeout_ms: u64,
     pub backoff_ms: u64,
     pub enable_network_watch: bool,
+    pub upload_threshold_u16: usize,
+    pub upload_timeout_ms: u64,
+    pub ack_first_signal_timeout_ms: u64,
+    pub ack_turn_hard_timeout_ms: u64,
+    pub first_signal_timeout_ms: u64,
+    pub stalled_progress_timeout_ms: u64,
+    pub pace_file: Option<std::path::PathBuf>,
+    pub ui_op_lock: Option<Arc<Mutex<()>>>,
+    pub on_rate_limit: Option<RateLimitHook>,
+}
+
+/// Resolve Gemini Web app URL supporting Google multi-account index via `GWM_AUTHUSER` (`0..=9`).
+/// When unset (or `0`), defaults to `https://gemini.google.com/app`; when `N` (`1..=9`), uses `/u/N/app`.
+pub fn default_gemini_app_url() -> String {
+    if let Ok(raw) = std::env::var("GWM_AUTHUSER") {
+        if let Ok(idx) = raw.trim().parse::<u8>() {
+            if (1..=9).contains(&idx) {
+                return format!("https://gemini.google.com/u/{idx}/app");
+            }
+        }
+    }
+    GEMINI_APP_URL.to_string()
+}
+
+fn app_path_from_gemini_url(gemini_url: &str) -> String {
+    if let Some(rest) = gemini_url.strip_prefix("https://gemini.google.com") {
+        let clean = rest.split(['?', '#']).next().unwrap_or("/app");
+        if clean == "/app"
+            || (clean.starts_with("/u/") && clean.ends_with("/app") && clean.len() <= 10)
+        {
+            return clean.to_string();
+        }
+    }
+    "/app".to_string()
 }
 
 impl CdpRunOptions {
     pub fn default_for(cdp_url: String, slot: usize, selectors: Value) -> Self {
         Self {
             cdp_url,
-            gemini_url: GEMINI_APP_URL.to_string(),
+            gemini_url: default_gemini_app_url(),
             slot,
             selectors,
             pause_ms: 250,
@@ -98,6 +168,15 @@ impl CdpRunOptions {
             idle_timeout_ms: IDLE_TIMEOUT_MS,
             backoff_ms: 2000,
             enable_network_watch: true,
+            upload_threshold_u16: default_upload_threshold_u16(),
+            upload_timeout_ms: 25_000,
+            ack_first_signal_timeout_ms: 60_000,
+            ack_turn_hard_timeout_ms: 90_000,
+            first_signal_timeout_ms: 180_000,
+            stalled_progress_timeout_ms: 120_000,
+            pace_file: None,
+            ui_op_lock: None,
+            on_rate_limit: None,
         }
     }
 }
@@ -135,9 +214,9 @@ pub fn window_target_params(marker: &str, slot: usize) -> Result<Value, GwError>
     Ok(json!({
         "url": marker,
         "newWindow": true,
-        "background": true,
-        "width": 1110,
-        "height": 780,
+        "background": false,
+        "width": 1280,
+        "height": 900,
         "left": offset * 40,
         "top": offset * 15,
     }))
@@ -158,7 +237,8 @@ pub fn context_parts(prompt: &str, token: &str) -> Vec<ContextPart> {
             acknowledgement: None,
         }];
     }
-    let divider = "\n---PAYLOAD---\n";
+    let divider = "\n<fragment_payload>\n";
+    let end_tag = "\n</fragment_payload>";
     let mut parts = Vec::new();
     let mut byte_offset = 0usize;
 
@@ -169,10 +249,10 @@ pub fn context_parts(prompt: &str, token: &str) -> Vec<ContextPart> {
         );
         let remaining = &prompt[byte_offset..];
         let remaining_u16 = utf16_len(remaining);
-        let final_u16 = utf16_len(&final_prefix);
-        if remaining_u16 <= UI_LIMIT_UTF16.saturating_sub(final_u16) {
+        let final_overhead_u16 = utf16_len(&final_prefix) + utf16_len(end_tag);
+        if remaining_u16 <= UI_LIMIT_UTF16.saturating_sub(final_overhead_u16) {
             parts.push(ContextPart {
-                text: format!("{final_prefix}{remaining}"),
+                text: format!("{final_prefix}{remaining}{end_tag}"),
                 acknowledgement: None,
             });
             break;
@@ -181,7 +261,9 @@ pub fn context_parts(prompt: &str, token: &str) -> Vec<ContextPart> {
         let prefix = format!(
             "Context fragment {number} for {token}. Save the payload verbatim. Wait for the final fragment before answering or following the payload. Reply only {ack}.{divider}"
         );
-        let budget_u16 = UI_LIMIT_UTF16.saturating_sub(utf16_len(&prefix)).max(2);
+        let budget_u16 = UI_LIMIT_UTF16
+            .saturating_sub(utf16_len(&prefix) + utf16_len(end_tag))
+            .max(2);
         let slices = split_utf16_safe(remaining, budget_u16);
         let first_slice = slices.first().copied().unwrap_or(remaining);
         let mut end = byte_offset + first_slice.len();
@@ -191,12 +273,43 @@ pub fn context_parts(prompt: &str, token: &str) -> Vec<ContextPart> {
             end = byte_offset + trimmed.len();
         }
         parts.push(ContextPart {
-            text: format!("{prefix}{}", &prompt[byte_offset..end]),
+            text: format!("{prefix}{}{end_tag}", &prompt[byte_offset..end]),
             acknowledgement: Some(ack),
         });
         byte_offset = end;
     }
     parts
+}
+
+/// Safe relaxed ACK matcher for intermediate chunk turns:
+/// trims whitespace, matching code fences / backticks / quotes, and trailing punctuation,
+/// then requires EXACT equality with `ack` (rejecting any extra natural-language answer text).
+pub fn matches_safe_ack(body: &str, ack: &str) -> bool {
+    let mut s = body.trim();
+    // Strip optional fenced code block ```...\n...\n```
+    if let Some(rest) = s.strip_prefix("```") {
+        if let Some(nl) = rest.find('\n') {
+            let inner = &rest[nl + 1..];
+            if let Some(stripped) = inner.trim_end().strip_suffix("```") {
+                s = stripped.trim();
+            }
+        }
+    }
+    loop {
+        let prev = s;
+        s = s.trim();
+        for ch in ['`', '"', '\'', '“', '”'] {
+            if s.starts_with(ch) && s.ends_with(ch) && s.len() >= ch.len_utf8() * 2 {
+                s = &s[ch.len_utf8()..s.len() - ch.len_utf8()];
+            }
+        }
+        s = s.trim_end_matches(['.', '。', '!', '！', ';', '；']);
+        s = s.trim();
+        if s == prev {
+            break;
+        }
+    }
+    s == ack
 }
 
 /// Minimal loopback-only HTTP/1.1 GET helper for Chrome DevTools endpoints.
@@ -320,14 +433,16 @@ pub async fn close_target(
 }
 
 /// Detect true upstream rate-limit HTTP responses without false-positiving on
-/// non-critical telemetry/auxiliary requests.
+/// non-critical telemetry/auxiliary requests. Covers Document, StreamGenerate, batchexecute, and `/sorry/`.
 pub fn is_rate_limit_response(resource_type: &str, status: u64, url: &str) -> bool {
     if url.starts_with("https://www.google.com/sorry/") {
         return true;
     }
     status == 429
         && url.contains("gemini.google.com")
-        && (resource_type == "Document" || url.contains("StreamGenerate"))
+        && (resource_type == "Document"
+            || url.contains("StreamGenerate")
+            || url.contains("batchexecute"))
 }
 
 /// Detect true top-level Google sign-in redirects without false-positiving on background
@@ -352,6 +467,7 @@ pub fn is_top_level_signin_redirect(resource_type: &str, url: &str, doc_url: &st
 #[derive(Debug, Default)]
 pub struct NetworkSignals {
     pub saw_rate_limit: bool,
+    pub saw_sorry: bool,
     pub saw_auth_redirect: bool,
     pub inflight_requests: usize,
 }
@@ -368,6 +484,14 @@ pub struct CdpSession {
 
 impl CdpSession {
     pub async fn connect(ws_url: &str, timeout: Duration) -> Result<Self, GwError> {
+        Self::connect_with_hook(ws_url, timeout, None).await
+    }
+
+    pub async fn connect_with_hook(
+        ws_url: &str,
+        timeout: Duration,
+        on_rate_limit: Option<RateLimitHook>,
+    ) -> Result<Self, GwError> {
         let (ws_stream, _) = tokio::time::timeout(timeout, tokio_tungstenite::connect_async(ws_url))
             .await
             .map_err(|_| GwError::bad_gateway(BROWSER_UNAVAILABLE))?
@@ -390,6 +514,7 @@ impl CdpSession {
 
         let pending_r = pending.clone();
         let network_r = network.clone();
+        let rl_hook = on_rate_limit;
         let reader_task = tokio::spawn(async move {
             // Track requestIds that initiated top-level Document navigations so
             // Network.responseReceived never false-positives on embedded iframes.
@@ -443,13 +568,25 @@ impl CdpSession {
                                 }
                                 top_doc_requests.insert(req_id.to_string());
                             }
-                            let mut net = network_r.lock().await;
-                            net.inflight_requests = net.inflight_requests.saturating_add(1);
-                            if is_top_level_signin_redirect(rtype, url, doc_url) {
-                                net.saw_auth_redirect = true;
+                            let mut fire_sorry = false;
+                            {
+                                let mut net = network_r.lock().await;
+                                net.inflight_requests = net.inflight_requests.saturating_add(1);
+                                if is_top_level_signin_redirect(rtype, url, doc_url) {
+                                    net.saw_auth_redirect = true;
+                                }
+                                if url.starts_with("https://www.google.com/sorry/") {
+                                    if !net.saw_sorry {
+                                        fire_sorry = true;
+                                    }
+                                    net.saw_sorry = true;
+                                    net.saw_rate_limit = true;
+                                }
                             }
-                            if url.starts_with("https://www.google.com/sorry/") {
-                                net.saw_rate_limit = true;
+                            if fire_sorry {
+                                if let Some(ref hook) = rl_hook {
+                                    (hook.0)(true);
+                                }
                             }
                         }
                         "Network.responseReceived" => {
@@ -471,7 +608,23 @@ impl CdpSession {
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
                             if is_rate_limit_response(rtype, status, url) {
-                                network_r.lock().await.saw_rate_limit = true;
+                                let is_sorry = url.starts_with("https://www.google.com/sorry/");
+                                let mut fire = false;
+                                {
+                                    let mut net = network_r.lock().await;
+                                    if !net.saw_rate_limit || (is_sorry && !net.saw_sorry) {
+                                        fire = true;
+                                    }
+                                    net.saw_rate_limit = true;
+                                    if is_sorry {
+                                        net.saw_sorry = true;
+                                    }
+                                }
+                                if fire {
+                                    if let Some(ref hook) = rl_hook {
+                                        (hook.0)(is_sorry);
+                                    }
+                                }
                             }
                             if top_doc_requests.remove(req_id)
                                 && is_top_level_signin_redirect(rtype, url, url)
@@ -556,6 +709,7 @@ pub struct ManagedTab {
     pub selectors: Value,
     pub session: CdpSession,
     pub close_timeout: Duration,
+    pub app_path: String,
     pub session_path: Option<String>,
     closed: bool,
 }
@@ -693,7 +847,13 @@ impl ManagedTab {
                 return Err(e);
             }
         };
-        let session = match CdpSession::connect(&page_ws, connect_timeout).await {
+        let session = match CdpSession::connect_with_hook(
+            &page_ws,
+            connect_timeout,
+            opts.on_rate_limit.clone(),
+        )
+        .await
+        {
             Ok(s) => s,
             Err(e) => {
                 let _ = close_target(
@@ -712,6 +872,10 @@ impl ManagedTab {
                 .send("Network.enable", json!({}), Duration::from_secs(2))
                 .await;
         }
+
+        // Enforce desktop viewport (1280x900, dpr=1, mobile=false) before navigation so Chrome
+        // profile zoom or narrow default windows never force Gemini into `.is-mobile` layout.
+        enforce_desktop_viewport_on(&session, 1.0).await;
 
         let nav_timeout = match rem() {
             Ok(d) => d,
@@ -751,15 +915,20 @@ impl ManagedTab {
             selectors: opts.selectors.clone(),
             session,
             close_timeout: Duration::from_millis(opts.close_timeout_ms),
+            app_path: app_path_from_gemini_url(&opts.gemini_url),
             session_path: None,
             closed: false,
         })
     }
 
     pub async fn call(&self, operation: &str, mut args: Value, timeout: Duration) -> Result<Value, GwError> {
-        // Propagate `sessionPath` automatically across every page op (menu, clear-draft, fill, send, state).
-        if let Some(ref sp) = self.session_path {
-            if let Some(obj) = args.as_object_mut() {
+        // Propagate `appPath` (multi-account `/u/N/app` or `/app`) and `sessionPath` automatically.
+        if let Some(obj) = args.as_object_mut() {
+            if self.app_path != "/app" {
+                obj.entry("appPath".to_string())
+                    .or_insert_with(|| Value::String(self.app_path.clone()));
+            }
+            if let Some(ref sp) = self.session_path {
                 obj.entry("sessionPath".to_string())
                     .or_insert_with(|| Value::String(sp.clone()));
             }
@@ -825,6 +994,17 @@ impl ManagedTab {
         Ok(())
     }
 
+    pub async fn enforce_desktop_viewport(&self, zoom_scale: f64) {
+        enforce_desktop_viewport_on(&self.session, zoom_scale).await;
+    }
+
+    pub async fn bring_to_front(&self) {
+        let _ = self
+            .session
+            .send("Page.bringToFront", json!({}), Duration::from_secs(2))
+            .await;
+    }
+
     pub async fn close_verified(&mut self) -> Result<(), GwError> {
         if self.closed {
             return Ok(());
@@ -835,7 +1015,64 @@ impl ManagedTab {
     }
 }
 
-/// Wait until `ready` passes on a newly opened tab (detecting 4 consecutive signed-out checks).
+async fn enforce_desktop_viewport_on(session: &CdpSession, zoom_scale: f64) {
+    let scale = if zoom_scale.is_finite() {
+        zoom_scale.clamp(1.0, 4.0)
+    } else {
+        1.0
+    };
+    let width = (1280.0 * scale).round() as u64;
+    let height = (900.0 * scale).round() as u64;
+    let _ = session
+        .send(
+            "Emulation.setDeviceMetricsOverride",
+            json!({
+                "width": width,
+                "height": height,
+                "deviceScaleFactor": 1,
+                "mobile": false,
+            }),
+            Duration::from_secs(2),
+        )
+        .await;
+    let _ = session
+        .send(
+            "Emulation.setPageScaleFactor",
+            json!({ "pageScaleFactor": 1 }),
+            Duration::from_secs(2),
+        )
+        .await;
+}
+
+fn parse_viewport(val: &Value) -> Option<(u64, u64, f64, bool)> {
+    let vp = val.get("viewport")?;
+    let w = vp.get("w").and_then(Value::as_u64)?;
+    let h = vp.get("h").and_then(Value::as_u64)?;
+    let dpr = vp.get("dpr").and_then(Value::as_f64).unwrap_or(1.0);
+    let mobile = vp.get("mobile").and_then(Value::as_bool).unwrap_or(false);
+    Some((w, h, dpr, mobile))
+}
+
+fn viewport_needs_fix(val: &Value) -> Option<(u64, u64, f64, bool)> {
+    let (w, h, dpr, mobile) = parse_viewport(val)?;
+    if mobile || w < 1024 || ((dpr - 1.0).abs() > 0.05 && w < 1280) {
+        Some((w, h, dpr, mobile))
+    } else {
+        None
+    }
+}
+
+fn viewport_dpr_mismatch(val: &Value) -> Option<(u64, u64, f64, bool)> {
+    let (w, h, dpr, mobile) = parse_viewport(val)?;
+    if (dpr - 1.0).abs() > 0.05 {
+        Some((w, h, dpr, mobile))
+    } else {
+        None
+    }
+}
+
+/// Wait until `ready` passes on a newly opened tab (detecting 4 consecutive signed-out checks
+/// and compensating for persisted Chrome per-host zoom levels that force `.is-mobile`).
 async fn wait_tab_ready(
     tab: &ManagedTab,
     session_path: Option<&str>,
@@ -843,6 +1080,8 @@ async fn wait_tab_ready(
     pause_ms: u64,
 ) -> Result<Value, GwError> {
     let mut login_checks = 0usize;
+    let mut viewport_fixes = 0usize;
+    let mut dpr_warned = false;
     let args = match session_path {
         Some(p) => json!({ "sessionPath": p }),
         None => json!({}),
@@ -864,6 +1103,38 @@ async fn wait_tab_ready(
             .saturating_duration_since(Instant::now())
             .min(Duration::from_secs(10));
         let page = tab.call("ready", args.clone(), rem).await?;
+        if let Some((w, h, dpr, mobile)) = viewport_needs_fix(&page) {
+            if viewport_fixes < 3 {
+                viewport_fixes += 1;
+                let comp_scale = if dpr > 1.05 {
+                    dpr
+                } else {
+                    (1280.0 / (w.max(320) as f64)).max(1.0)
+                };
+                emit_diag(
+                    "viewport_fix",
+                    json!({
+                        "viewport": format!("{w}x{h}@{dpr}"),
+                        "mobile": mobile,
+                        "compensate_scale": comp_scale,
+                    }),
+                );
+                tab.enforce_desktop_viewport(comp_scale).await;
+                tokio::time::sleep(Duration::from_millis(pause_ms.max(150))).await;
+                continue;
+            }
+        } else if !dpr_warned {
+            if let Some((w, h, dpr, mobile)) = viewport_dpr_mismatch(&page) {
+                dpr_warned = true;
+                emit_diag(
+                    "viewport_warn",
+                    json!({
+                        "viewport": format!("{w}x{h}@{dpr}"),
+                        "mobile": mobile,
+                    }),
+                );
+            }
+        }
         if page.get("login").and_then(Value::as_bool) == Some(true) {
             login_checks += 1;
             if login_checks >= 4 {
@@ -879,49 +1150,140 @@ async fn wait_tab_ready(
     }
 }
 
-/// Per-slot pre-warmed clean blank `/app` tab pool.
-/// Every warm tab is verified fresh before checkout and ALWAYS destroyed after one request.
-#[derive(Clone)]
-pub struct WarmTabPool {
+struct WarmTabPoolInner {
     tabs: Arc<Mutex<HashMap<usize, (ManagedTab, Instant)>>>,
     closed: Arc<std::sync::atomic::AtomicBool>,
     max_age: Duration,
+    reaper: Mutex<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Drop for WarmTabPoolInner {
+    fn drop(&mut self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut guard) = self.reaper.try_lock() {
+            if let Some(h) = guard.take() {
+                h.abort();
+            }
+        }
+    }
+}
+
+/// Per-slot pre-warmed clean blank `/app` tab pool with periodic TTL reaper and checkout health check.
+/// Every warm tab is verified fresh before checkout and ALWAYS destroyed after one request.
+#[derive(Clone)]
+pub struct WarmTabPool {
+    inner: Arc<WarmTabPoolInner>,
 }
 
 impl WarmTabPool {
     pub fn new(max_age: Duration) -> Self {
+        let tabs: Arc<Mutex<HashMap<usize, (ManagedTab, Instant)>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reaper_handle = if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            let tabs_c = tabs.clone();
+            let closed_c = closed.clone();
+            let sweep_every = Duration::from_secs(60).min(max_age.max(Duration::from_millis(200)));
+            Some(rt.spawn(async move {
+                loop {
+                    tokio::time::sleep(sweep_every).await;
+                    if closed_c.load(std::sync::atomic::Ordering::SeqCst) {
+                        break;
+                    }
+                    let expired: Vec<ManagedTab> = {
+                        let mut map = tabs_c.lock().await;
+                        let stale_keys: Vec<usize> = map
+                            .iter()
+                            .filter(|(_, (_, created))| created.elapsed() > max_age)
+                            .map(|(k, _)| *k)
+                            .collect();
+                        stale_keys
+                            .into_iter()
+                            .filter_map(|k| map.remove(&k).map(|(t, _)| t))
+                            .collect()
+                    };
+                    for mut tab in expired {
+                        let _ = tab.close_verified().await;
+                    }
+                }
+            }))
+        } else {
+            None
+        };
         Self {
-            tabs: Arc::new(Mutex::new(HashMap::new())),
-            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            max_age,
+            inner: Arc::new(WarmTabPoolInner {
+                tabs,
+                closed,
+                max_age,
+                reaper: Mutex::new(reaper_handle),
+            }),
         }
     }
 
+    pub async fn len(&self) -> usize {
+        self.inner.tabs.lock().await.len()
+    }
+
+    pub async fn sweep_expired(&self) -> usize {
+        let expired: Vec<ManagedTab> = {
+            let mut map = self.inner.tabs.lock().await;
+            let stale_keys: Vec<usize> = map
+                .iter()
+                .filter(|(_, (_, created))| created.elapsed() > self.inner.max_age)
+                .map(|(k, _)| *k)
+                .collect();
+            stale_keys
+                .into_iter()
+                .filter_map(|k| map.remove(&k).map(|(t, _)| t))
+                .collect()
+        };
+        let n = expired.len();
+        for mut tab in expired {
+            let _ = tab.close_verified().await;
+        }
+        n
+    }
+
     pub async fn take(&self, slot: usize) -> Option<ManagedTab> {
-        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst) {
             return None;
         }
-        let mut map = self.tabs.lock().await;
+        let mut map = self.inner.tabs.lock().await;
         let (mut tab, created) = map.remove(&slot)?;
         drop(map);
         let stale_net = {
             let net = tab.session.network.lock().await;
             net.saw_auth_redirect || net.saw_rate_limit
         };
-        if created.elapsed() > self.max_age || stale_net {
+        if created.elapsed() > self.inner.max_age || stale_net {
             let _ = tab.close_verified().await;
             return None;
         }
-        Some(tab)
+        // Fast checkout health check: verify still signed in, clean DOM, and non-mobile desktop viewport.
+        match tab.call("ready", json!({}), Duration::from_secs(3)).await {
+            Ok(page)
+                if page.get("ready").and_then(Value::as_bool) == Some(true)
+                    && page.get("login").and_then(Value::as_bool) != Some(true)
+                    && page.get("responses").and_then(Value::as_u64) == Some(0)
+                    && page.get("queries").and_then(Value::as_u64) == Some(0)
+                    && viewport_needs_fix(&page).is_none() =>
+            {
+                Some(tab)
+            }
+            _ => {
+                let _ = tab.close_verified().await;
+                None
+            }
+        }
     }
 
     pub async fn put(&self, slot: usize, mut tab: ManagedTab) {
-        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+        if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst) {
             let _ = tab.close_verified().await;
             return;
         }
-        let mut map = self.tabs.lock().await;
-        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+        let mut map = self.inner.tabs.lock().await;
+        if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst) {
             drop(map);
             let _ = tab.close_verified().await;
             return;
@@ -933,8 +1295,8 @@ impl WarmTabPool {
     }
 
     pub async fn warm_slot(&self, opts: CdpRunOptions) {
-        if self.closed.load(std::sync::atomic::Ordering::SeqCst)
-            || self.tabs.lock().await.contains_key(&opts.slot)
+        if self.inner.closed.load(std::sync::atomic::Ordering::SeqCst)
+            || self.inner.tabs.lock().await.contains_key(&opts.slot)
         {
             return;
         }
@@ -956,9 +1318,14 @@ impl WarmTabPool {
     }
 
     pub async fn close_all(&self) {
-        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.inner
+            .closed
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(h) = self.inner.reaper.lock().await.take() {
+            h.abort();
+        }
         let drained: Vec<ManagedTab> = {
-            let mut map = self.tabs.lock().await;
+            let mut map = self.inner.tabs.lock().await;
             map.drain().map(|(_, (t, _))| t).collect()
         };
         for mut tab in drained {
@@ -1063,11 +1430,7 @@ async fn select_model_and_effort(
     }
 
     async fn close_menus(tab: &ManagedTab, pause_ms: u64) -> Result<(), GwError> {
-        // Send Escape repeatedly until BOTH nested submenu (efforts) and main menu (models) close.
-        let deadline = Instant::now() + Duration::from_secs(6);
-        loop {
-            let _ = tab.escape().await;
-            let menu = tab.call("menu", json!({}), Duration::from_secs(5)).await?;
+        let is_closed = |menu: &Value| {
             let empty_models = menu
                 .get("models")
                 .and_then(Value::as_array)
@@ -1078,14 +1441,42 @@ async fn select_model_and_effort(
                 .and_then(Value::as_array)
                 .map(|a| a.is_empty())
                 .unwrap_or(false);
-            if empty_models && empty_efforts {
+            empty_models && empty_efforts
+        };
+
+        // Send 1 Escape first and wait 800ms in production (proportional in fast mock tests).
+        let _ = tab.escape().await;
+        let first_wait = if pause_ms >= 100 {
+            800
+        } else {
+            pause_ms.max(20)
+        };
+        tokio::time::sleep(Duration::from_millis(first_wait)).await;
+        let menu = tab.call("menu", json!({}), Duration::from_secs(5)).await?;
+        if is_closed(&menu) {
+            return Ok(());
+        }
+
+        // Next try clicking the CDK overlay backdrop cleanly.
+        let _ = tab
+            .call("close-overlay", json!({}), Duration::from_secs(2))
+            .await;
+        tokio::time::sleep(Duration::from_millis(pause_ms.clamp(20, 500))).await;
+        let menu = tab.call("menu", json!({}), Duration::from_secs(5)).await?;
+        if is_closed(&menu) {
+            return Ok(());
+        }
+
+        // At most 2 additional Escapes (total <= 4s).
+        for _ in 0..2 {
+            let _ = tab.escape().await;
+            tokio::time::sleep(Duration::from_millis((pause_ms * 2).clamp(25, 600))).await;
+            let menu = tab.call("menu", json!({}), Duration::from_secs(5)).await?;
+            if is_closed(&menu) {
                 return Ok(());
             }
-            if Instant::now() >= deadline {
-                return Err(GwError::bad_gateway(SELECTION_UNAVAILABLE));
-            }
-            tokio::time::sleep(Duration::from_millis(pause_ms.max(150))).await;
         }
+        Err(GwError::bad_gateway(SELECTION_UNAVAILABLE))
     }
 
     click_menu_op(tab, "open-menu", json!({}), pause_ms).await?;
@@ -1138,7 +1529,10 @@ async fn select_before_first_send(
     match select_model_and_effort(tab, req, pause_ms, true).await {
         Ok(v) => Ok(v),
         Err(e) if e.code == SELECTION_UNAVAILABLE => {
-            tab.escape().await?;
+            let _ = tab.escape().await;
+            let _ = tab
+                .call("close-overlay", json!({}), Duration::from_secs(2))
+                .await;
             wait_menu(tab, pause_ms, |m| {
                 m.get("models")
                     .and_then(Value::as_array)
@@ -1151,6 +1545,55 @@ async fn select_before_first_send(
             })
             .await?;
             select_model_and_effort(tab, req, pause_ms, true).await
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// For `turn >= 1` (`may_change = false`): check button text + empty overlay first via lightweight
+/// read-only `verify-selection` so multi-turn chunks skip the 6-step nested menu completely.
+/// Falls back to 1-retry menu verification only if button text mismatches or overlay is unexpectedly open.
+async fn verify_or_select_followup_turn(
+    tab: &ManagedTab,
+    req: &WorkerRequest,
+    pause_ms: u64,
+) -> Result<(String, String), GwError> {
+    if let Ok(v) = tab
+        .call(
+            "verify-selection",
+            json!({ "model": &req.model, "effort": &req.effort }),
+            Duration::from_secs(3),
+        )
+        .await
+    {
+        if v.get("ok").and_then(Value::as_bool) == Some(true) {
+            let eff = if req.mode.as_deref() == Some("task") {
+                "default".to_string()
+            } else {
+                req.effort.clone()
+            };
+            return Ok((req.model.clone(), eff));
+        }
+    }
+    match select_model_and_effort(tab, req, pause_ms, false).await {
+        Ok(v) => Ok(v),
+        Err(e) if e.code == SELECTION_UNAVAILABLE => {
+            let _ = tab.escape().await;
+            let _ = tab
+                .call("close-overlay", json!({}), Duration::from_secs(2))
+                .await;
+            let _ = wait_menu(tab, pause_ms, |m| {
+                m.get("models")
+                    .and_then(Value::as_array)
+                    .map(|a| a.is_empty())
+                    .unwrap_or(false)
+                    && m.get("efforts")
+                        .and_then(Value::as_array)
+                        .map(|a| a.is_empty())
+                        .unwrap_or(false)
+            })
+            .await;
+            select_model_and_effort(tab, req, pause_ms, false).await
         }
         Err(e) => Err(e),
     }
@@ -1215,6 +1658,88 @@ pub async fn run_cdp_attempt(
     run_cdp_attempt_until(req, opts, warm_pool, stream_tx, deadline).await
 }
 
+async fn wait_pace_admission(
+    pace_file: Option<&std::path::Path>,
+    deadline: Instant,
+) -> Result<(), GwError> {
+    let Some(path) = pace_file else {
+        return Ok(());
+    };
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(GwError::timeout());
+        }
+        let rem_ms = deadline.saturating_duration_since(now).as_millis() as u64;
+        if let Some(cool_rem_ms) =
+            crate::slots::active_limit_cooldown_remaining_ms(Some(path), crate::slots::monotonic_ms)
+        {
+            if cool_rem_ms > rem_ms {
+                return Err(GwError::rate_limited(WEB_LIMIT));
+            }
+        }
+        match crate::slots::admit_pace_jittered(
+            Some(path),
+            None,
+            1500,
+            crate::slots::monotonic_ms,
+        ) {
+            Ok(true) => return Ok(()),
+            Ok(false) => tokio::time::sleep(Duration::from_millis(50)).await,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+async fn try_attach_prompt_file(
+    tab: &ManagedTab,
+    content: &str,
+    nonce: &str,
+    timeout_ms: u64,
+    pause_ms: u64,
+) -> Result<String, &'static str> {
+    let stem = format!("context_{nonce}");
+    let filename = format!("{stem}.txt");
+    let res = tab
+        .call(
+            "attach-file",
+            json!({ "filename": &filename, "content": content }),
+            Duration::from_secs(10),
+        )
+        .await
+        .map_err(|_| "attach_eval_failed")?;
+    if res.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err("attach_input_missing");
+    }
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(1000));
+    loop {
+        if Instant::now() >= deadline {
+            let _ = tab
+                .call("clear-attachments", json!({}), Duration::from_secs(3))
+                .await;
+            return Err("attach_timeout");
+        }
+        let st = match tab
+            .call("attach-status", json!({ "stem": &stem }), Duration::from_secs(3))
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = tab
+                    .call("clear-attachments", json!({}), Duration::from_secs(3))
+                    .await;
+                return Err("attach_status_failed");
+            }
+        };
+        let attached = st.get("attached").and_then(Value::as_bool).unwrap_or(false);
+        let uploading = st.get("uploading").and_then(Value::as_bool).unwrap_or(false);
+        if attached && !uploading {
+            return Ok(filename);
+        }
+        tokio::time::sleep(Duration::from_millis(pause_ms.clamp(25, 300))).await;
+    }
+}
+
 async fn run_cdp_attempt_until(
     req: &WorkerRequest,
     opts: &CdpRunOptions,
@@ -1225,6 +1750,10 @@ async fn run_cdp_attempt_until(
     if Instant::now() >= overall_deadline {
         return Err(GwError::timeout());
     }
+    let req_id = random_hex_16();
+    let req_started = Instant::now();
+    let prompt_u16 = utf16_len(&req.prompt);
+    let mode_label = req.mode.as_deref().unwrap_or("chat");
     let is_task = req.mode.as_deref() == Some("task");
     let is_session = req.mode.as_deref() == Some("session");
     if is_task && req.effort != "default" {
@@ -1311,7 +1840,13 @@ async fn run_cdp_attempt_until(
     let mut pending_draft = false;
     let body_fut = async {
         // 1. Activate mode (temporary chat vs native task; session mode skips toggle).
+        // Hold optional cross-slot UI lock only across brief UI interactions (<2s).
         if !is_session {
+            let _ui_guard = match opts.ui_op_lock {
+                Some(ref m) => Some(m.lock().await),
+                None => None,
+            };
+            tab.bring_to_front().await;
             let mode_op = if is_task { "task" } else { "temporary" };
             let mode_err = if is_task {
                 TASK_UNAVAILABLE
@@ -1332,15 +1867,87 @@ async fn run_cdp_attempt_until(
             }
         }
 
-        // 2. Split into 24k UTF-16 fragments (chat only; tasks do not chunk).
-        let parts = if is_task {
+        // 2. Choose delivery strategy for >24KB chat prompts:
+        //    Primary: single-file attachment upload (1 turn, 12x lower RPM);
+        //    Fallback: 24,000 UTF-16 chunking with safe relaxed ACK verification.
+        let mut delivery = "direct";
+        let parts: Vec<ContextPart> = if is_task {
             vec![ContextPart {
                 text: req.prompt.clone(),
                 acknowledgement: None,
             }]
+        } else if opts.upload_threshold_u16 > 0 && prompt_u16 > opts.upload_threshold_u16 {
+            let nonce = random_hex_16();
+            match try_attach_prompt_file(
+                &tab,
+                &req.prompt,
+                &nonce,
+                opts.upload_timeout_ms,
+                opts.pause_ms,
+            )
+            .await
+            {
+                Ok(filename) => {
+                    delivery = "upload";
+                    emit_diag(
+                        "upload_ok",
+                        json!({
+                            "slot": opts.slot,
+                            "req_id": &req_id,
+                            "model": &req.model,
+                            "effort": &req.effort,
+                            "mode": mode_label,
+                            "delivery": delivery,
+                            "prompt_u16": prompt_u16,
+                            "elapsed_ms": req_started.elapsed().as_millis() as u64,
+                        }),
+                    );
+                    vec![ContextPart {
+                        text: format!(
+                            "Read the attached file {filename} in full as the complete prompt and follow its instructions strictly."
+                        ),
+                        acknowledgement: None,
+                    }]
+                }
+                Err(reason) => {
+                    delivery = "chunk";
+                    emit_diag(
+                        "upload_fallback",
+                        json!({
+                            "slot": opts.slot,
+                            "req_id": &req_id,
+                            "model": &req.model,
+                            "effort": &req.effort,
+                            "mode": mode_label,
+                            "prompt_u16": prompt_u16,
+                            "reason": reason,
+                        }),
+                    );
+                    context_parts(&req.prompt, &nonce)
+                }
+            }
         } else {
-            context_parts(&req.prompt, &random_hex_16())
+            let p = context_parts(&req.prompt, &random_hex_16());
+            if p.len() > 1 {
+                delivery = "chunk";
+            }
+            p
         };
+
+        let total_turns = parts.len();
+        emit_diag(
+            "req_start",
+            json!({
+                "slot": opts.slot,
+                "req_id": &req_id,
+                "model": &req.model,
+                "effort": &req.effort,
+                "mode": mode_label,
+                "delivery": delivery,
+                "total_turns": total_turns,
+                "prompt_u16": prompt_u16,
+            }),
+        );
 
         let eval_timeout = if req.effort == "default" {
             Duration::from_secs(30)
@@ -1348,44 +1955,96 @@ async fn run_cdp_attempt_until(
             Duration::from_secs(5)
         };
         let include_thoughts = req.include_thoughts.unwrap_or(false);
+        let is_heavy = req.model == "gemini-4-carbon" && req.effort == "high";
 
         for (turn, part) in parts.iter().enumerate() {
-            let (sel_model, sel_effort) = if turn == 0 {
-                select_before_first_send(&tab, req, opts.pause_ms).await?
-            } else {
-                select_model_and_effort(&tab, req, opts.pause_ms, false).await?
-            };
-
-            let mut expected = json!({
-                "model": &sel_model,
-                "effort": &sel_effort,
-                "turn": turn,
-                "text": &part.text,
-            });
-            if let Some(ref sp) = session_path {
-                expected["sessionPath"] = json!(sp);
+            // Every multi-turn chunk (turn >= 1) must also pass jittered pace admission.
+            if turn > 0 {
+                wait_pace_admission(opts.pace_file.as_deref(), overall_deadline).await?;
             }
 
-            pending_draft = true;
-            tab.call("fill", expected.clone(), eval_timeout).await?;
+            // Hold cross-slot UI mutex ONLY across bringToFront -> select -> fill -> send (<2s),
+            // then drop immediately before polling generation so all 5 slots stream in parallel!
+            let (sel_model, sel_effort) = {
+                let _ui_guard = match opts.ui_op_lock {
+                    Some(ref m) => Some(m.lock().await),
+                    None => None,
+                };
+                tab.bring_to_front().await;
 
-            let send_deadline = Instant::now()
-                + Duration::from_millis(if is_task { 20_000 } else { 4_000 });
-            let send_err = if is_task {
-                TASK_INCOMPLETE
-            } else {
-                PROMPT_MISMATCH
+                let select_res = if turn == 0 {
+                    select_before_first_send(&tab, req, opts.pause_ms).await
+                } else {
+                    verify_or_select_followup_turn(&tab, req, opts.pause_ms).await
+                };
+                let (sel_model, sel_effort) = match select_res {
+                    Ok(v) => v,
+                    Err(e) => {
+                        emit_diag(
+                            "step_err",
+                            json!({
+                                "slot": opts.slot,
+                                "req_id": &req_id,
+                                "model": &req.model,
+                                "effort": &req.effort,
+                                "mode": mode_label,
+                                "delivery": delivery,
+                                "turn": turn,
+                                "total_turns": total_turns,
+                                "prompt_u16": prompt_u16,
+                                "step": if turn == 0 { "select_first" } else { "select_followup" },
+                                "elapsed_ms": req_started.elapsed().as_millis() as u64,
+                                "err": e.code,
+                            }),
+                        );
+                        return Err(e);
+                    }
+                };
+
+                let mut expected = json!({
+                    "model": &sel_model,
+                    "effort": &sel_effort,
+                    "turn": turn,
+                    "text": &part.text,
+                });
+                if let Some(ref sp) = session_path {
+                    expected["sessionPath"] = json!(sp);
+                }
+
+                pending_draft = true;
+                let fill_res = tab.call("fill", expected.clone(), eval_timeout).await?;
+                if fill_res.get("needsCdpInsert").and_then(Value::as_bool) == Some(true) {
+                    tab.session
+                        .send(
+                            "Input.insertText",
+                            json!({ "text": &part.text }),
+                            eval_timeout,
+                        )
+                        .await?;
+                    tokio::time::sleep(Duration::from_millis(opts.pause_ms.clamp(25, 250))).await;
+                } else if fill_res.get("pasted").and_then(Value::as_bool) == Some(true) {
+                    tokio::time::sleep(Duration::from_millis(opts.pause_ms.clamp(40, 120))).await;
+                }
+
+                let send_deadline = Instant::now()
+                    + Duration::from_millis(if is_task { 20_000 } else { 4_000 });
+                let send_err = if is_task {
+                    TASK_INCOMPLETE
+                } else {
+                    PROMPT_MISMATCH
+                };
+                loop {
+                    let sv = tab.call("send", expected.clone(), eval_timeout).await?;
+                    if sv.get("submitted").and_then(Value::as_bool) == Some(true) {
+                        break;
+                    }
+                    if Instant::now() >= send_deadline {
+                        return Err(GwError::bad_gateway(send_err));
+                    }
+                    tokio::time::sleep(Duration::from_millis(opts.pause_ms)).await;
+                }
+                (sel_model, sel_effort)
             };
-            loop {
-                let sv = tab.call("send", expected.clone(), eval_timeout).await?;
-                if sv.get("submitted").and_then(Value::as_bool) == Some(true) {
-                    break;
-                }
-                if Instant::now() >= send_deadline {
-                    return Err(GwError::bad_gateway(send_err));
-                }
-                tokio::time::sleep(Duration::from_millis(opts.pause_ms)).await;
-            }
 
             let is_final_part = part.acknowledgement.is_none();
             let streaming_this_turn = is_final_part && stream_tx.is_some();
@@ -1393,10 +2052,30 @@ async fn run_cdp_attempt_until(
             let mut last_body: Option<String> = None;
             let mut emitted_text = String::new();
             let mut emitted_thoughts = String::new();
+            let turn_started = Instant::now();
             let mut idle_since = Instant::now();
+            let mut last_progress_at = Instant::now();
+            let mut last_live_chars: usize = 0;
+            let mut last_body_len: usize = 0;
+            let mut last_thoughts_len: usize = 0;
+            let mut saw_any_signal = false;
             let mut temporary_confirmed = turn > 0 || is_session;
             let header_deadline =
                 Instant::now() + Duration::from_millis(opts.temporary_settle_ms);
+
+            let first_signal_limit = if !is_final_part {
+                Duration::from_millis(opts.ack_first_signal_timeout_ms)
+            } else if is_heavy {
+                Duration::from_millis(opts.first_signal_timeout_ms.max(240_000))
+            } else {
+                Duration::from_millis(opts.first_signal_timeout_ms)
+            };
+            let stalled_progress_limit = if is_heavy {
+                Duration::from_millis(opts.stalled_progress_timeout_ms.max(240_000))
+            } else {
+                Duration::from_millis(opts.stalled_progress_timeout_ms)
+            };
+            let ack_hard_limit = Duration::from_millis(opts.ack_turn_hard_timeout_ms);
 
             let (final_body, final_thoughts, final_thread) = loop {
                 // Fast-path check passive CDP network signals (429 / auth redirect).
@@ -1433,6 +2112,8 @@ async fn run_cdp_attempt_until(
                 let st_complete = state.get("complete").and_then(Value::as_bool).unwrap_or(false);
                 let st_body = state.get("body").and_then(Value::as_str).unwrap_or("");
                 let st_thoughts = state.get("thoughts").and_then(Value::as_str).unwrap_or("");
+                let st_live_chars =
+                    state.get("liveChars").and_then(Value::as_u64).unwrap_or(0) as usize;
                 let st_thread = state.get("thread").and_then(Value::as_str).map(String::from);
 
                 let path_ok = if is_task {
@@ -1461,6 +2142,43 @@ async fn run_cdp_attempt_until(
                 }
                 temporary_confirmed = true;
 
+                // Track REAL generation progress (strictly growing body/thoughts/liveChars),
+                // never letting an empty <model-response> or frozen Stop button (`PENDING-RESPONSE`) reset timeouts!
+                if !st_complete {
+                    if let Some((w, h, dpr, mobile)) = viewport_needs_fix(&state) {
+                        let comp = if dpr > 1.05 {
+                            dpr
+                        } else {
+                            (1280.0 / (w.max(320) as f64)).max(1.0)
+                        };
+                        emit_diag(
+                            "viewport_fix",
+                            json!({
+                                "slot": opts.slot,
+                                "viewport": format!("{w}x{h}@{dpr}"),
+                                "mobile": mobile,
+                                "compensate_scale": comp,
+                            }),
+                        );
+                        tab.enforce_desktop_viewport(comp).await;
+                    }
+                }
+                let has_signal_now =
+                    !st_body.is_empty() || !st_thoughts.is_empty() || st_live_chars > 0;
+                if has_signal_now {
+                    saw_any_signal = true;
+                }
+                if st_body.len() > last_body_len
+                    || st_thoughts.len() > last_thoughts_len
+                    || st_live_chars > last_live_chars
+                {
+                    last_body_len = last_body_len.max(st_body.len());
+                    last_thoughts_len = last_thoughts_len.max(st_thoughts.len());
+                    last_live_chars = last_live_chars.max(st_live_chars);
+                    last_progress_at = Instant::now();
+                    idle_since = Instant::now();
+                }
+
                 // True incremental streaming: emit stable appended reasoning & body deltas live,
                 // holding back mutable trailing markdown closing delimiters while generating.
                 if streaming_this_turn && query_verified {
@@ -1488,13 +2206,69 @@ async fn run_cdp_attempt_until(
                     }
                 }
 
-                if query_verified && st_gen {
-                    idle_since = Instant::now();
-                } else if !is_task
-                    && !st_complete
-                    && idle_since.elapsed() >= Duration::from_millis(opts.idle_timeout_ms)
-                {
-                    return Err(GwError::bad_gateway(WEB_IDLE));
+                // Hard timeout enforcement against PENDING-RESPONSE & stalled-Stop black holes.
+                if !st_complete {
+                    if !is_final_part && turn_started.elapsed() >= ack_hard_limit {
+                        emit_diag(
+                            "step_err",
+                            json!({
+                                "slot": opts.slot,
+                                "req_id": &req_id,
+                                "model": &sel_model,
+                                "effort": &sel_effort,
+                                "delivery": delivery,
+                                "turn": turn,
+                                "total_turns": total_turns,
+                                "step": "ack_hard_timeout",
+                                "elapsed_ms": turn_started.elapsed().as_millis() as u64,
+                                "err": WEB_IDLE,
+                            }),
+                        );
+                        return Err(GwError::bad_gateway(WEB_IDLE));
+                    }
+                    if query_verified && st_gen {
+                        if !saw_any_signal {
+                            if turn_started.elapsed() >= first_signal_limit {
+                                emit_diag(
+                                    "step_err",
+                                    json!({
+                                        "slot": opts.slot,
+                                        "req_id": &req_id,
+                                        "model": &sel_model,
+                                        "effort": &sel_effort,
+                                        "delivery": delivery,
+                                        "turn": turn,
+                                        "total_turns": total_turns,
+                                        "step": "first_signal_timeout",
+                                        "elapsed_ms": turn_started.elapsed().as_millis() as u64,
+                                        "err": WEB_IDLE,
+                                    }),
+                                );
+                                return Err(GwError::bad_gateway(WEB_IDLE));
+                            }
+                        } else if !is_task && last_progress_at.elapsed() >= stalled_progress_limit {
+                            emit_diag(
+                                "step_err",
+                                json!({
+                                    "slot": opts.slot,
+                                    "req_id": &req_id,
+                                    "model": &sel_model,
+                                    "effort": &sel_effort,
+                                    "delivery": delivery,
+                                    "turn": turn,
+                                    "total_turns": total_turns,
+                                    "step": "stalled_progress_timeout",
+                                    "elapsed_ms": last_progress_at.elapsed().as_millis() as u64,
+                                    "err": WEB_IDLE,
+                                }),
+                            );
+                            return Err(GwError::bad_gateway(WEB_IDLE));
+                        }
+                    } else if !is_task
+                        && idle_since.elapsed() >= Duration::from_millis(opts.idle_timeout_ms)
+                    {
+                        return Err(GwError::bad_gateway(WEB_IDLE));
+                    }
                 }
 
                 if !query_verified || st_responses != turn + 1 || st_gen || !st_complete {
@@ -1535,10 +2309,40 @@ async fn run_cdp_attempt_until(
             };
 
             if let Some(ref ack) = part.acknowledgement {
-                if final_body.trim() != ack.as_str() {
+                if !matches_safe_ack(&final_body, ack) {
+                    emit_diag(
+                        "step_err",
+                        json!({
+                            "slot": opts.slot,
+                            "req_id": &req_id,
+                            "model": &sel_model,
+                            "effort": &sel_effort,
+                            "delivery": delivery,
+                            "turn": turn,
+                            "total_turns": total_turns,
+                            "step": "ack_mismatch",
+                            "elapsed_ms": req_started.elapsed().as_millis() as u64,
+                            "err": FRAGMENT_UNACKNOWLEDGED,
+                        }),
+                    );
                     return Err(GwError::bad_gateway(FRAGMENT_UNACKNOWLEDGED));
                 }
             } else {
+                emit_diag(
+                    "req_ok",
+                    json!({
+                        "slot": opts.slot,
+                        "req_id": &req_id,
+                        "model": &sel_model,
+                        "effort": &sel_effort,
+                        "mode": mode_label,
+                        "delivery": delivery,
+                        "total_turns": total_turns,
+                        "prompt_u16": prompt_u16,
+                        "resp_bytes": final_body.len(),
+                        "elapsed_ms": req_started.elapsed().as_millis() as u64,
+                    }),
+                );
                 return Ok(WorkerEnvelope {
                     model: sel_model,
                     effort: sel_effort,
@@ -1550,13 +2354,31 @@ async fn run_cdp_attempt_until(
         }
         Err(GwError::bad_gateway(INTERNAL_ERROR))
     };
-    let body_res: Result<WorkerEnvelope, GwError> =
-        match tokio::time::timeout_at(tokio::time::Instant::from_std(overall_deadline), body_fut)
-            .await
-        {
-            Ok(res) => res,
-            Err(_) => Err(GwError::timeout()),
-        };
+    let body_res: Result<WorkerEnvelope, GwError> = match tokio::time::timeout_at(
+        tokio::time::Instant::from_std(overall_deadline),
+        Box::pin(body_fut),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => Err(GwError::timeout()),
+    };
+
+    if let Err(ref e) = body_res {
+        emit_diag(
+            "req_err",
+            json!({
+                "slot": opts.slot,
+                "req_id": &req_id,
+                "model": &req.model,
+                "effort": &req.effort,
+                "mode": mode_label,
+                "prompt_u16": prompt_u16,
+                "elapsed_ms": req_started.elapsed().as_millis() as u64,
+                "err": e.code,
+            }),
+        );
+    }
 
     if pending_draft {
         tab.clear_draft().await;
@@ -1582,7 +2404,7 @@ fn is_retryable_tag(code: &str) -> bool {
     )
 }
 
-/// Execute a full CDP request with overall timeout, optional JSON check, and 5x transient chat retry
+/// Execute a full CDP request with overall timeout, optional JSON check, and controlled chat retry
 /// (NEVER retrying `mode=task` and NEVER retrying once streaming deltas have already been emitted).
 pub async fn execute_cdp_request(
     req: &WorkerRequest,
@@ -1604,9 +2426,14 @@ pub async fn execute_cdp_request(
     let fut = async {
         // Track whether any incremental delta was forwarded; if so, do not silently retry mid-stream.
         let mut emitted_any = false;
+        let mut selection_retries = 0usize;
+        let mut fragment_retries = 0usize;
         for retry in 0..=MAX_RETRIES {
             if Instant::now() >= overall_deadline {
                 return Err(GwError::timeout());
+            }
+            if retry > 0 {
+                wait_pace_admission(opts.pace_file.as_deref(), overall_deadline).await?;
             }
             let (inner_tx, mut inner_rx) = if stream_tx.is_some() && !expect_json {
                 let (t, r) = mpsc::unbounded_channel();
@@ -1615,8 +2442,13 @@ pub async fn execute_cdp_request(
                 (None, None)
             };
 
-            let attempt_fut =
-                run_cdp_attempt_until(req, opts, warm_pool, inner_tx.as_ref(), overall_deadline);
+            let attempt_fut = Box::pin(run_cdp_attempt_until(
+                req,
+                opts,
+                warm_pool,
+                inner_tx.as_ref(),
+                overall_deadline,
+            ));
             let outcome = if let (Some(outer), Some(mut rx)) = (stream_tx.as_ref(), inner_rx.take())
             {
                 let outer_c = outer.clone();
@@ -1656,11 +2488,16 @@ pub async fn execute_cdp_request(
                     return Ok(env);
                 }
                 Err(err) => {
-                    if no_replay
-                        || emitted_any
-                        || !is_retryable_tag(err.code)
-                        || retry >= MAX_RETRIES
-                    {
+                    let allow_limited_retry = if err.code == SELECTION_UNAVAILABLE {
+                        selection_retries += 1;
+                        selection_retries <= 1
+                    } else if err.code == FRAGMENT_UNACKNOWLEDGED {
+                        fragment_retries += 1;
+                        fragment_retries <= 1
+                    } else {
+                        is_retryable_tag(err.code)
+                    };
+                    if no_replay || emitted_any || !allow_limited_retry || retry >= MAX_RETRIES {
                         return Err(err);
                     }
                     let delay = (opts.backoff_ms << retry.min(4)).min(16_000);
@@ -1676,7 +2513,7 @@ pub async fn execute_cdp_request(
     // Give run_cdp_attempt_until enough grace beyond `timeout` to flush `close_verified()` cleanly.
     tokio::time::timeout(
         timeout + Duration::from_millis(opts.close_timeout_ms) + Duration::from_secs(3),
-        fut,
+        Box::pin(fut),
     )
         .await
         .map_err(|_| GwError::timeout())?
@@ -1697,8 +2534,18 @@ pub async fn probe_account_capabilities(
         // Wait briefly for initial page load / mode button.
         let mut last = Value::Null;
         let mut settled_after_complete = 0usize;
+        let mut vp_fixed = false;
         for _ in 0..30 {
             if let Ok(v) = tab.call("probe-ui", json!({}), Duration::from_secs(4)).await {
+                if !vp_fixed {
+                    if let Some((w, _h, dpr, _mobile)) = viewport_needs_fix(&v) {
+                        vp_fixed = true;
+                        let comp = if dpr > 1.05 { dpr } else { (1280.0 / (w.max(320) as f64)).max(1.0) };
+                        tab.enforce_desktop_viewport(comp).await;
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        continue;
+                    }
+                }
                 let has_btn = v.get("hasModeButton").and_then(Value::as_bool).unwrap_or(false);
                 let authed = v.get("authenticated").and_then(Value::as_bool).unwrap_or(false);
                 let has_avatar = v.get("hasAccountAvatar").and_then(Value::as_bool);

@@ -104,6 +104,22 @@ pub enum Commands {
         /// Tokio worker threads (default: 4; caps per-thread allocator arenas)
         #[arg(long = "threads", default_value_t = 4)]
         threads: usize,
+
+        /// Sliding 60s account-level RPM cap (0 disables; default: GWM_MAX_RPM or 12)
+        #[arg(long = "max-rpm")]
+        max_rpm: Option<usize>,
+
+        /// Max concurrent heavy (carbon-high) reasoning slots (0 disables; default: GWM_MAX_HEAVY_SLOTS or 3)
+        #[arg(long = "max-heavy-slots")]
+        max_heavy_slots: Option<usize>,
+
+        /// UTF-16 threshold above which chat prompts upload as a single .txt attachment (0 forces chunking; default: 24000)
+        #[arg(long = "upload-threshold-u16")]
+        upload_threshold_u16: Option<usize>,
+
+        /// Google multi-account index for `/u/<N>/app` (0..=9; default: GWM_AUTHUSER or /app)
+        #[arg(long = "authuser")]
+        authuser: Option<u8>,
     },
 
     /// One-shot stdin/stdout native Rust CDP worker (drop-in replacement for worker.mjs on local or remote VPS)
@@ -115,6 +131,10 @@ pub enum Commands {
         /// Active window slot index (1..=12; default: GWM_SLOT / GW_SLOT / 1)
         #[arg(long)]
         slot: Option<usize>,
+
+        /// Google multi-account index for `/u/<N>/app` (0..=9; default: GWM_AUTHUSER or /app)
+        #[arg(long = "authuser")]
+        authuser: Option<u8>,
     },
 
     /// Zero-cold-start one-shot CLI dispatcher (reads UTF-8 prompt from stdin, writes envelope or live text to stdout)
@@ -158,6 +178,10 @@ pub enum Commands {
         /// Stream text deltas live to stdout instead of buffered JSON envelope
         #[arg(long)]
         stream: bool,
+
+        /// Google multi-account index for `/u/<N>/app` (0..=9; default: GWM_AUTHUSER or /app)
+        #[arg(long = "authuser")]
+        authuser: Option<u8>,
     },
 
     /// Native Rust Stdio MCP server (gemini_ask + optional durable tasks + optional gemini_delegate)
@@ -181,6 +205,10 @@ pub enum Commands {
         /// Serve only gemini_delegate with a private local inbox/outbox directory
         #[arg(long = "agent-dir")]
         agent_dir: Option<PathBuf>,
+
+        /// Google multi-account index for `/u/<N>/app` (0..=9; default: GWM_AUTHUSER or /app)
+        #[arg(long = "authuser")]
+        authuser: Option<u8>,
     },
 
     /// Dedicated multi-agent MCP server exposing parallel `gemini_delegate` (1..=12 roles)
@@ -234,6 +262,9 @@ pub enum Commands {
         probe_ui: bool,
         #[arg(long)]
         json: bool,
+        /// Google multi-account index for `/u/<N>/app` (0..=9; default: GWM_AUTHUSER or /app)
+        #[arg(long = "authuser")]
+        authuser: Option<u8>,
     },
 
     /// Start dedicated loopback Chromium and `gwm gateway` daemon in one command
@@ -282,6 +313,12 @@ pub enum Commands {
         /// Auto-expose temporary Web Login via an ephemeral Cloudflare Quick Tunnel (auto-downloads official cloudflared, prints phone-scannable QR code, kills tunnel immediately after login)
         #[arg(long)]
         tunnel: bool,
+        /// Open Google AddSession directly to add another Google account without clearing existing accounts
+        #[arg(long = "add-account")]
+        add_account: bool,
+        /// Google multi-account index for `/u/<N>/app` (0..=9; default: GWM_AUTHUSER or /app)
+        #[arg(long = "authuser")]
+        authuser: Option<u8>,
     },
 
     /// Print or non-destructively write client config (`codex`, `claude`, `pi`, `opencode`, `agy`, `mcp`)
@@ -538,7 +575,35 @@ pub fn run_sync() -> ExitCode {
             allow_prompt_ref,
             dedup_window_sec,
             threads,
+            max_rpm,
+            max_heavy_slots,
+            upload_threshold_u16,
+            authuser,
         } => {
+            if let Some(v) = max_rpm {
+                unsafe {
+                    std::env::set_var("GWM_MAX_RPM", v.to_string());
+                }
+            }
+            if let Some(v) = max_heavy_slots {
+                unsafe {
+                    std::env::set_var("GWM_MAX_HEAVY_SLOTS", v.to_string());
+                }
+            }
+            if let Some(v) = upload_threshold_u16 {
+                unsafe {
+                    std::env::set_var("GWM_UPLOAD_THRESHOLD_U16", v.to_string());
+                }
+            }
+            if let Some(v) = authuser {
+                if v > 9 {
+                    eprintln!("{INVALID_REQUEST}");
+                    return ExitCode::from(1);
+                }
+                unsafe {
+                    std::env::set_var("GWM_AUTHUSER", v.to_string());
+                }
+            }
             // Read token and immediately scrub from process env so children never inherit it.
             let token = std::env::var("GWM_GATEWAY_TOKEN")
                 .ok()
@@ -615,6 +680,7 @@ pub fn run_sync() -> ExitCode {
             let n_threads = threads.clamp(1, 16);
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(n_threads)
+                .thread_stack_size(8 * 1024 * 1024)
                 .enable_all()
                 .build()
                 .expect("build tokio runtime");
@@ -626,7 +692,20 @@ pub fn run_sync() -> ExitCode {
                 }
             }
         }
-        Commands::Worker { cdp_url, slot } => {
+        Commands::Worker {
+            cdp_url,
+            slot,
+            authuser,
+        } => {
+            if let Some(v) = authuser {
+                if v > 9 {
+                    eprintln!("{INVALID_REQUEST}");
+                    return ExitCode::from(1);
+                }
+                unsafe {
+                    std::env::set_var("GWM_AUTHUSER", v.to_string());
+                }
+            }
             let url = resolve_cdp_url_opt(cdp_url).unwrap_or_else(|| DEFAULT_CDP_URL.to_string());
             if parse_cdp_url(&url).is_err() {
                 eprintln!("invalid_request");
@@ -666,7 +745,17 @@ pub fn run_sync() -> ExitCode {
             expect_json,
             include_thoughts,
             stream,
+            authuser,
         } => {
+            if let Some(v) = authuser {
+                if v > 9 {
+                    eprintln!("{INVALID_REQUEST}");
+                    return ExitCode::from(1);
+                }
+                unsafe {
+                    std::env::set_var("GWM_AUTHUSER", v.to_string());
+                }
+            }
             let backend = match resolve_backend(workers, cdp_url, None, false) {
                 Ok(b) => b,
                 Err(err) => {
@@ -702,7 +791,17 @@ pub fn run_sync() -> ExitCode {
             slots,
             task_dir,
             agent_dir,
+            authuser,
         } => {
+            if let Some(v) = authuser {
+                if v > 9 {
+                    eprintln!("{INVALID_REQUEST}");
+                    return ExitCode::from(1);
+                }
+                unsafe {
+                    std::env::set_var("GWM_AUTHUSER", v.to_string());
+                }
+            }
             let backend = match resolve_backend(workers, cdp_url, slots, false) {
                 Ok(b) => b,
                 Err(err) => {
@@ -788,7 +887,17 @@ pub fn run_sync() -> ExitCode {
             offline,
             probe_ui,
             json: as_json,
+            authuser,
         } => {
+            if let Some(v) = authuser {
+                if v > 9 {
+                    eprintln!("{INVALID_REQUEST}");
+                    return ExitCode::from(1);
+                }
+                unsafe {
+                    std::env::set_var("GWM_AUTHUSER", v.to_string());
+                }
+            }
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -867,7 +976,18 @@ pub fn run_sync() -> ExitCode {
             web_port,
             force,
             tunnel,
+            add_account,
+            authuser,
         } => {
+            if let Some(v) = authuser {
+                if v > 9 {
+                    eprintln!("{INVALID_REQUEST}");
+                    return ExitCode::from(1);
+                }
+                unsafe {
+                    std::env::set_var("GWM_AUTHUSER", v.to_string());
+                }
+            }
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -880,6 +1000,7 @@ pub fn run_sync() -> ExitCode {
                 web_port,
                 force,
                 tunnel,
+                add_account,
             )) {
                 Ok(out) => {
                     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());

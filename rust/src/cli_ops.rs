@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::cdp::{list_targets, probe_account_capabilities, probe_cdp_version, GEMINI_APP_URL};
+use crate::cdp::{
+    default_gemini_app_url, list_targets, probe_account_capabilities, probe_cdp_version,
+};
 use crate::config::{
     default_config_dir, default_login_lease_path, default_runtime_lock_dir, default_state_dir,
     discover_chrome_binary, ensure_private_dir, generate_gateway_token, home_dir, is_loopback_host,
@@ -27,8 +29,8 @@ use crate::config::{
 use crate::protocol::{validate_token, GwError, MAX_WORKERS};
 use crate::selectors::load_selectors;
 use crate::web_login::{
-    ensure_cloudflared_binary, navigate_login_tab_to_account_chooser, render_terminal_qr,
-    start_web_login_server, RunningCloudflareTunnel,
+    ensure_cloudflared_binary, navigate_login_tab_to_account_chooser, navigate_login_tab_to_url,
+    render_terminal_qr, start_web_login_server, RunningCloudflareTunnel, GOOGLE_ADD_SESSION_URL,
 };
 
 fn format_http_base(host: &str, port: u16) -> String {
@@ -421,6 +423,7 @@ pub async fn run_up(
             "--disable-background-networking".into(),
             "--disable-component-update".into(),
             "--disable-sync".into(),
+            "--force-device-scale-factor=1".into(),
             "--window-size=1280,900".into(),
         ];
         if unsafe { libc::geteuid() } == 0 {
@@ -601,6 +604,21 @@ pub async fn run_status() -> Value {
 
 /// Decide whether open Chrome tabs are ready to probe without stealing focus during Google sign-in.
 /// Returns `false` whenever any page tab is on `accounts.google.com` / `myaccount.google.com`.
+/// Extract `/u/<N>/app` multi-account index from a Gemini Web URL (returns `None` for `/app` or non-Gemini URLs).
+pub fn parse_gemini_authuser_from_url(url: &str) -> Option<u8> {
+    let rest = url.strip_prefix("https://gemini.google.com/u/")?;
+    let mut chars = rest.chars();
+    let d = chars.next()?;
+    if !d.is_ascii_digit() {
+        return None;
+    }
+    let after = chars.as_str();
+    if after == "/app" || after.starts_with("/app/") || after.starts_with("/app?") || after.starts_with("/app#") {
+        return d.to_digit(10).map(|v| v as u8);
+    }
+    None
+}
+
 pub fn login_tabs_ready_to_probe(targets: &[Value]) -> bool {
     let mut saw_gemini_app = false;
     for t in targets {
@@ -613,7 +631,9 @@ pub fn login_tabs_ready_to_probe(targets: &[Value]) -> bool {
         {
             return false;
         }
-        if url.starts_with("https://gemini.google.com/app") {
+        if url.starts_with("https://gemini.google.com/app")
+            || parse_gemini_authuser_from_url(url).is_some()
+        {
             saw_gemini_app = true;
         }
     }
@@ -677,22 +697,24 @@ pub async fn run_login(
     web_port: u16,
     force: bool,
     tunnel: bool,
+    add_account: bool,
 ) -> Result<Value, GwError> {
-    run_login_with_options(
+    run_login_full(
         timeout_sec,
         cdp_override,
         web,
         web_host,
         web_port,
-        force,
+        force || add_account,
         tunnel,
+        add_account,
         None,
         None,
     )
     .await
 }
 
-/// Parameterized login helper (used by CLI and offline Mock CDP tests).
+/// Parameterized login helper (used by offline Mock CDP tests).
 #[allow(clippy::too_many_arguments)]
 pub async fn run_login_with_options(
     timeout_sec: u64,
@@ -702,6 +724,34 @@ pub async fn run_login_with_options(
     web_port: u16,
     force: bool,
     tunnel: bool,
+    lock_dir_override: Option<PathBuf>,
+    lease_path_override: Option<PathBuf>,
+) -> Result<Value, GwError> {
+    run_login_full(
+        timeout_sec,
+        cdp_override,
+        web,
+        web_host,
+        web_port,
+        force,
+        tunnel,
+        false,
+        lock_dir_override,
+        lease_path_override,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_login_full(
+    timeout_sec: u64,
+    cdp_override: Option<String>,
+    web: bool,
+    web_host: String,
+    web_port: u16,
+    force: bool,
+    tunnel: bool,
+    add_account: bool,
     lock_dir_override: Option<PathBuf>,
     lease_path_override: Option<PathBuf>,
 ) -> Result<Value, GwError> {
@@ -814,6 +864,7 @@ pub async fn run_login_with_options(
                 "--no-first-run".into(),
                 "--no-default-browser-check".into(),
                 "--disable-sync".into(),
+                "--force-device-scale-factor=1".into(),
                 "--window-size=1280,900".into(),
             ];
             if unsafe { libc::geteuid() } == 0 {
@@ -831,7 +882,11 @@ pub async fn run_login_with_options(
                 chrome_args.push("--password-store=basic".into());
                 chrome_args.push("--headless=new".into());
             }
-            chrome_args.push(GEMINI_APP_URL.into());
+            chrome_args.push(if add_account {
+                GOOGLE_ADD_SESSION_URL.into()
+            } else {
+                default_gemini_app_url().into()
+            });
 
             let mut cmd = if use_xvfb {
                 let mut c = Command::new("xvfb-run");
@@ -907,11 +962,14 @@ pub async fn run_login_with_options(
         }
     }
 
-    // Proactively navigate the login tab to Google's Account Chooser when `--force` is used
-    // OR when opening the Web/Tunnel login bridge on an unauthenticated Chrome, so the user
-    // lands directly on Google Sign-In instead of the guest Gemini page.
-    if cdp_already_up && (force || use_web_bridge) {
-        navigate_login_tab_to_account_chooser(&cfg.cdp_url).await;
+    // Proactively navigate the login tab to AddSession (`--add-account`) or Google Account Chooser
+    // (`--force` / Web bridge), so the user can add or switch Google accounts without clearing existing ones.
+    if cdp_already_up && (add_account || force || use_web_bridge) {
+        if add_account {
+            navigate_login_tab_to_url(&cfg.cdp_url, GOOGLE_ADD_SESSION_URL).await;
+        } else {
+            navigate_login_tab_to_account_chooser(&cfg.cdp_url).await;
+        }
     }
 
     let mut tunnel_url_out: Option<String> = None;
@@ -972,8 +1030,9 @@ pub async fn run_login_with_options(
         }
         Some(srv)
     } else {
+        let target_app_url = default_gemini_app_url();
         eprintln!(
-            "gwm login: Sign in to {GEMINI_APP_URL} in the dedicated Chrome window ({}). \
+            "gwm login: Sign in to {target_app_url} in the dedicated Chrome window ({}). \
              Zero device codes required — session auto-expires in {}s (Ctrl-C to cancel).",
             cfg.cdp_url, effective_timeout
         );
@@ -1003,21 +1062,38 @@ pub async fn run_login_with_options(
         // Only check real login state while not yet authenticated (auto-countdown requires verified login).
         if !authenticated {
             // Light read-only `/json/list` check: NEVER open/close tabs while user is typing on accounts.google.com.
-            let ready_to_probe = match list_targets(&cdp_ep, Duration::from_secs(2)).await {
-                Ok(targets) => {
-                    let r = login_tabs_ready_to_probe(&targets);
-                    if !r {
-                        force_saw_transition = true;
+            let (ready_to_probe, detected_authuser) =
+                match list_targets(&cdp_ep, Duration::from_secs(2)).await {
+                    Ok(targets) => {
+                        let r = login_tabs_ready_to_probe(&targets);
+                        if !r {
+                            force_saw_transition = true;
+                        }
+                        let found_u = targets
+                            .iter()
+                            .filter(|t| t.get("type").and_then(Value::as_str) == Some("page"))
+                            .filter_map(|t| t.get("url").and_then(Value::as_str))
+                            .filter_map(parse_gemini_authuser_from_url)
+                            .max();
+                        (r, found_u)
                     }
-                    r
-                }
-                Err(_) => false,
-            };
+                    Err(_) => (false, None),
+                };
             let throttle_ok = last_probe
                 .map(|t| t.elapsed() >= Duration::from_secs(10))
                 .unwrap_or(true);
             if ready_to_probe && force_saw_transition && throttle_ok {
                 last_probe = Some(Instant::now());
+                if add_account && std::env::var("GWM_AUTHUSER").is_err() {
+                    if let Some(u) = detected_authuser.filter(|&n| n >= 1) {
+                        unsafe {
+                            std::env::set_var("GWM_AUTHUSER", u.to_string());
+                        }
+                        eprintln!(
+                            "gwm login: 检测到新账号已登录到 /u/{u}/app；启动 gateway/mcp/doctor 时加 `--authuser {u}` 或 `GWM_AUTHUSER={u}` 即可直接切换（无需清除旧账号）。"
+                        );
+                    }
+                }
                 if let Ok(probe) =
                     probe_account_capabilities(&cfg.cdp_url, 1, cfg.selectors_file.as_deref()).await
                 {

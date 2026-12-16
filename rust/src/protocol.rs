@@ -100,6 +100,7 @@ pub fn lookup_worker_tag(line: &str) -> Option<&'static str> {
 
 pub fn cooldown_seconds(tag: &str) -> Option<u64> {
     match tag {
+        "GW_WEB_SORRY" => Some(1800),
         "GW_WEB_LIMIT" => Some(60),
         "GW_WEB_NETWORK" | "GW_WEB_BANNER" | "GW_WEB_GENERATION" | "GW_WEB_ERROR" => Some(8),
         BUSY => Some(2),
