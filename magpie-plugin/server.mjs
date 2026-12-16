@@ -146,7 +146,6 @@ class RustGatewaySupervisor {
       String(state.slots),
       "--timeout-sec",
       String(state.timeoutSec),
-      "--warm-pool",
     ]
     if (state.toolBridge) args.push("--tool-bridge")
 
