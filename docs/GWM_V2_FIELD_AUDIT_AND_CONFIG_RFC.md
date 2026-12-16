@@ -490,3 +490,18 @@ GWM_MAX_HEAVY_SLOTS=2
      - 深度推理/策略研发：`gemini-4-carbon-chat-high`
      - 长文机制拆解：`gemini-4-neon-chat-high`
      - 格式修复/轻量初筛：`gemini-4-neon-chat-low`
+
+### 6.5 `v2.0.4` 实测复盘：`chunk` 回退必撞 `90s` `ack_hard_timeout`，建议彻底弃用 `chunk`、回归纯 `upload` + 充足超时 + `>=3` 次重试
+
+> **实测样本**：`2026-12-16 17:39–17:48 CST`，`PID 3889976`（含 `executeGraphqlStream` 日志与 `upload -> chunk` 自动回退），`lead` 请求 `parent_req_id=ab75f5eec15d18f98bd73e238a751d6f`（`155,688` u16，`gemini-4-carbon-chat-high`）。
+
+1. **实测正向突破（`[已证明]`）**：
+   - `attempt 0`（`delivery="upload"`）新日志首次成功捕获 **`stream_rpc: "executeGraphqlStream"`** 与 **`stream_bytes: 36,268 B`**（证实 2026 网页端流式心跳已打通，`Carbon High` 在 `upload` 模式下确实已深度思考 5.2 分钟并流式回传 36 KB 数据，仅在 `314.9s` 时遇 Google 后端瞬时 `gen_encountered_error`）；
+   - 同时发现 `thought_raw_chars` 仍为 `0`（折叠思考 DOM 选择器仍未命中，可依赖 `executeGraphqlStream` 字节数作为主心跳）。
+2. **`chunk` 自动回退实测完全失效（`[已证明]`）**：
+   - `attempt 1` 与 `attempt 2` 自动切换为 `delivery="chunk"`（`total_turns=7`），结果在 **第 2 块（`turn=1`）100% 复现 `step="ack_hard_timeout"` → `err="GW_WEB_IDLE"`**（`90,250ms`、`90,026ms`，`stream_bytes` 仅 `118 B` / `75 B`），直接撞上 `cdp.rs:220` 写死的 `ack_turn_hard_timeout_ms = 90_000`；
+   - 在 `Carbon High` 下，把 155 KB 拆成 7 轮传块每一轮都可能触发慢思考，不仅白白消耗 `207s`，而且彻底失去了用 `upload` 重试拿到完整答案的机会（对比早期 `upload_fallback -> chunk` 也曾报 `GW_PROMPT_MISMATCH`）。
+3. **最终建议（对齐 GCP MCP 成熟稳态策略，精简逻辑）**：
+   - **彻底关闭/移除 `upload -> chunk` 自动回退**（默认 `GWM_UPLOAD_FALLBACK_ON_GEN_ERR=0` 或直接废弃 `chunk` 路径）：`delivery="upload"` 实测 `43/43 = 100% upload_ok` 且已跑通 `executeGraphqlStream`；
+   - **纯 `upload` + 充足思考超时（`>=900s`）+ `>=3` 次同模式重试（合理退避 `8s / 15s / 30s`）**：遇 Google 后端瞬时 `gen_encountered_error` 时，直接开干净新 Tab 重新单文件 `upload` 重试 3 次以上（与之前最稳定的 GCP MCP 策略完全一致），不切 `chunk`、不拆多轮；
+   - 若仍需针对 3 万字符超长单行 JSON 附件降错，在**单文件 `upload` 写入 `.txt` 前做安全换行/格式化**即可，依然坚持单文件 `upload`。
