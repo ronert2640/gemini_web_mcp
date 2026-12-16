@@ -981,7 +981,11 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
     let closeCountdown = null;
     let closeTimer = null;
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const ws = new WebSocket(`${{proto}}//${{location.host}}/ws/${{TOKEN}}`);
+    const wsUrl = `${{proto}}//${{location.host}}/ws/${{TOKEN}}`;
+    let ws = null;
+    let terminalState = false;
+    let reconnectAttempts = 0;
+    const MAX_RECONNECT = 10;
 
     const fitCanvas = () => {{
       const availW = Math.max(100, stage.clientWidth - 20);
@@ -1023,76 +1027,89 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
       updateStatus();
     }}, 1000);
 
-    ws.onopen = () => {{
-      updateStatus();
-      canvas.focus();
-    }};
-    ws.onmessage = (e) => {{
-      const msg = JSON.parse(e.data);
-      if (msg.type === "metrics") {{
-        if (msg.cssW > 0 && msg.cssH > 0) {{
-          cssW = msg.cssW;
-          cssH = msg.cssH;
-          updateStatus();
-        }}
-      }} else if (msg.type === "frame") {{
-        let cssChanged = false;
-        if (msg.cssW > 0 && msg.cssH > 0) {{
-          cssChanged = cssW !== msg.cssW || cssH !== msg.cssH;
-          cssW = msg.cssW;
-          cssH = msg.cssH;
-        }} else if (msg.w > 0 && msg.h > 0) {{
-          cssChanged = cssW !== msg.w || cssH !== msg.h;
-          cssW = msg.w;
-          cssH = msg.h;
-        }}
-        if (cssChanged) updateStatus();
-        const img = new Image();
-        img.onload = () => {{
-          const nw = img.naturalWidth || Math.round(msg.w || 1280);
-          const nh = img.naturalHeight || Math.round(msg.h || 900);
-          if (canvas.width !== nw || canvas.height !== nh) {{
-            canvas.width = nw;
-            canvas.height = nh;
-            imgW = nw;
-            imgH = nh;
-            fitCanvas();
+    const connectWs = () => {{
+      ws = new WebSocket(wsUrl);
+      ws.onopen = () => {{
+        reconnectAttempts = 0;
+        updateStatus();
+        canvas.focus();
+      }};
+      ws.onmessage = (e) => {{
+        const msg = JSON.parse(e.data);
+        if (msg.type === "metrics") {{
+          if (msg.cssW > 0 && msg.cssH > 0) {{
+            cssW = msg.cssW;
+            cssH = msg.cssH;
+            updateStatus();
           }}
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        }};
-        img.src = "data:image/jpeg;base64," + msg.data;
-      }} else if (msg.type === "countdown") {{
-        startCloseCountdown(msg.seconds || 10);
-      }} else if (msg.type === "authenticated") {{
+        }} else if (msg.type === "frame") {{
+          let cssChanged = false;
+          if (msg.cssW > 0 && msg.cssH > 0) {{
+            cssChanged = cssW !== msg.cssW || cssH !== msg.cssH;
+            cssW = msg.cssW;
+            cssH = msg.cssH;
+          }} else if (msg.w > 0 && msg.h > 0) {{
+            cssChanged = cssW !== msg.w || cssH !== msg.h;
+            cssW = msg.w;
+            cssH = msg.h;
+          }}
+          if (cssChanged) updateStatus();
+          const img = new Image();
+          img.onload = () => {{
+            const nw = img.naturalWidth || Math.round(msg.w || 1280);
+            const nh = img.naturalHeight || Math.round(msg.h || 900);
+            if (canvas.width !== nw || canvas.height !== nh) {{
+              canvas.width = nw;
+              canvas.height = nh;
+              imgW = nw;
+              imgH = nh;
+              fitCanvas();
+            }}
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          }};
+          img.src = "data:image/jpeg;base64," + msg.data;
+        }} else if (msg.type === "countdown") {{
+          startCloseCountdown(msg.seconds || 10);
+        }} else if (msg.type === "authenticated") {{
+          terminalState = true;
+          clearInterval(timer);
+          if (closeTimer) clearInterval(closeTimer);
+          closeBtn.disabled = true;
+          closeBtn.textContent = I18N.closed;
+          statusEl.className = "status ok";
+          statusEl.textContent = IS_ZH ? (msg.message || I18N.authedMsg) : I18N.authedMsg;
+        }} else if (msg.type === "closed") {{
+          terminalState = true;
+          clearInterval(timer);
+          if (closeTimer) clearInterval(closeTimer);
+          closeBtn.disabled = true;
+          closeBtn.textContent = I18N.closed;
+          statusEl.className = "status err";
+          statusEl.textContent = IS_ZH ? (msg.message || I18N.closedMsg) : I18N.closedMsg;
+        }} else if (msg.type === "error") {{
+          statusEl.className = "status err";
+          statusEl.textContent = msg.message || I18N.connErr;
+        }}
+      }};
+      ws.onclose = () => {{
+        if (!terminalState && reconnectAttempts < MAX_RECONNECT && rem > 2) {{
+          reconnectAttempts += 1;
+          statusEl.textContent = I18N.connecting;
+          setTimeout(connectWs, 1500);
+          return;
+        }}
         clearInterval(timer);
         if (closeTimer) clearInterval(closeTimer);
         closeBtn.disabled = true;
         closeBtn.textContent = I18N.closed;
-        statusEl.className = "status ok";
-        statusEl.textContent = IS_ZH ? (msg.message || I18N.authedMsg) : I18N.authedMsg;
-      }} else if (msg.type === "closed") {{
-        clearInterval(timer);
-        if (closeTimer) clearInterval(closeTimer);
-        closeBtn.disabled = true;
-        closeBtn.textContent = I18N.closed;
-        statusEl.className = "status err";
-        statusEl.textContent = IS_ZH ? (msg.message || I18N.closedMsg) : I18N.closedMsg;
-      }} else if (msg.type === "error") {{
-        statusEl.className = "status err";
-        statusEl.textContent = msg.message || I18N.connErr;
-      }}
+        if (!statusEl.classList.contains("ok") && !statusEl.classList.contains("err")) {{
+          statusEl.textContent = I18N.connClosed;
+        }}
+      }};
     }};
-    ws.onclose = () => {{
-      clearInterval(timer);
-      if (closeTimer) clearInterval(closeTimer);
-      closeBtn.disabled = true;
-      closeBtn.textContent = I18N.closed;
-      if (!statusEl.classList.contains("ok") && !statusEl.classList.contains("err")) {{
-        statusEl.textContent = I18N.connClosed;
-      }}
-    }};
+    connectWs();
 
-    const send = (obj) => {{ if (ws.readyState === 1) ws.send(JSON.stringify(obj)); }};
+    const send = (obj) => {{ if (ws && ws.readyState === 1) ws.send(JSON.stringify(obj)); }};
     const coords = (e) => {{
       const r = canvas.getBoundingClientRect();
       if (!r.width || !r.height) return {{ x: 0, y: 0 }};

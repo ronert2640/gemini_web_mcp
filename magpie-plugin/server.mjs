@@ -2,6 +2,7 @@ import { spawn } from "node:child_process"
 import crypto from "node:crypto"
 import fs from "node:fs"
 import http from "node:http"
+import os from "node:os"
 import path from "node:path"
 import readline from "node:readline"
 import { fileURLToPath } from "node:url"
@@ -116,10 +117,85 @@ class RustGatewaySupervisor {
     return JSON.stringify([state.cdpUrl, state.slots, state.toolBridge, state.timeoutSec, state.apiKey])
   }
 
+  async _ensureChrome(state) {
+    const cdpUrl = String(state?.cdpUrl || "").trim().replace(/\/+$/, "")
+    if (!cdpUrl) return
+    try {
+      const probe = await fetch(`${cdpUrl}/json/version`, { signal: AbortSignal.timeout(500) })
+      if (probe.ok) return
+    } catch {}
+
+    // Only auto-relaunch Chrome when a saved profile already exists (after reboot / restart).
+    const stateRoot =
+      process.env.GWM_STATE_DIR ||
+      (process.env.XDG_STATE_HOME ? path.join(process.env.XDG_STATE_HOME, "gwm") : path.join(os.homedir(), ".local", "state", "gwm"))
+    const profileDir = path.join(stateRoot, "chrome-profile")
+    if (!fs.existsSync(profileDir)) return
+
+    let port = 29329
+    try {
+      const u = new URL(cdpUrl)
+      if (!isLoopbackHost(u.hostname)) return
+      port = Number(u.port) || 29329
+    } catch {
+      return
+    }
+
+    const candidates =
+      process.platform === "darwin"
+        ? ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/Applications/Chromium.app/Contents/MacOS/Chromium"]
+        : ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium", "/usr/bin/chromium-browser"]
+    const chromeBin = candidates.find((p) => fs.existsSync(p))
+    if (!chromeBin) return
+
+    const chromeArgs = [
+      `--user-data-dir=${profileDir}`,
+      "--remote-debugging-address=127.0.0.1",
+      `--remote-debugging-port=${port}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "--disable-sync",
+      "--force-device-scale-factor=1",
+      "--window-size=1280,900",
+    ]
+    if (typeof process.geteuid === "function" && process.geteuid() === 0) {
+      chromeArgs.push("--no-sandbox")
+    }
+    const headlessLinux = process.platform === "linux" && !process.env.DISPLAY && !process.env.WAYLAND_DISPLAY
+    const hasXvfb = headlessLinux && fs.existsSync("/usr/bin/xvfb-run")
+    if (headlessLinux) {
+      chromeArgs.push("--password-store=basic", "--disable-gpu", "--disable-dev-shm-usage")
+      if (!hasXvfb) chromeArgs.push("--headless=new")
+    }
+    chromeArgs.push("https://gemini.google.com/app")
+
+    try {
+      const child = hasXvfb
+        ? spawn("/usr/bin/xvfb-run", ["--auto-servernum", "--server-args=-screen 0 1440x960x24", chromeBin, ...chromeArgs], {
+            stdio: "ignore",
+            detached: true,
+          })
+        : spawn(chromeBin, chromeArgs, { stdio: "ignore", detached: true })
+      child.unref()
+    } catch {
+      return
+    }
+
+    const deadline = Date.now() + 8000
+    while (Date.now() < deadline) {
+      try {
+        const probe = await fetch(`${cdpUrl}/json/version`, { signal: AbortSignal.timeout(400) })
+        if (probe.ok) return
+      } catch {}
+      await new Promise((r) => setTimeout(r, 250))
+    }
+  }
+
   async ensureRunning(state) {
     while (this.starting) {
       await this.starting.catch(() => {})
     }
+    await this._ensureChrome(state).catch(() => {})
     const sig = this._signature(state)
     if (this.child && this.child.exitCode === null && this.baseUrl && this.sig === sig) {
       return this.baseUrl
@@ -465,7 +541,26 @@ export async function startServer({
     throw new Error("Refusing to bind on a non-loopback address without API key authentication enabled")
   }
 
-  const supervisor = upstreamUrl ? null : new RustGatewaySupervisor({ gwmBin, runtimeDir, paceFile, loginLeasePath })
+  // Isolate plugin lock/pace/lease paths inside store.dataDir by default so the Magpie plugin (29329)
+  // never collides with a standalone CLI/systemd gwm gateway (29229) on `/run/user/<uid>/alpha-mcp.lock`.
+  const effectiveRuntimeDir = runtimeDir || process.env.GWM_LOCK_DIR || path.join(store.dataDir, "locks")
+  const effectivePaceFile = paceFile || process.env.GWM_PACE_FILE || path.join(store.dataDir, "pace")
+  const effectiveLoginLeasePath =
+    loginLeasePath !== undefined
+      ? loginLeasePath
+      : process.env.GWM_LOGIN_LEASE_FILE || path.join(store.dataDir, "login-lease.approved")
+  try {
+    fs.mkdirSync(effectiveRuntimeDir, { recursive: true, mode: 0o700 })
+  } catch {}
+
+  const supervisor = upstreamUrl
+    ? null
+    : new RustGatewaySupervisor({
+        gwmBin,
+        runtimeDir: effectiveRuntimeDir,
+        paceFile: effectivePaceFile,
+        loginLeasePath: effectiveLoginLeasePath,
+      })
   const resolveUpstream = async () => {
     if (upstreamUrl) return upstreamUrl
     return supervisor.ensureRunning(store.get())
@@ -481,8 +576,8 @@ export async function startServer({
   const authMonitor = new AuthLoginManager({
     gwmBin,
     getState: () => store.get(),
-    runtimeDir,
-    loginLeasePath,
+    runtimeDir: effectiveRuntimeDir,
+    loginLeasePath: effectiveLoginLeasePath,
     isBusy: () => lastBusyCount > 0,
     disableBackgroundWatch: Boolean(disableAuthWatch || upstreamUrl),
     onChange: (snap) => {

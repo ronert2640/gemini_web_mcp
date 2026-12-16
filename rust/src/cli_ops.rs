@@ -884,6 +884,9 @@ async fn run_login_full(
             }
             chrome_args.push(if add_account {
                 GOOGLE_ADD_SESSION_URL.into()
+            } else if force {
+                let continue_url = default_gemini_app_url();
+                format!("https://accounts.google.com/AccountChooser?continue={continue_url}")
             } else {
                 default_gemini_app_url().into()
             });
@@ -1049,9 +1052,9 @@ async fn run_login_full(
     let mut manual_closed = false;
     let mut available_models = Vec::new();
     let mut last_probe: Option<Instant> = None;
-    // With `--force` on an already-authenticated Chrome, require seeing the user enter
-    // Google's sign-in / AccountChooser flow before starting the 10s auto-close countdown.
-    let mut force_saw_transition = !force || !cdp_already_up;
+    // With `--force`, ALWAYS require seeing the user enter Google's sign-in / AccountChooser flow
+    // before starting the 10s auto-close countdown (even if Chrome was cold-launched with existing cookies).
+    let mut force_saw_transition = !force;
 
     loop {
         let active_deadline = closing_deadline.unwrap_or(deadline);
@@ -1158,6 +1161,11 @@ async fn run_login_full(
             srv.notify_authenticated();
         }
         srv.stop().await;
+    }
+    if authenticated {
+        // Keep the freshly signed-in dedicated Chrome process alive so the gateway / Magpie plugin
+        // can immediately serve requests without dropping into `browser_offline`.
+        guard.spawned_chrome = None;
     }
     let had_tunnel = guard.tunnel.is_some();
     drop(guard);
