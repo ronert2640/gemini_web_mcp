@@ -415,3 +415,59 @@ GWM_MAX_HEAVY_SLOTS=2
 - **`>150KB` `Carbon High` 端到端调用方成功率**：**`>= 80%`**（当前 `0 / 6 = 0%`）；
 - **日志完整性与信噪比**：`req_start == req_ok + req_err + req_cancelled` **100% 守恒**，第 2 个 tab 起 `viewport_warn == 0`，所有 `GW_WEB_GENERATION` 100% 附带脱敏 `error_class` 与阶段耗时；
 - **`/healthz` 可观测性**：重推理运行期间实时返回准确 `stage="thinking"`、`elapsed_sec`、`stream_bytes` 与 `attempt`。
+
+---
+
+## 6. v2.0.3（`76ff7a5` / `8807d17`）上线后实测复盘：`GW_WEB_GENERATION` 深度根因取证与增量建议
+
+> **复盘日期**：2026-12-16 17:10 CST | **实测二进制**：`/root/.local/bin/gwm`（SHA-256 `13665fac...`，commit `8807d17`，`PID 3751544`）| **样本量**：横跨 v2.0.2 + v2.0.3 共 **64 条 `req_id`** 全量 `journalctl` 取证 + 同期 `mihomo` 代理流表 + 源码逐行核查。
+
+### 6.1 v2.0.3 已验证生效的修复 `[已证明]`
+
+- **900s 思考超时生效**：`v2.0.3` 期间 `GW_WEB_IDLE` 误杀从 v2.0.2 的 `7` 次降至 **`0` 次**；`attempt: 0` 在 `84,874` u16 上跑满 `696.1s` 未被 `240s` 提前掐断；
+- **`error_class` 脱敏字段生效**：`step_err` / `req_err` 准确区分 `gen_encountered_error` 与 `gen_hard_time`，零正文泄露；
+- **`req_cancelled` 账目守恒生效**：客户端断开后准确落盘 `req_cancelled`，零悬空日志；
+- **短/中载与 `low` 思考稳定**：`hydrogen` 直发 `4/4 req_ok`（`13.1–23.6s`）、`neon/chat/low` 上传 `35,950` u16 `1/1 req_ok`（`21.3s`）、`carbon/chat/high` 上传 `59,976` u16 `1/1 req_ok`（`72.9s`）；`upload_ok` 总计 `43/43 = 100%`。
+
+### 6.2 `GW_WEB_GENERATION`（`gen_encountered_error` / `gen_hard_time`）深度根因定锤
+
+#### (1) 全量 64 条 `req_id` 聚类证据 `[已证明]`
+
+| 分类（`delivery` / `effort` / `prompt_u16`） | 总数 | `req_ok` | `GW_WEB_GENERATION` | `GW_WEB_IDLE` | 耗时分布 |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| 直发（`direct`, `<= 24K`） | 14 | 11 | **0** | 0 | `13–35s` |
+| 上传 + `effort="low"`（`34.8K–36.0K`） | 4 | **4** | **0** | 0 | `20–28s` |
+| 上传 + `effort="high"` + `< 80K`（`59,976` u16, `carbon/high`） | 1 | **1** | **0** | 0 | `72.9s` |
+| 上传 + `effort="high"` + `>= 84.9K`（v2.0.2 `carbon/high` `167–350K`） | 32 | 4* | **16** | 7 | 早败 `14–47s` (10) / 中晚败 `80–234s` (6) |
+| 上传 + `effort="high"` + `84,874` u16（v2.0.3 `neon/high` 实测） | 5 | 0 | **3** | **0** | **`344.2s`** (`gen_hard_time`), **`696.1s` / `369.7s`** (`gen_encountered_error`) |
+
+*\*v2.0.2 中 4 例 `req_ok` 曾被旧 `JSON_SUFFIX_SENTINEL` 丢弃，已在 `76ff7a5` 修复。*
+
+#### (2) 四条核心发现（严格区分证据级别）
+
+1. **非 DOM 误判、非代理断流 `[已证明]`**：
+   - `rust/assets/page.js:613-624` 仅在 `<model-response>` **完整结束**（`!generating` 且 `Copy`/`Good response` 按钮可见）且正文以 Google 服务端错误句开头（`"I encountered an error doing what you asked."` / `"I'm having a hard time fulfilling your request."`）时才触发 `GW_WEB_GENERATION`；
+   - 同期 `mihomo`（`TW-GCP-6904-HY2`）对 Gemini 域名 **0 报错**；且同一份 `84,874 B` Prompt（SHA-256 `1d1454e0...`）经同一代理走 `agy` API **2/2 成功**（`168.5s / 35.1KB`、`223.3s / 36.3KB`）；
+   - 单槽独跑（`slot 1`、`slot 3`）同样复现，说明核心诱因是 **Gemini Web 后端在「文件上传 + `High` 思考 + `>=84K`」组合下主动返回生成错误**，并非单纯并发或网络中断。
+
+2. **为何 `stream_bytes: 0` 且 `thought_raw_chars: 0`（发现 `gwm` 2 处真实观测盲区） `[已证明 + 待验证假设]`**：
+   - **日志陈旧水位 Bug（`[已证明]`，`cdp.rs:2487`）**：`step_err` 打印的是上一轮轮询保存的 `last_stream_bytes`（仅在 `L2591` 更新），而非 `last_stream_bytes.max(stream_bytes)`，导致最终错误包到达时的字节增量被吞成 `0`；
+   - **2026 流式 RPC 端点可能与 `StreamGenerate` 失配（`[已证明]` 实时抓流 + `[待验证假设]` 匹配失效）**：`cdp.rs:637` 的 `NetworkSignals` 仅匹配 `url.contains("StreamGenerate")`；但实测 `mihomo /connections` 在 `17:06:20`（`91.4K carbon/high` 生成期间）观测到 Chrome 发往 Gemini 的实时长连接域名为 **`geminiweb-pa.clients6.google.com:443`**（80s 内上行 `98,876 B`、下行 `45,673 B`）。由于 `req_ok` 未输出 `stream_bytes` / `thought_raw_chars`，目前没有任何正向 Witness 证明 `url.contains("StreamGenerate")` 或 `S.thoughtsContainer`（`model-thoughts`）在 2026 新版页面上实际命中！
+
+3. **v2.0.3 残余 2 处轻微代码缺口 `[已证明]`**：
+   - `cdp.rs:2907` & `slots.rs:1445`：`is_heavy` 仍写死为 `req.model == "gemini-4-carbon" && req.effort == "high"`，漏掉了大上下文 `neon/high`（导致其 `retry_min_remaining` 只有 `45s` 而非 `180s`，且绕过 `heavy_sem`）；
+   - `cdp.rs:2252-2256`：`eval_timeout` 对所有 `effort != "default"` 仍为 `5s`；
+   - `cdp.rs:1941-1988`：`try_attach_prompt_file` 仍在 `ui_op_lock` 之外，且 `attached && !uploading` 后无 `500–800ms` settle 缓冲。
+
+4. **超长单行压缩 JSON 附件诱因 `[待验证假设]`**：
+   - 本轮 `84,874` u16 失败样本（`1d1454e0...`）中有 **86.1%（`73,093` 字符）集中在 3 条超长单行 minified JSON**（最长单行 `31,272` 字符），而此前 v2.0.2 一次成功（`218.6s`）的 `140,646` u16 `neon/high` 样本为多行缩进格式；Gemini Web 的 `.txt` 附件解析管道在 `High` 思考下可能对超长单行 JSON 更容易触发后端异常。
+
+### 6.3 面向 `gwm` v2.0.4 的增量改动清单（精准、低侵入）
+
+| 优先级 | 文件与位置 | 改动项 | 验收标准 |
+| :---: | :--- | :--- | :--- |
+| **P0** | `rust/src/cdp.rs:637, 2487, 2815` | 1. `step_err` / `req_err` 改为记录 `last_stream_bytes.max(stream_bytes)`；<br>2. 在 **`req_ok` 与 `req_err` 双路径**统一记录 `stream_bytes`、`thought_raw_chars` 及命中的流式 RPC 脱敏 `host/path_prefix`（不含 query/payload）；<br>3. 核查 `geminiweb-pa.clients6.google.com` 实际流式 URL 子串并纳入 `NetworkSignals` 匹配，同时核查 2026 折叠思考区 DOM 选择器。 | 任意一次真实 `req_ok`（`high` 思考）日志中必出现 `stream_bytes > 0` 与 `thought_raw_chars > 0` 正向 Witness。 |
+| **P1** | `rust/src/cdp.rs:1941-2256, 2907` & `slots.rs:1445` | 1. 将 `try_attach_prompt_file` 纳入 `ui_op_lock`，并在 `attached && !uploading` 后增加可配置 `GWM_UPLOAD_SETTLE_MS`（默认 `600ms`）；<br>2. 支持可选 `GWM_UPLOAD_FALLBACK_ON_GEN_ERR=1`：当同一请求 `attempt >= 1` 再次遇 `GW_WEB_GENERATION` 且 `delivery="upload"` 时，自动切换 `chunk` 发送以绕开 `.txt` 附件解析失败；<br>3. 扩展 `is_heavy` 为 `req.effort == "high" && (req.model == "gemini-4-carbon" || prompt_u16 > 50_000)`；`eval_timeout` 提至 `15s`。 | 1. 故障注入验证 `GW_WEB_GENERATION` 后切换 `chunk` 成功；<br>2. 大上下文 `neon/high` 正确进入 `heavy_sem` 与 `180s` 预算守卫。 |
+| **P2** | `rust/src/gateway.rs` | HTTP 错误响应头补充 `X-GW-Error-Detail`（仅输出脱敏枚举如 `gen_encountered_error` / `gen_hard_time`），便于调用方在不查 `journalctl` 的情况下做精细化降级。 | `502/500` 响应头可观测具体脱敏错误类。 |
+
+> **调用方侧协同优化（已同步落地于 `alpha_lab` `gwm_mcp`）**：`effort="default"` 改为路由 `-chat-med`（不再把 `Neon` 强拉至 `-chat-high`）、透传 `X-GW-Timeout-Sec` 与 `X-GW-Max-Retries: 1`、并将 `GW_WEB_GENERATION` 移出全局 15 分钟冷却名单，避免单次大附件报错拖死整机网关或白烧 20 分钟重试。
