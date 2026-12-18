@@ -87,6 +87,19 @@ test("ESM entrypoints export ONLY GwmPlugin and package.json/UI manifest matches
   assert.ok(readme.includes("./docs/architecture.svg"), "README must embed architecture.svg at the top")
   assert.ok(fs.existsSync(new URL("../docs/architecture.svg", import.meta.url)))
   assert.ok(readme.includes("opencode-gemini-web-auth") && readme.includes("gemini-mcp-bridge"), "README must document differences vs existing Gemini Web entries")
+
+  // Regression: repository root package.json stays in sync for Magpie GitHub topic discovery
+  const rootPkgUrl = new URL("../../package.json", import.meta.url)
+  if (fs.existsSync(rootPkgUrl)) {
+    const rootPkg = JSON.parse(fs.readFileSync(rootPkgUrl, "utf8"))
+    assert.equal(rootPkg.name, pkg.name)
+    assert.equal(rootPkg.version, pkg.version)
+    assert.equal(rootPkg.magpie?.name, pkg.magpie.name)
+    assert.equal(rootPkg.magpie?.icon, pkg.magpie.icon)
+    assert.deepEqual(rootPkg.magpie?.summary, pkg.magpie.summary)
+    assert.ok(fs.existsSync(new URL(`../../${rootPkg.main.replace(/^\.\//, "")}`, import.meta.url)))
+    assert.ok(fs.existsSync(new URL(`../../${rootPkg.exports["."].replace(/^\.\//, "")}`, import.meta.url)))
+  }
 })
 
 test("Unsigned-in GwmPlugin load is strictly lazy: no state.json write, no port bind, no probes", async () => {

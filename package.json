@@ -1,0 +1,56 @@
+{
+  "name": "@arnoldluo/gemini-web-mcp",
+  "version": "2.0.7",
+  "description": "Unofficial Google Gemini Web provider for Magpie (account risk is your own; macOS & Linux only — Windows is not supported): bundled gwm binary driving Chrome over loopback CDP with 5 concurrent tabs, Tasks and Temporary Chat modes.",
+  "type": "module",
+  "main": "./magpie-plugin/opencode.mjs",
+  "exports": {
+    ".": "./magpie-plugin/index.mjs",
+    "./server": "./magpie-plugin/opencode.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ronert2640/gemini_web_mcp.git",
+    "directory": "magpie-plugin"
+  },
+  "homepage": "https://github.com/ronert2640/gemini_web_mcp#readme",
+  "bugs": {
+    "url": "https://github.com/ronert2640/gemini_web_mcp/issues"
+  },
+  "author": "gemini_web_mcp",
+  "scripts": {
+    "test": "node --test magpie-plugin/test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=22",
+    "magpie": ">=0.1.1340"
+  },
+  "keywords": [
+    "magpie",
+    "magpie-plugin",
+    "opencode",
+    "opencode-plugin",
+    "gwm",
+    "gemini-web-mcp",
+    "gemini-web",
+    "cdp"
+  ],
+  "license": "MIT",
+  "magpie": {
+    "name": "gemini-web-mcp",
+    "summary": {
+      "en": "Unofficial Google Gemini Web bridge (account risk is your own; macOS & Linux only — no Windows). Shares the Google Gemini Web quota pool with opencode-gemini-web-auth and gemini-mcp-bridge. Unlike opencode-gemini-web-auth (cookies/guest to StreamGenerate) and gemini-mcp-bridge (single-tab Chrome on 29229/14328, optional trycloudflare prompt tunnel), this drives Chrome on 127.0.0.1:29329 with 5 concurrent tabs and keeps prompts local on 127.0.0.1:14330 (with a token-gated web console). The 3 models (gemini-4-carbon, gemini-4-neon, gemini-4-hydrogen) default to Temporary Chat (not saved in Gemini history) and follow client thinking effort, while explicit -task runs as Gemini Tasks (saved in Gemini history).",
+      "zh": "非官方 Google Gemini 网页端桥接（账号风险自负；仅支持 macOS 与 Linux，不支持 Windows）。与 opencode-gemini-web-auth、gemini-mcp-bridge 共享同一 Google Gemini Web 额度池。区别于前者（Cookie/访客直调 StreamGenerate）与后者（29229/14328 单标签页且可选公网 trycloudflare 传提示词），本插件通过 127.0.0.1:29329 驱动 Chrome（支持 5 并发标签页），提示词仅走本地 127.0.0.1:14330（附带令牌保护网页控制台）。3 个模型（gemini-4-carbon、gemini-4-neon、gemini-4-hydrogen）默认使用临时对话（不保存在 Gemini 历史记录中）并遵循客户端思考等级；显式指定 -task 时以 Gemini 任务模式运行（保存在历史记录中）。"
+    },
+    "icon": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAYAAACqaXHeAAAChklEQVR42u2ZiVITQRBA+RgURfECD5Tce2cR8b4PwBu8f9YkJJtE8PqItjbJWBTbQ4iZ6Vm386r6A97L1GRnZmpqwoShHAlrcDSswcxgjoU1OB7WYbbanxPVOpys1mGuNw04FTTgdNCAM4M5GzTgXLAN835/FvxtOD+YC34TLvpNuOT1Z9FrwmWvCVe8Vm+W3Bbk3BbkB1NwIyi6EZTicSIoOxFUnAgsp90b22mDY7fBtdswtvh0WIP/VT4ez+6Ab3dGDzG9/BWyIh/EY3Wgah0yRFblQ6sDy1YX2Cx7TH5ogKzLX7W6sHJQBA7yKxVJAC7y1ypdWMUicJK/XvmWDMBJXhqAi/wNLAAn+ZtlJAAn+VtYAE7y0gBc5G+Xd5IBOMnfwQKYkBdQy9/FApj45QXU8pIA9Mt+bwBK+XslJIApeQGl/H0sAPWGtx9K+Qel3WQAk/ICKnlpAKq/OhlU8g+xAKblBRTyj7AAaZAX6JZ/XEQCpEVeoFNeGiAt8gJd8k+K35MBKHf7UVEt/xQLoPMjRxWq5J/JAqg42FAxjjwaQNXBhopx5NcKSACV53ldjLvshfw6FkDHZYZKcZXyG4UfeABdNzn/iqoNb788GkD3NVaa5J9jASju8NIi/wILQHWBmQZ5aQCq21vT8i/zSADKq2vK3R6Tf5X/mQxAfW9vUv41FoD60ULnR84weWkA6hcbU/JvsAAmnqtUHWxGlX+LBTDxVqfqYDOq/GYOCWDyoZJafjP3CwnASH4LC8BJ/h0WgJP8eywAJ3lpAC7yH7AAnOQ/Lv1OBuAk/wkLwEkeDRDDWj6Gg/zngwLEsJaPybL8l8MEiGEtvxc2y34YmdvtJ0z4yx+Y2TdwKAPgiAAAAABJRU5ErkJggg==",
+    "options": {
+      "slots": 5,
+      "cdp_port": 29329,
+      "port": 14330,
+      "local_proxy": true,
+      "default_mode": "chat",
+      "pace_sec": 2,
+      "tool_bridge": false
+    }
+  }
+}
