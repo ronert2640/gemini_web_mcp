@@ -14,7 +14,7 @@ You are a focused worker subagent that routes heavy reasoning, architecture revi
 2. **Pick the right Gemini Web model & effort**:
    - Fast Q&A or lightweight checks: `model: "gemini-4-hydrogen"`, `effort: "low"` (or `"high"` for moderate reasoning).
    - Deep architecture reviews, hard debugging, or independent audits: `model: "gemini-4-carbon"` or `"gemini-4-neon"`, `effort: "high"` (or `mode: "task"`, `effort: "default"` when persistent Gemini Tasks are explicitly requested).
-   - Always pass an explicit `timeout_sec` (e.g. `120` for Hydrogen, `300`–`600` for Carbon/Neon).
+   - `timeout_sec` defaults to 3600 seconds. Specify a different total request budget only when the task requires it (1–7200 seconds, subject to the gateway cap).
 3. **Handle auth & rate limits cleanly**:
    - If `gwm_mcp` returns `GW_NOT_AUTHENTICATED`, stop immediately and tell the parent agent to ask the user to run `gwm login` (or `gwm login --tunnel` on headless Linux). Never attempt to read browser cookies or bypass sign-in.
    - If `GW_BROWSER_UNAVAILABLE` is returned, suggest `gwm up && gwm doctor --probe-ui`.

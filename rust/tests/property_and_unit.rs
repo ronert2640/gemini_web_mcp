@@ -39,9 +39,73 @@ fn safety_executable_invariant_is_false() {
 }
 
 #[test]
-fn advertised_models_lists_three_clean_base_models() {
+fn advertised_models_lists_explicit_auto_and_fixed_models() {
     let list = advertised_models();
-    assert_eq!(list, vec!["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]);
+    assert_eq!(list, vec!["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-auto"]);
+}
+
+#[test]
+fn explicit_auto_route_has_automatic_effort_and_temporary_chat_only() {
+    for mode in [None, Some("chat")] {
+        for effort in [None, Some("auto")] {
+            let route = route_model("gemini-auto", mode, effort).unwrap();
+            assert_eq!((route.model.as_str(), route.mode, route.effort), ("gemini-auto", "chat", "auto"));
+        }
+    }
+    for mode in ["task", "session"] {
+        assert!(route_model("gemini-auto", Some(mode), None).is_err());
+        assert!(validate_worker_request("q".into(), "gemini-auto", "auto", mode, 30, false).is_err());
+    }
+    for effort in ["low", "medium", "high", "default"] {
+        assert!(route_model("gemini-auto", None, Some(effort)).is_err());
+        assert!(validate_worker_request("q".into(), "gemini-auto", effort, "chat", 30, false).is_err());
+    }
+    assert!(route_model("gemini-auto-chat-high", None, None).is_err());
+    assert!(route_model("gemini-4-carbon", None, Some("auto")).is_err());
+    assert!(validate_worker_request("q".into(), "gemini-4-carbon", "auto", "chat", 30, false).is_err());
+    let request = validate_worker_request("q".into(), "gemini-auto", "auto", "chat", 30, false).unwrap();
+    assert_eq!(request.model, "gemini-auto");
+    assert_eq!(request.effort, "auto");
+    assert!(validate_envelope(json!({"status":"SUCCESS","model":"gemini-4-carbon","effort":"high","response":"q","usage":null}), &request).is_err());
+}
+
+#[test]
+fn explicit_regular_chat_supports_all_fixed_models_and_manual_efforts() {
+    for model in ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"] {
+        for effort in ["low", "medium", "high"] {
+            let d = route_model(model, Some("regular"), Some(effort)).unwrap();
+            assert_eq!((d.model.as_str(), d.mode, d.effort), (model, "regular", effort));
+            let req = validate_worker_request("q".into(), model, effort, "regular", 30, false).unwrap();
+            assert_eq!(req.mode.as_deref(), Some("regular"));
+        }
+        assert!(route_model(model, Some("regular"), Some("default")).is_err());
+    }
+    assert!(route_model("gemini-auto", Some("regular"), None).is_err());
+    assert!(route_model("gemini-4-carbon-chat-high", Some("regular"), None).is_err());
+    assert!(route_model("gemini-4-carbon-task", Some("regular"), None).is_err());
+    assert!(validate_worker_request("q".into(), "gemini-4-carbon", "default", "regular", 30, false).is_err());
+}
+
+#[test]
+fn regular_model_aliases_require_explicit_saved_chat_and_preserve_manual_effort() {
+    for model in ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"] {
+        let alias = format!("{model}-regular");
+        for mode in [None, Some("regular")] {
+            for effort in [None, Some("low"), Some("medium"), Some("high")] {
+                let actual = route_model(&alias, mode, effort).unwrap();
+                let expected = route_model(model, Some("regular"), effort).unwrap();
+                assert_eq!(actual, expected);
+            }
+        }
+        for mode in ["chat", "task", "session"] {
+            assert!(route_model(&alias, Some(mode), None).is_err());
+        }
+        for effort in ["default", "auto", "xhigh"] {
+            assert!(route_model(&alias, None, Some(effort)).is_err());
+        }
+    }
+    assert!(route_model("gemini-auto-regular", None, None).is_err());
+    assert!(route_model("gemini-4-carbon-chat-high-regular", None, None).is_err());
 }
 
 #[test]
@@ -535,6 +599,24 @@ fn strict_json_rejects_duplicate_keys_and_deep_nesting() {
 
     let deep = format!("{}{}", "[".repeat(100), "]".repeat(100));
     assert!(parse_strict_json(deep.as_bytes()).is_err());
+}
+
+#[test]
+fn persistent_worker_envelopes_require_the_correct_thread() {
+    let mut req = validate_worker_request("hello".into(), "gemini-4-carbon", "high", "regular", 60, false).unwrap();
+    let mut env = json!({"status":"SUCCESS","model":"gemini-4-carbon","effort":"high","response":"ok","usage":null});
+    assert!(validate_envelope(env.clone(), &req).is_err());
+    for invalid_id in ["/app/short", "https://example.com/app/incorrect_thread", "/app/test_thread?query=bad"] {
+        env["session_id"] = json!(invalid_id);
+        assert!(validate_envelope(env.clone(), &req).is_err());
+    }
+    env["session_id"] = json!("/app/test_thread1234");
+    assert!(validate_envelope(env.clone(), &req).is_ok());
+    req.mode = Some("session".into());
+    req.session_id = Some("/app/other_thread1234".into());
+    assert!(validate_envelope(env.clone(), &req).is_err());
+    req.session_id = Some("/app/test_thread1234".into());
+    assert!(validate_envelope(env, &req).is_ok());
 }
 
 #[test]

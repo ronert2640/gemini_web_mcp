@@ -12,6 +12,12 @@ gwm login          # headless/remote Linux: gwm login --tunnel
 
 Make sure `gwm` (`~/.local/bin/gwm` or `/usr/local/bin/gwm`) is in your `PATH`.
 
+`gemini_ask` also accepts `model="gemini-auto"`, `effort="auto"`, and `mode="chat"` for explicit automatic selection in Gemini Web. The website chooses the underlying model and effort.
+
+For manual model and thinking-level selection, use `mode="regular"` with the requested fixed `model` and `effort` (`low`, `medium`, or `high`). This explicitly creates a saved Gemini conversation and returns a `session_id` for subsequent `mode="session"` calls. The request fails if the visible selection cannot be verified.
+
+Regular calls recover an interrupted window within the request's total timeout by reopening the verified saved conversation and retrieving the response read-only. Submitted prompts are not replayed.
+
 ## 2. Install This Plugin in Antigravity (One Command)
 
 ```bash

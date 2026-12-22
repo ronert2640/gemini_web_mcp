@@ -70,6 +70,15 @@ ENV_ARGS=(
 if [[ -n "${GWM_SELECTORS_FILE:-}" ]]; then
   ENV_ARGS+=("GWM_SELECTORS_FILE=${GWM_SELECTORS_FILE}")
 fi
+# Allow only these non-secret, bounded CDP timeout overrides into the scrubbed worker environment.
+for timeout_name in GWM_FIRST_SIGNAL_TIMEOUT_SEC GWM_STALLED_PROGRESS_TIMEOUT_SEC \
+  GWM_ACK_FIRST_SIGNAL_TIMEOUT_SEC GWM_ACK_TURN_TIMEOUT_SEC GWM_UI_IDLE_TIMEOUT_SEC \
+  GWM_STARTUP_TIMEOUT_SEC GWM_MODE_SETTLE_TIMEOUT_SEC GWM_UPLOAD_TIMEOUT_SEC GWM_SEND_TIMEOUT_SEC \
+  GWM_RECOVERY_RESERVE_SEC GWM_RECOVERY_PROBE_TIMEOUT_SEC GWM_RETRY_MIN_REMAINING_SEC GWM_MAX_RETRIES; do
+  if [[ -n "${!timeout_name:-}" ]]; then
+    ENV_ARGS+=("${timeout_name}=${!timeout_name}")
+  fi
+done
 
 exec env -i "${ENV_ARGS[@]}" \
   "$GWM_BIN" worker --cdp-url "$GWM_CDP_URL" --slot "$slot"

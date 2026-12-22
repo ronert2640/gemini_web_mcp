@@ -26,11 +26,11 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Mutex};
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 
-use crate::config::{parse_cdp_url, CdpEndpoint};
+use crate::config::{parse_cdp_url, CdpEndpoint, DEFAULT_TIMEOUT_SEC};
 use crate::framing::{split_utf16_safe, utf16_len};
 use crate::protocol::{
     is_valid_json_object, lookup_worker_tag, random_hex_16, GwError, WorkerEnvelope, WorkerRequest,
-    BROWSER_UNAVAILABLE, BUSY, CANCELLED, CLEANUP_FAILED, FRAGMENT_UNACKNOWLEDGED,
+    AUTO_EFFORT, AUTO_MODEL, BROWSER_UNAVAILABLE, BUSY, CANCELLED, CLEANUP_FAILED, FRAGMENT_UNACKNOWLEDGED,
     FRESH_CHAT_REQUIRED, INTERNAL_ERROR, INVALID_REQUEST, MAX_TIMEOUT, NOT_AUTHENTICATED,
     PROMPT_MISMATCH, RESPONSE_BYTES, RESPONSE_INCOMPLETE, SELECTION_MISMATCH,
     SELECTION_UNAVAILABLE, TASK_INCOMPLETE, TASK_UNAVAILABLE, TEMPORARY_UNAVAILABLE, TIMEOUT,
@@ -44,8 +44,8 @@ pub const STARTUP_TIMEOUT_MS: u64 = 60_000;
 pub const TEMPORARY_SETTLE_MS: u64 = 12_000;
 pub const CLOSE_TIMEOUT_MS: u64 = 12_000;
 pub const IDLE_TIMEOUT_MS: u64 = 45_000;
-pub const DEFAULT_FIRST_SIGNAL_TIMEOUT_MS: u64 = 900_000;
-pub const DEFAULT_STALLED_PROGRESS_TIMEOUT_MS: u64 = 900_000;
+pub const DEFAULT_FIRST_SIGNAL_TIMEOUT_MS: u64 = DEFAULT_TIMEOUT_SEC * 1000;
+pub const DEFAULT_STALLED_PROGRESS_TIMEOUT_MS: u64 = DEFAULT_TIMEOUT_SEC * 1000;
 pub const DEFAULT_MAX_RETRIES: usize = 5;
 pub const MAX_RETRIES: usize = 8;
 pub const WEB_NETWORK: &str = "GW_WEB_NETWORK";
@@ -108,20 +108,48 @@ pub fn default_upload_threshold_u16() -> usize {
         .unwrap_or(UI_LIMIT_UTF16)
 }
 
-fn default_first_signal_timeout_ms() -> u64 {
-    std::env::var("GWM_FIRST_SIGNAL_TIMEOUT_SEC")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .map(|sec| sec.saturating_mul(1000))
-        .unwrap_or(DEFAULT_FIRST_SIGNAL_TIMEOUT_MS)
+pub(crate) fn configured_timeout_override_sec(name: &str, allow_zero: bool) -> Option<u64> {
+    let raw = std::env::var(name).ok();
+    parse_timeout_override_sec(raw.as_deref(), allow_zero)
 }
 
-fn default_stalled_progress_timeout_ms() -> u64 {
-    std::env::var("GWM_STALLED_PROGRESS_TIMEOUT_SEC")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .map(|sec| sec.saturating_mul(1000))
-        .unwrap_or(DEFAULT_STALLED_PROGRESS_TIMEOUT_MS)
+fn parse_timeout_override_sec(raw: Option<&str>, allow_zero: bool) -> Option<u64> {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
+        .filter(|sec| *sec <= MAX_TIMEOUT && (allow_zero || *sec > 0))
+}
+
+fn configured_timeout_ms(name: &str, default_ms: u64, allow_zero: bool) -> u64 {
+    configured_timeout_override_sec(name, allow_zero).map(|sec| sec * 1000).unwrap_or(default_ms)
+}
+
+fn progress_budget_ms(explicit_sec: Option<u64>, configured_ms: u64, default_ms: u64, env_sec: Option<u64>, remaining: Duration) -> u64 {
+    if let Some(sec) = explicit_sec { return sec.saturating_mul(1000); }
+    if let Some(sec) = env_sec { return sec * 1000; }
+    if configured_ms != default_ms { return configured_ms; }
+    // Without an explicit watchdog, a longer caller budget must not inherit a shorter fixed cap.
+    remaining.as_millis().try_into().unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod timeout_config_tests {
+    use super::*;
+
+    #[test]
+    fn phase_timeout_overrides_are_bounded_and_zero_is_explicit() {
+        for seconds in 1..=MAX_TIMEOUT {
+            assert_eq!(parse_timeout_override_sec(Some(&seconds.to_string()), false), Some(seconds));
+        }
+        for invalid in [None, Some(""), Some("-1"), Some("7201"), Some("999999999999999999999"), Some("invalid")] {
+            assert_eq!(parse_timeout_override_sec(invalid, true), None);
+        }
+        assert_eq!(parse_timeout_override_sec(Some("0"), false), None);
+        assert_eq!(parse_timeout_override_sec(Some("0"), true), Some(0));
+        let duration = Duration::from_secs(7200);
+        assert_eq!(progress_budget_ms(None, 3_600_000, 3_600_000, None, duration), 7_200_000);
+        assert_eq!(progress_budget_ms(None, 3_600_000, 3_600_000, Some(3600), duration), 3_600_000);
+        assert_eq!(progress_budget_ms(Some(0), 3_600_000, 3_600_000, Some(3600), duration), 0);
+        assert_eq!(progress_budget_ms(None, 1000, 3_600_000, None, duration), 1000);
+    }
 }
 
 fn default_max_retries() -> usize {
@@ -133,11 +161,7 @@ fn default_max_retries() -> usize {
 }
 
 fn default_retry_min_remaining_ms() -> u64 {
-    std::env::var("GWM_RETRY_MIN_REMAINING_SEC")
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
-        .map(|sec| sec.saturating_mul(1000))
-        .unwrap_or(0)
+    configured_timeout_ms("GWM_RETRY_MIN_REMAINING_SEC", 0, true)
 }
 
 fn env_flag(name: &str) -> bool {
@@ -167,6 +191,10 @@ pub struct CdpRunOptions {
     pub temporary_settle_ms: u64,
     pub close_timeout_ms: u64,
     pub idle_timeout_ms: u64,
+    pub send_timeout_ms: u64,
+    pub task_send_timeout_ms: u64,
+    pub recovery_reserve_ms: u64,
+    pub recovery_probe_timeout_ms: u64,
     pub backoff_ms: u64,
     pub enable_network_watch: bool,
     pub upload_threshold_u16: usize,
@@ -216,18 +244,22 @@ impl CdpRunOptions {
             slot,
             selectors,
             pause_ms: 250,
-            startup_timeout_ms: STARTUP_TIMEOUT_MS,
-            temporary_settle_ms: TEMPORARY_SETTLE_MS,
+            startup_timeout_ms: configured_timeout_ms("GWM_STARTUP_TIMEOUT_SEC", STARTUP_TIMEOUT_MS, false),
+            temporary_settle_ms: configured_timeout_ms("GWM_MODE_SETTLE_TIMEOUT_SEC", TEMPORARY_SETTLE_MS, false),
             close_timeout_ms: CLOSE_TIMEOUT_MS,
-            idle_timeout_ms: IDLE_TIMEOUT_MS,
+            idle_timeout_ms: configured_timeout_ms("GWM_UI_IDLE_TIMEOUT_SEC", IDLE_TIMEOUT_MS, true),
+            send_timeout_ms: configured_timeout_ms("GWM_SEND_TIMEOUT_SEC", 15_000, false),
+            task_send_timeout_ms: configured_timeout_ms("GWM_SEND_TIMEOUT_SEC", 20_000, false),
+            recovery_reserve_ms: configured_timeout_ms("GWM_RECOVERY_RESERVE_SEC", 60_000, true),
+            recovery_probe_timeout_ms: configured_timeout_ms("GWM_RECOVERY_PROBE_TIMEOUT_SEC", 20_000, false),
             backoff_ms: 2000,
             enable_network_watch: true,
             upload_threshold_u16: default_upload_threshold_u16(),
-            upload_timeout_ms: 60_000,
-            ack_first_signal_timeout_ms: 60_000,
-            ack_turn_hard_timeout_ms: 90_000,
-            first_signal_timeout_ms: default_first_signal_timeout_ms(),
-            stalled_progress_timeout_ms: default_stalled_progress_timeout_ms(),
+            upload_timeout_ms: configured_timeout_ms("GWM_UPLOAD_TIMEOUT_SEC", 60_000, false),
+            ack_first_signal_timeout_ms: configured_timeout_ms("GWM_ACK_FIRST_SIGNAL_TIMEOUT_SEC", 60_000, true),
+            ack_turn_hard_timeout_ms: configured_timeout_ms("GWM_ACK_TURN_TIMEOUT_SEC", 90_000, true),
+            first_signal_timeout_ms: configured_timeout_ms("GWM_FIRST_SIGNAL_TIMEOUT_SEC", DEFAULT_FIRST_SIGNAL_TIMEOUT_MS, true),
+            stalled_progress_timeout_ms: configured_timeout_ms("GWM_STALLED_PROGRESS_TIMEOUT_SEC", DEFAULT_STALLED_PROGRESS_TIMEOUT_MS, true),
             max_retries: default_max_retries(),
             retry_min_remaining_ms: default_retry_min_remaining_ms(),
             rpm_window: None,
@@ -832,6 +864,85 @@ impl Drop for CdpSession {
     }
 }
 
+// Own the newly created target even if a timeout cancels ManagedTab::open before
+// it can construct the normal ManagedTab guard.
+struct PendingTarget {
+    ep: CdpEndpoint,
+    marker: String,
+    target_id: Option<String>,
+    close_timeout: Duration,
+    armed: bool,
+}
+
+async fn cleanup_pending_target(
+    ep: &CdpEndpoint,
+    marker: &str,
+    target_id: Option<&str>,
+    timeout: Duration,
+) -> Result<(), GwError> {
+    if let Some(id) = target_id {
+        return close_target(ep, id, timeout).await;
+    }
+    // A createTarget reply can be lost even when Chrome created the window.
+    let deadline = Instant::now() + timeout.min(Duration::from_secs(4));
+    let mut observed = false;
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        observed = false;
+        if let Ok(targets) = list_targets(ep, remaining.min(Duration::from_secs(1))).await {
+            observed = true;
+            if let Some(id) = targets
+                .iter()
+                .find(|t| t.get("url").and_then(Value::as_str) == Some(marker))
+                .and_then(|t| t.get("id"))
+                .and_then(Value::as_str)
+            {
+                return close_target(ep, id, timeout).await;
+            }
+        }
+        tokio::time::sleep(
+            Duration::from_millis(80).min(deadline.saturating_duration_since(Instant::now())),
+        )
+        .await;
+    }
+    if observed {
+        Ok(())
+    } else {
+        Err(GwError::bad_gateway(CLEANUP_FAILED))
+    }
+}
+
+impl PendingTarget {
+    async fn close(&mut self) -> Result<(), GwError> {
+        cleanup_pending_target(
+            &self.ep,
+            &self.marker,
+            self.target_id.as_deref(),
+            self.close_timeout,
+        )
+        .await?;
+        self.armed = false;
+        Ok(())
+    }
+}
+
+impl Drop for PendingTarget {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let ep = self.ep.clone();
+                let marker = self.marker.clone();
+                let target_id = self.target_id.clone();
+                let timeout = self.close_timeout;
+                handle.spawn(async move {
+                    let _ =
+                        cleanup_pending_target(&ep, &marker, target_id.as_deref(), timeout).await;
+                });
+            }
+        }
+    }
+}
+
 fn sanitize_error_class(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim();
     if s.is_empty()
@@ -908,6 +1019,7 @@ impl ManagedTab {
         let win_params = window_target_params(&marker, opts.slot)?;
 
         let browser = CdpSession::connect(ws_browser, rem()?.min(Duration::from_secs(5))).await?;
+        let mut pending = PendingTarget { ep: ep.clone(), marker: marker.clone(), target_id: None, close_timeout: Duration::from_millis(opts.close_timeout_ms), armed: true };
         let created = browser
             .send("Target.createTarget", win_params, Duration::from_secs(4))
             .await;
@@ -924,24 +1036,11 @@ impl ManagedTab {
             Ok(id) => id,
             Err(e) => {
                 browser.close();
-                // Clean up orphan marker tab if creation partially succeeded.
-                if let Ok(targets) = list_targets(&ep, Duration::from_secs(3)).await {
-                    for t in targets {
-                        if t.get("url").and_then(Value::as_str) == Some(marker.as_str()) {
-                            if let Some(oid) = t.get("id").and_then(Value::as_str) {
-                                let _ = close_target(
-                                    &ep,
-                                    oid,
-                                    Duration::from_millis(opts.close_timeout_ms),
-                                )
-                                .await;
-                            }
-                        }
-                    }
-                }
+                pending.close().await?;
                 return Err(e);
             }
         };
+        pending.target_id = Some(target_id.clone());
 
         // Confirm target is ready with our marker URL.
         let confirm_deadline = Instant::now() + Duration::from_millis(2500);
@@ -970,12 +1069,7 @@ impl ManagedTab {
         }
         browser.close();
         if !confirmed {
-            let _ = close_target(
-                &ep,
-                &target_id,
-                Duration::from_millis(opts.close_timeout_ms),
-            )
-            .await;
+            pending.close().await?;
             return Err(GwError::bad_gateway(BROWSER_UNAVAILABLE));
         }
 
@@ -983,12 +1077,7 @@ impl ManagedTab {
         let connect_timeout = match rem() {
             Ok(d) => d.min(Duration::from_secs(5)),
             Err(e) => {
-                let _ = close_target(
-                    &ep,
-                    &target_id,
-                    Duration::from_millis(opts.close_timeout_ms),
-                )
-                .await;
+                pending.close().await?;
                 return Err(e);
             }
         };
@@ -1001,12 +1090,7 @@ impl ManagedTab {
         {
             Ok(s) => s,
             Err(e) => {
-                let _ = close_target(
-                    &ep,
-                    &target_id,
-                    Duration::from_millis(opts.close_timeout_ms),
-                )
-                .await;
+                pending.close().await?;
                 return Err(e);
             }
         };
@@ -1026,12 +1110,7 @@ impl ManagedTab {
             Ok(d) => d,
             Err(e) => {
                 session.close();
-                let _ = close_target(
-                    &ep,
-                    &target_id,
-                    Duration::from_millis(opts.close_timeout_ms),
-                )
-                .await;
+                pending.close().await?;
                 return Err(e);
             }
         };
@@ -1044,15 +1123,11 @@ impl ManagedTab {
         };
         if !nav_ok {
             session.close();
-            let _ = close_target(
-                &ep,
-                &target_id,
-                Duration::from_millis(opts.close_timeout_ms),
-            )
-            .await;
+            pending.close().await?;
             return Err(GwError::bad_gateway(BROWSER_UNAVAILABLE));
         }
 
+        pending.armed = false;
         Ok(Self {
             ep,
             target_id,
@@ -1171,9 +1246,10 @@ impl ManagedTab {
         if self.closed {
             return Ok(());
         }
-        self.closed = true;
         self.session.close();
-        close_target(&self.ep, &self.target_id, self.close_timeout).await
+        close_target(&self.ep, &self.target_id, self.close_timeout).await?;
+        self.closed = true;
+        Ok(())
     }
 }
 
@@ -1238,6 +1314,7 @@ fn viewport_dpr_mismatch(val: &Value) -> Option<(u64, u64, f64, bool)> {
 async fn wait_tab_ready(
     tab: &ManagedTab,
     session_path: Option<&str>,
+    recovery_readback: bool,
     startup_deadline: Instant,
     pause_ms: u64,
 ) -> Result<Value, GwError> {
@@ -1245,7 +1322,7 @@ async fn wait_tab_ready(
     let mut viewport_fixes = 0usize;
     let mut dpr_warned = false;
     let args = match session_path {
-        Some(p) => json!({ "sessionPath": p }),
+        Some(p) => json!({ "sessionPath": p, "recoveryReadback": recovery_readback }),
         None => json!({}),
     };
     loop {
@@ -1466,7 +1543,7 @@ impl WarmTabPool {
         let Ok(mut tab) = ManagedTab::open(&opts, &opts.gemini_url, deadline).await else {
             return;
         };
-        match wait_tab_ready(&tab, None, deadline, opts.pause_ms).await {
+        match wait_tab_ready(&tab, None, false, deadline, opts.pause_ms).await {
             Ok(initial)
                 if initial.get("responses").and_then(Value::as_u64) == Some(0)
                     && initial.get("queries").and_then(Value::as_u64) == Some(0) =>
@@ -1569,6 +1646,7 @@ async fn select_model_and_effort(
     may_change: bool,
 ) -> Result<(String, String), GwError> {
     let is_task = req.mode.as_deref() == Some("task");
+    let requested_model = if req.model == AUTO_MODEL { "auto" } else { req.model.as_str() };
 
     async fn read_checked(
         tab: &ManagedTab,
@@ -1642,9 +1720,9 @@ async fn select_model_and_effort(
     }
 
     click_menu_op(tab, "open-menu", json!({}), pause_ms).await?;
-    let mut model = read_checked(tab, "models", &req.model, pause_ms).await?;
-    if model != req.model && may_change {
-        click_menu_op(tab, "model", json!({"value": &req.model}), pause_ms).await?;
+    let mut model = read_checked(tab, "models", requested_model, pause_ms).await?;
+    if model != requested_model && may_change {
+        click_menu_op(tab, "model", json!({"value": requested_model}), pause_ms).await?;
         wait_menu(tab, pause_ms, |m| {
             m.get("models")
                 .and_then(Value::as_array)
@@ -1653,10 +1731,17 @@ async fn select_model_and_effort(
         })
         .await?;
         click_menu_op(tab, "open-menu", json!({}), pause_ms).await?;
-        model = read_checked(tab, "models", &req.model, pause_ms).await?;
+        model = read_checked(tab, "models", requested_model, pause_ms).await?;
     }
-    if model != req.model {
+    if model != requested_model {
         return Err(GwError::bad_gateway(SELECTION_MISMATCH));
+    }
+    if req.model == AUTO_MODEL {
+        if is_task || req.effort != AUTO_EFFORT {
+            return Err(GwError::bad_request());
+        }
+        close_menus(tab, pause_ms).await?;
+        return Ok((req.model.clone(), AUTO_EFFORT.into()));
     }
     if is_task {
         close_menus(tab, pause_ms).await?;
@@ -1675,6 +1760,17 @@ async fn select_model_and_effort(
     }
     if model != req.model || effort != req.effort {
         return Err(GwError::bad_gateway(SELECTION_MISMATCH));
+    }
+    // New menus display either the model radios or the effort radios, never both.
+    // Reopen the parent menu in that layout so we still verify the model after effort selection.
+    let menu = tab.call("menu", json!({}), Duration::from_secs(5)).await?;
+    if menu
+        .get("models")
+        .and_then(Value::as_array)
+        .is_some_and(Vec::is_empty)
+    {
+        close_menus(tab, pause_ms).await?;
+        click_menu_op(tab, "open-menu", json!({}), pause_ms).await?;
     }
     if read_checked(tab, "models", &req.model, pause_ms).await? != model {
         return Err(GwError::bad_gateway(SELECTION_MISMATCH));
@@ -1818,6 +1914,7 @@ pub async fn run_cdp_attempt(
 ) -> Result<WorkerEnvelope, GwError> {
     let deadline = Instant::now() + Duration::from_secs(req.timeout_sec.max(1));
     let parent_req_id = random_hex_16();
+    let mut submit_attempted = false;
     run_cdp_attempt_until(
         req,
         opts,
@@ -1826,6 +1923,7 @@ pub async fn run_cdp_attempt(
         deadline,
         &parent_req_id,
         0,
+        &mut submit_attempted,
     )
     .await
 }
@@ -2006,8 +2104,9 @@ async fn try_attach_prompt_file(
             }
             return Err("attach_timeout");
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
         let st = match tab
-            .call("attach-status", json!({ "stem": &stem }), Duration::from_secs(3))
+            .call("attach-status", json!({ "stem": &stem }), Duration::from_secs(3).min(remaining))
             .await
         {
             Ok(v) => v,
@@ -2023,8 +2122,146 @@ async fn try_attach_prompt_file(
         if attached && !uploading {
             return Ok(filename);
         }
-        tokio::time::sleep(Duration::from_millis(pause_ms.clamp(25, 300))).await;
+        tokio::time::sleep(Duration::from_millis(pause_ms.clamp(25, 300)).min(deadline.saturating_duration_since(Instant::now()))).await;
     }
+}
+
+fn regular_recovery_error(code: &str) -> bool {
+    matches!(code, TIMEOUT | WEB_IDLE | WEB_NETWORK | BROWSER_UNAVAILABLE)
+}
+
+async fn terminal_network_error(tab: &ManagedTab) -> Option<GwError> {
+    let net = tab.session.network.lock().await;
+    if net.saw_rate_limit {
+        Some(GwError::bad_gateway(WEB_LIMIT))
+    } else if net.saw_auth_redirect {
+        Some(GwError::bad_gateway(NOT_AUTHENTICATED))
+    } else {
+        None
+    }
+}
+
+async fn cleanup_failed_start(tab: &mut ManagedTab, error: GwError) -> GwError {
+    let error = terminal_network_error(tab)
+        .await
+        .unwrap_or(error)
+        .with_detail(tab.last_error_class());
+    match tab.close_verified().await {
+        Ok(()) => error,
+        Err(cleanup_error) => cleanup_error,
+    }
+}
+
+/// Reopen a previously verified, exact thread and read its saved turn without sending again.
+async fn reopen_regular_turn(
+    tab: &mut ManagedTab,
+    opts: &CdpRunOptions,
+    req: &WorkerRequest,
+    deadline: Instant,
+    thread: &str,
+    parts: &[ContextPart],
+    query_texts: &Value,
+    expected: Option<(&str, &str)>,
+) -> Result<(String, Option<String>, Option<String>), GwError> {
+    if let Some(error) = terminal_network_error(tab).await {
+        return Err(error);
+    }
+    tab.close_verified().await?;
+    if let Some(error) = terminal_network_error(tab).await {
+        return Err(error);
+    }
+    // Recovery is an ordinary browser navigation and respects the shared provider cooldown.
+    wait_pace_admission(opts.pace_file.as_deref(), deadline).await?;
+    admit_rpm_window(&opts.rpm_window, deadline).await?;
+    let url = format!("https://gemini.google.com{thread}");
+    let startup_deadline =
+        deadline.min(Instant::now() + Duration::from_millis(opts.startup_timeout_ms));
+    let mut readback = ManagedTab::open(opts, &url, startup_deadline).await?;
+    readback.session_path = Some(thread.to_owned());
+    *tab = readback;
+    let work = async {
+        wait_tab_ready(tab, Some(thread), true, startup_deadline, opts.pause_ms).await?;
+        let poll_timeout = Duration::from_secs(15);
+        let prompts: Vec<&str> = parts.iter().map(|part| part.text.as_str()).collect();
+        let initialized = tab
+            .call(
+                "regular-readback",
+                json!({"prompts": prompts, "queryTexts": query_texts}),
+                poll_timeout,
+            )
+            .await?;
+        if initialized.get("confirmed").and_then(Value::as_bool) != Some(true) {
+            return Err(GwError::bad_gateway(UNSAFE_PAGE));
+        }
+        {
+            let _ui_guard = match opts.ui_op_lock {
+                Some(ref m) => Some(m.lock().await),
+                None => None,
+            };
+            tab.bring_to_front().await;
+            let verified = select_model_and_effort(tab, req, opts.pause_ms, false).await?;
+            if verified.0 != req.model || verified.1 != req.effort {
+                return Err(GwError::bad_gateway(SELECTION_MISMATCH));
+            }
+        }
+        let include_thoughts = req.include_thoughts.unwrap_or(false);
+        let args = json!({"turn": parts.len() - 1, "model": &req.model, "effort": &req.effort,
+                         "streaming": false, "includeThoughts": include_thoughts, "needQuerySnapshot": true});
+        let mut previous: Option<(String, String)> = None;
+        loop {
+            if let Some(error) = terminal_network_error(tab).await {
+                return Err(error);
+            }
+            let current = tab.call("state", args.clone(), poll_timeout).await?;
+            if current.get("path").and_then(Value::as_str) != Some(thread)
+                || current.get("thread").and_then(Value::as_str) != Some(thread)
+                || current.get("queryMatches").and_then(Value::as_bool) != Some(true)
+                || current.get("queries").and_then(Value::as_u64) != Some(parts.len() as u64)
+                || current.get("responses").and_then(Value::as_u64) != Some(parts.len() as u64)
+                || current.get("queryTexts") != Some(query_texts)
+            {
+                return Err(GwError::bad_gateway(UNSAFE_PAGE));
+            }
+            if current.get("complete").and_then(Value::as_bool) == Some(true)
+                && current.get("generating").and_then(Value::as_bool) == Some(false)
+                && current.get("selectionPending").and_then(Value::as_bool) != Some(true)
+            {
+                let body = current.get("body").and_then(Value::as_str).unwrap_or("");
+                let thoughts = current
+                    .get("thoughts")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if body.len() > RESPONSE_BYTES {
+                    return Err(GwError::bad_gateway(RESPONSE_INCOMPLETE));
+                }
+                if !body.trim().is_empty() {
+                    if expected.is_some_and(|(b, t)| body != b || thoughts != t) {
+                        return Err(GwError::bad_gateway(UNSAFE_PAGE));
+                    }
+                    if previous
+                        .as_ref()
+                        .is_some_and(|(b, t)| body == b && thoughts == t)
+                    {
+                        let reasoning = if include_thoughts && !thoughts.trim().is_empty() {
+                            Some(thoughts.to_owned())
+                        } else {
+                            None
+                        };
+                        return Ok((body.to_owned(), reasoning, Some(thread.to_owned())));
+                    }
+                    previous = Some((body.to_owned(), thoughts.to_owned()));
+                } else {
+                    previous = None;
+                }
+            } else {
+                previous = None;
+            }
+            tokio::time::sleep(Duration::from_millis(opts.pause_ms)).await;
+        }
+    };
+    tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), work)
+        .await
+        .map_err(|_| GwError::timeout())?
 }
 
 async fn run_cdp_attempt_until(
@@ -2035,6 +2272,7 @@ async fn run_cdp_attempt_until(
     overall_deadline: Instant,
     parent_req_id: &str,
     attempt: usize,
+    submit_attempted: &mut bool,
 ) -> Result<WorkerEnvelope, GwError> {
     if Instant::now() >= overall_deadline {
         return Err(GwError::timeout());
@@ -2045,6 +2283,7 @@ async fn run_cdp_attempt_until(
     let mode_label = req.mode.as_deref().unwrap_or("chat");
     let is_task = req.mode.as_deref() == Some("task");
     let is_session = req.mode.as_deref() == Some("session");
+    let is_regular = req.mode.as_deref() == Some("regular");
     if is_task && req.effort != "default" {
         return Err(GwError::bad_gateway(SELECTION_UNAVAILABLE));
     }
@@ -2059,6 +2298,7 @@ async fn run_cdp_attempt_until(
     }
 
     let app_path = app_path_from_gemini_url(&opts.gemini_url);
+    let regular_thread_prefix = format!("{app_path}/");
     let session_path = raw_session_path.as_deref().map(|raw| {
         let prefix = app_path.trim_end_matches("/app");
         format!("{prefix}{raw}")
@@ -2081,43 +2321,37 @@ async fn run_cdp_attempt_until(
                 t
             } else {
                 let t = ManagedTab::open(opts, &navigate_url, startup_deadline).await?;
-                match wait_tab_ready(&t, None, startup_deadline, opts.pause_ms).await {
+                match wait_tab_ready(&t, None, false, startup_deadline, opts.pause_ms).await {
                     Ok(initial) => {
                         if initial.get("responses").and_then(Value::as_u64) != Some(0)
                             || initial.get("queries").and_then(Value::as_u64) != Some(0)
                         {
                             let mut t = t;
-                            let _ = t.close_verified().await;
-                            return Err(GwError::bad_gateway(FRESH_CHAT_REQUIRED));
+                            return Err(cleanup_failed_start(&mut t, GwError::bad_gateway(FRESH_CHAT_REQUIRED)).await);
                         }
                         t
                     }
                     Err(e) => {
                         let mut t = t;
-                        let err_class = t.last_error_class();
-                        let _ = t.close_verified().await;
-                        return Err(e.with_detail(err_class));
+                        return Err(cleanup_failed_start(&mut t, e).await);
                     }
                 }
             }
         } else {
             let t = ManagedTab::open(opts, &navigate_url, startup_deadline).await?;
-            match wait_tab_ready(&t, None, startup_deadline, opts.pause_ms).await {
+            match wait_tab_ready(&t, None, false, startup_deadline, opts.pause_ms).await {
                 Ok(initial) => {
                     if initial.get("responses").and_then(Value::as_u64) != Some(0)
                         || initial.get("queries").and_then(Value::as_u64) != Some(0)
                     {
                         let mut t = t;
-                        let _ = t.close_verified().await;
-                        return Err(GwError::bad_gateway(FRESH_CHAT_REQUIRED));
+                        return Err(cleanup_failed_start(&mut t, GwError::bad_gateway(FRESH_CHAT_REQUIRED)).await);
                     }
                     t
                 }
                 Err(e) => {
                     let mut t = t;
-                    let err_class = t.last_error_class();
-                    let _ = t.close_verified().await;
-                    return Err(e.with_detail(err_class));
+                    return Err(cleanup_failed_start(&mut t, e).await);
                 }
             }
         }
@@ -2125,11 +2359,9 @@ async fn run_cdp_attempt_until(
         let mut t = ManagedTab::open(opts, &navigate_url, startup_deadline).await?;
         t.session_path = session_path.clone();
         if let Err(e) =
-            wait_tab_ready(&t, session_path.as_deref(), startup_deadline, opts.pause_ms).await
+            wait_tab_ready(&t, session_path.as_deref(), false, startup_deadline, opts.pause_ms).await
         {
-            let err_class = t.last_error_class();
-            let _ = t.close_verified().await;
-            return Err(e.with_detail(err_class));
+            return Err(cleanup_failed_start(&mut t, e).await);
         }
         t
     };
@@ -2173,7 +2405,7 @@ async fn run_cdp_attempt_until(
         req_started,
     };
 
-    let body_res: Result<WorkerEnvelope, GwError> = {
+    let mut body_res: Result<WorkerEnvelope, GwError> = {
         let delivery_ref = &mut delivery;
         let total_turns_ref = &mut total_turns;
         let pending_draft_ref = &mut pending_draft;
@@ -2181,7 +2413,7 @@ async fn run_cdp_attempt_until(
         let max_thought_raw_chars_ref = &mut max_thought_raw_chars;
         let last_stream_rpc_ref = &mut last_stream_rpc;
         let body_fut = async {
-            // 1. Activate mode (temporary chat vs native task; session mode skips toggle).
+            // 1. Activate the requested mode; an existing session skips the fresh-chat toggle.
             // Hold optional cross-slot UI lock only across brief UI interactions (<2s).
             if !is_session {
                 let _ui_guard = match opts.ui_op_lock {
@@ -2189,23 +2421,29 @@ async fn run_cdp_attempt_until(
                     None => None,
                 };
                 tab.bring_to_front().await;
-                let mode_op = if is_task { "task" } else { "temporary" };
+                let mode_op = if is_task { "task" } else if is_regular { "regular" } else { "temporary" };
                 let mode_err = if is_task {
                     TASK_UNAVAILABLE
+                } else if is_regular {
+                    FRESH_CHAT_REQUIRED
                 } else {
                     TEMPORARY_UNAVAILABLE
                 };
                 let settle_deadline =
-                    Instant::now() + Duration::from_millis(opts.temporary_settle_ms);
+                    (Instant::now() + Duration::from_millis(opts.temporary_settle_ms)).min(overall_deadline);
                 loop {
-                    let st = tab.call(mode_op, json!({}), Duration::from_secs(5)).await?;
+                    let remaining = settle_deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
+                        return Err(GwError::bad_gateway(mode_err));
+                    }
+                    let st = tab.call(mode_op, json!({}), Duration::from_secs(5).min(remaining)).await?;
                     if st.get("active").and_then(Value::as_bool) == Some(true) {
                         break;
                     }
                     if Instant::now() >= settle_deadline {
                         return Err(GwError::bad_gateway(mode_err));
                     }
-                    tokio::time::sleep(Duration::from_millis(opts.pause_ms)).await;
+                    tokio::time::sleep(Duration::from_millis(opts.pause_ms).min(settle_deadline.saturating_duration_since(Instant::now()))).await;
                 }
             }
 
@@ -2334,15 +2572,17 @@ async fn run_cdp_attempt_until(
                 Duration::from_secs(15)
             };
             let include_thoughts = req.include_thoughts.unwrap_or(false);
-            let resolved_first_signal_ms = req
-                .first_signal_timeout_sec
-                .map(|s| s.saturating_mul(1000))
-                .unwrap_or(opts.first_signal_timeout_ms);
-            let resolved_stalled_ms = req
-                .stalled_progress_timeout_sec
-                .map(|s| s.saturating_mul(1000))
-                .unwrap_or(opts.stalled_progress_timeout_ms);
+            let remaining_budget = overall_deadline.saturating_duration_since(Instant::now());
+            let resolved_first_signal_ms = progress_budget_ms(req.first_signal_timeout_sec, opts.first_signal_timeout_ms, DEFAULT_FIRST_SIGNAL_TIMEOUT_MS, configured_timeout_override_sec("GWM_FIRST_SIGNAL_TIMEOUT_SEC", true), remaining_budget);
+            let resolved_stalled_ms = progress_budget_ms(req.stalled_progress_timeout_sec, opts.stalled_progress_timeout_ms, DEFAULT_STALLED_PROGRESS_TIMEOUT_MS, configured_timeout_override_sec("GWM_STALLED_PROGRESS_TIMEOUT_SEC", true), remaining_budget);
 
+            let mut bound_regular_path: Option<String> = None;
+            let mut regular_recoveries = if is_regular {
+                req.max_retries.unwrap_or(opts.max_retries).min(MAX_RETRIES).saturating_sub(attempt)
+            } else { 0 };
+            // Keep some of the caller's total budget available to retrieve a saved answer.
+            let recovery_reserve = (overall_deadline.saturating_duration_since(Instant::now()) / 3)
+                .min(Duration::from_millis(opts.recovery_reserve_ms));
             for (turn, part) in parts.iter().enumerate() {
                 // Every multi-turn chunk (turn >= 1) must also pass jittered pace admission and RPM window.
                 if turn > 0 {
@@ -2454,7 +2694,7 @@ async fn run_cdp_attempt_until(
                         }
                     }
 
-                    let send_wait = Duration::from_millis(if is_task { 20_000 } else { 15_000 });
+                    let send_wait = Duration::from_millis(if is_task { opts.task_send_timeout_ms } else { opts.send_timeout_ms });
                     let send_deadline = (Instant::now() + send_wait).min(overall_deadline);
                     let send_err = if is_task {
                         TASK_INCOMPLETE
@@ -2471,10 +2711,12 @@ async fn run_cdp_attempt_until(
                             net.stream_bytes_received = 0;
                             net.stream_failed = false;
                         }
-                        let rem_send = overall_deadline.saturating_duration_since(Instant::now());
+                        let rem_send = send_deadline.saturating_duration_since(Instant::now());
                         if rem_send.is_zero() {
-                            return Err(GwError::timeout());
+                            return Err(if Instant::now() >= overall_deadline { GwError::timeout() } else { GwError::bad_gateway(send_err) });
                         }
+                        // Even a lost reply to send may mean the website accepted the prompt.
+                        *submit_attempted = true;
                         let sv = tab
                             .call("send", expected.clone(), eval_timeout.min(rem_send))
                             .await?;
@@ -2514,9 +2756,16 @@ async fn run_cdp_attempt_until(
                 let mut prev_st_gen = false;
                 let mut stream_failed_at: Option<Instant> = None;
                 let mut saw_any_signal = false;
-                let mut temporary_confirmed = turn > 0 || is_session;
+                let mut temporary_confirmed = turn > 0 || is_session || is_regular;
                 let mut temp_miss_streak: usize = 0;
                 let mut empty_complete_since: Option<Instant> = None;
+                let mut selection_pending_since: Option<Instant> = None;
+                let mut selector_hovered = false;
+                let mut regular_picker_drift = false;
+                let mut readback_candidate: Option<(String, String, Value)> = None;
+                let mut candidate_confirmed = false;
+                let mut observed_complete: Option<(String, String)> = None;
+                let mut regular_snapshot: Option<(String, Value)> = None;
                 let header_deadline =
                     Instant::now() + Duration::from_millis(opts.temporary_settle_ms);
 
@@ -2530,296 +2779,361 @@ async fn run_cdp_attempt_until(
                     (eff_first_signal_ms > 0).then(|| Duration::from_millis(eff_first_signal_ms));
                 let stalled_progress_limit: Option<Duration> =
                     (eff_stalled_ms > 0).then(|| Duration::from_millis(eff_stalled_ms));
-                let ack_hard_limit = Duration::from_millis(opts.ack_turn_hard_timeout_ms);
+                let ack_hard_limit = (opts.ack_turn_hard_timeout_ms > 0).then(|| Duration::from_millis(opts.ack_turn_hard_timeout_ms));
 
-                let (final_body, final_thoughts, final_thread) = loop {
-                    // Fast-path check passive CDP network signals (429 / auth redirect / stream RPC).
-                    let (
-                        saw_auth_redirect,
-                        saw_rate_limit,
-                        stream_bytes,
-                        stream_failed,
-                        stream_rpc,
-                    ) = {
-                        let net = tab.session.network.lock().await;
-                        (
-                            net.saw_auth_redirect,
-                            net.saw_rate_limit,
-                            net.stream_bytes_received,
-                            net.stream_failed,
-                            net.stream_rpc,
-                        )
-                    };
-                    if let Some(rpc) = stream_rpc {
-                        *last_stream_rpc_ref = Some(rpc);
-                    }
-                    let cur_stream_bytes = last_stream_bytes.max(stream_bytes);
-                    *max_stream_bytes_ref = (*max_stream_bytes_ref).max(cur_stream_bytes);
-                    if saw_auth_redirect {
-                        return Err(GwError::bad_gateway(NOT_AUTHENTICATED));
-                    }
-                    if saw_rate_limit {
-                        return Err(GwError::bad_gateway(WEB_LIMIT));
-                    }
-                    if stream_failed {
-                        if stream_failed_at.is_none() {
-                            stream_failed_at = Some(Instant::now());
+                let turn_result = async {
+                    let response = loop {
+                        // Fast-path check passive CDP network signals (429 / auth redirect / stream RPC).
+                        let (
+                            saw_auth_redirect,
+                            saw_rate_limit,
+                            stream_bytes,
+                            stream_failed,
+                            stream_rpc,
+                        ) = {
+                            let net = tab.session.network.lock().await;
+                            (
+                                net.saw_auth_redirect,
+                                net.saw_rate_limit,
+                                net.stream_bytes_received,
+                                net.stream_failed,
+                                net.stream_rpc,
+                            )
+                        };
+                        if let Some(rpc) = stream_rpc {
+                            *last_stream_rpc_ref = Some(rpc);
                         }
-                    } else {
-                        stream_failed_at = None;
-                    }
-
-                    let mut state_args = json!({
-                        "turn": turn,
-                        "model": &sel_model,
-                        "effort": &sel_effort,
-                        "streaming": streaming_this_turn,
-                        "includeThoughts": include_thoughts,
-                    });
-                    if let Some(ref sp) = session_path {
-                        state_args["sessionPath"] = json!(sp);
-                    }
-
-                    let mut state_attempt = 0usize;
-                    let state = loop {
-                        let rem = overall_deadline.saturating_duration_since(Instant::now());
-                        if rem.is_zero() {
-                            return Err(GwError::timeout());
+                        let cur_stream_bytes = last_stream_bytes.max(stream_bytes);
+                        *max_stream_bytes_ref = (*max_stream_bytes_ref).max(cur_stream_bytes);
+                        if saw_auth_redirect {
+                            return Err(GwError::bad_gateway(NOT_AUTHENTICATED));
                         }
-                        let state_timeout = poll_eval_base.min(rem);
-                        match tab.call("state", state_args.clone(), state_timeout).await {
-                            Ok(s) => break s,
-                            Err(e)
-                                if state_attempt < 2
-                                    && (e.code == BROWSER_UNAVAILABLE || e.code == TIMEOUT) =>
-                            {
-                                state_attempt += 1;
-                                let rem_after =
-                                    overall_deadline.saturating_duration_since(Instant::now());
-                                if rem_after.is_zero() {
-                                    return Err(GwError::timeout());
-                                }
-                                emit_diag(
-                                    "poll_state_retry",
-                                    json!({
-                                        "slot": opts.slot,
-                                        "req_id": &req_id,
-                                        "parent_req_id": parent_req_id,
-                                        "attempt": attempt,
-                                        "state_retry": state_attempt,
-                                        "err": e.code,
-                                    }),
-                                );
-                                tokio::time::sleep(Duration::from_millis(500).min(rem_after)).await;
+                        if saw_rate_limit {
+                            return Err(GwError::bad_gateway(WEB_LIMIT));
+                        }
+                        if stream_failed {
+                            if stream_failed_at.is_none() {
+                                stream_failed_at = Some(Instant::now());
                             }
-                            Err(e) => {
-                                if let Some(ec) = tab.last_error_class() {
+                        } else {
+                            stream_failed_at = None;
+                        }
+
+                        let mut state_args = json!({
+                            "turn": turn,
+                            "model": &sel_model,
+                            "effort": &sel_effort,
+                            "streaming": streaming_this_turn,
+                            "includeThoughts": include_thoughts,
+                            "needQuerySnapshot": is_regular && regular_snapshot.is_none(),
+                        });
+                        if let Some(ref sp) = session_path {
+                            state_args["sessionPath"] = json!(sp);
+                        }
+
+                        let mut state_attempt = 0usize;
+                        let state = loop {
+                            let rem = overall_deadline.saturating_duration_since(Instant::now());
+                            if rem.is_zero() {
+                                return Err(GwError::timeout());
+                            }
+                            let recoverable = regular_recoveries > 0 && regular_snapshot.is_some() && last_body.is_none() && !candidate_confirmed;
+                            if recoverable && rem <= recovery_reserve {
+                                return Err(GwError::timeout());
+                            }
+                            let state_timeout = poll_eval_base.min(if recoverable { rem.saturating_sub(recovery_reserve) } else { rem });
+                            match tab.call("state", state_args.clone(), state_timeout).await {
+                                Ok(s) => break s,
+                                Err(e)
+                                    if state_attempt < 2
+                                        && (e.code == BROWSER_UNAVAILABLE || e.code == TIMEOUT) =>
+                                {
+                                    state_attempt += 1;
+                                    let rem_after =
+                                        overall_deadline.saturating_duration_since(Instant::now());
+                                    if rem_after.is_zero() {
+                                        return Err(GwError::timeout());
+                                    }
+                                    if recoverable && rem_after <= recovery_reserve {
+                                        return Err(GwError::timeout());
+                                    }
                                     emit_diag(
-                                        "step_err",
+                                        "poll_state_retry",
                                         json!({
-                                            "step": "poll_state",
                                             "slot": opts.slot,
                                             "req_id": &req_id,
                                             "parent_req_id": parent_req_id,
                                             "attempt": attempt,
-                                            "delivery": *delivery_ref,
-                                            "error_class": ec,
-                                            "stream_bytes": cur_stream_bytes,
-                                            "thought_raw_chars": last_thought_raw_chars,
-                                            "elapsed_ms": req_started.elapsed().as_millis() as u64,
+                                            "state_retry": state_attempt,
                                             "err": e.code,
                                         }),
                                     );
+                                    let retry_budget = if recoverable { rem_after.saturating_sub(recovery_reserve) } else { rem_after };
+                                    tokio::time::sleep(Duration::from_millis(500).min(retry_budget)).await;
                                 }
-                                return Err(e);
+                                Err(e) => {
+                                    if let Some(ec) = tab.last_error_class() {
+                                        emit_diag(
+                                            "step_err",
+                                            json!({
+                                                "step": "poll_state",
+                                                "slot": opts.slot,
+                                                "req_id": &req_id,
+                                                "parent_req_id": parent_req_id,
+                                                "attempt": attempt,
+                                                "delivery": *delivery_ref,
+                                                "error_class": ec,
+                                                "stream_bytes": cur_stream_bytes,
+                                                "thought_raw_chars": last_thought_raw_chars,
+                                                "elapsed_ms": req_started.elapsed().as_millis() as u64,
+                                                "err": e.code,
+                                            }),
+                                        );
+                                    }
+                                    return Err(e);
+                                }
+                            }
+                        };
+                        let st_task = state.get("task").and_then(Value::as_bool).unwrap_or(false);
+                        let st_path = state.get("path").and_then(Value::as_str).unwrap_or("");
+                        let st_queries =
+                            state.get("queries").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let st_responses =
+                            state.get("responses").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let st_qmatch = state.get("queryMatches").and_then(Value::as_bool);
+                        let st_temp = state
+                            .get("temporary")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let st_gen = state
+                            .get("generating")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let st_complete = state
+                            .get("complete")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let st_body = state.get("body").and_then(Value::as_str).unwrap_or("");
+                        let st_thoughts = state.get("thoughts").and_then(Value::as_str).unwrap_or("");
+                        let selection_pending = state.get("selectionPending").and_then(Value::as_bool) == Some(true);
+                        regular_picker_drift |= state.get("regularPickerDrift").and_then(Value::as_bool) == Some(true);
+                        let st_live_chars =
+                            state.get("liveChars").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let st_thought_raw_chars = state
+                            .get("thoughtRawChars")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        *max_thought_raw_chars_ref =
+                            (*max_thought_raw_chars_ref).max(st_thought_raw_chars);
+                        let st_thread = state.get("thread").and_then(Value::as_str).map(String::from);
+
+                        let regular_thread_visible = is_regular
+                            && st_thread.as_deref() == Some(st_path)
+                            && st_path.starts_with(&regular_thread_prefix)
+                            && normalize_session_path(st_path).is_ok();
+                        let path_ok = if is_task {
+                            st_task
+                        } else if let Some(ref sp) = session_path {
+                            st_path == sp.as_str()
+                        } else if is_regular {
+                            match bound_regular_path.as_deref() {
+                                Some(bound) => st_path == bound,
+                                None => st_path == "/app" || st_path == tab.app_path || regular_thread_visible,
+                            }
+                        } else {
+                            st_path == "/app" || st_path == tab.app_path
+                        };
+                        if !path_ok || st_queries > turn + 1 || st_responses > turn + 1 {
+                            return Err(GwError::bad_gateway(UNSAFE_PAGE));
+                        }
+                        if st_qmatch == Some(false) {
+                            return Err(GwError::bad_gateway(PROMPT_MISMATCH));
+                        }
+                        let query_verified = st_queries == turn + 1 && st_qmatch == Some(true);
+                        if is_regular {
+                            if regular_thread_visible && bound_regular_path.is_none() {
+                                bound_regular_path = Some(st_path.to_owned());
+                            }
+                            if st_complete && (!regular_thread_visible || bound_regular_path.as_deref() != Some(st_path)) {
+                                return Err(GwError::bad_gateway(UNSAFE_PAGE));
                             }
                         }
-                    };
-                    let st_task = state.get("task").and_then(Value::as_bool).unwrap_or(false);
-                    let st_path = state.get("path").and_then(Value::as_str).unwrap_or("");
-                    let st_queries =
-                        state.get("queries").and_then(Value::as_u64).unwrap_or(0) as usize;
-                    let st_responses =
-                        state.get("responses").and_then(Value::as_u64).unwrap_or(0) as usize;
-                    let st_qmatch = state.get("queryMatches").and_then(Value::as_bool);
-                    let st_temp = state
-                        .get("temporary")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let st_gen = state
-                        .get("generating")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let st_complete = state
-                        .get("complete")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    let st_body = state.get("body").and_then(Value::as_str).unwrap_or("");
-                    let st_thoughts = state.get("thoughts").and_then(Value::as_str).unwrap_or("");
-                    let st_live_chars =
-                        state.get("liveChars").and_then(Value::as_u64).unwrap_or(0) as usize;
-                    let st_thought_raw_chars = state
-                        .get("thoughtRawChars")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(0) as usize;
-                    *max_thought_raw_chars_ref =
-                        (*max_thought_raw_chars_ref).max(st_thought_raw_chars);
-                    let st_thread = state.get("thread").and_then(Value::as_str).map(String::from);
-
-                    let path_ok = if is_task {
-                        st_task
-                    } else if let Some(ref sp) = session_path {
-                        st_path == sp.as_str()
-                    } else {
-                        st_path == "/app" || st_path == tab.app_path
-                    };
-                    if !path_ok || st_queries > turn + 1 || st_responses > turn + 1 {
-                        return Err(GwError::bad_gateway(UNSAFE_PAGE));
-                    }
-                    if st_qmatch == Some(false) {
-                        return Err(GwError::bad_gateway(PROMPT_MISMATCH));
-                    }
-                    let query_verified = st_queries == turn + 1 && st_qmatch == Some(true);
-                    if query_verified {
-                        *pending_draft_ref = false;
-                    }
-                    if !is_task && !is_session {
-                        if !st_temp {
-                            if temporary_confirmed {
-                                temp_miss_streak += 1;
-                                if temp_miss_streak >= 3 {
-                                    return Err(GwError::bad_gateway(UNSAFE_PAGE));
+                        if query_verified {
+                            *pending_draft_ref = false;
+                            if regular_thread_visible && regular_snapshot.is_none() {
+                                if let Some(texts) = state.get("queryTexts").filter(|v| v.as_array().is_some_and(|a| a.len() == turn + 1 && a.iter().all(Value::is_string))) {
+                                    regular_snapshot = Some((st_path.to_owned(), texts.clone()));
                                 }
-                            } else if Instant::now() >= header_deadline {
-                                return Err(GwError::bad_gateway(TEMPORARY_UNAVAILABLE));
                             }
-                            tokio::time::sleep(Duration::from_millis(opts.pause_ms)).await;
-                            continue;
                         }
-                        temporary_confirmed = true;
-                        temp_miss_streak = 0;
-                    }
+                        if state.get("readbackNeeded").and_then(Value::as_bool) == Some(true) {
+                            if !is_regular || turn != 0 || !regular_thread_visible || !regular_picker_drift || !selection_pending || !query_verified || st_gen
+                                || state.get("hydratingPicker").and_then(Value::as_bool) != Some(true)
+                                || st_responses != turn + 1 || st_complete || !st_body.is_empty() || !st_thoughts.is_empty() {
+                                return Err(GwError::bad_gateway(UNSAFE_PAGE));
+                            }
+                            let thread = bound_regular_path.as_deref().ok_or_else(|| GwError::bad_gateway(UNSAFE_PAGE))?;
+                            let candidate = state.get("candidateBody").and_then(Value::as_str).unwrap_or("");
+                            let candidate_thoughts = state.get("candidateThoughts").and_then(Value::as_str).unwrap_or("");
+                            let candidate_queries = state.get("candidateQueries").filter(|v| v.as_array().is_some_and(|a| a.len() == turn + 1 && a.iter().all(Value::is_string))).ok_or_else(|| GwError::bad_gateway(UNSAFE_PAGE))?;
+                            if regular_snapshot.as_ref().is_some_and(|(_, original)| original != candidate_queries) {
+                                return Err(GwError::bad_gateway(PROMPT_MISMATCH));
+                            }
+                            if candidate.len() > RESPONSE_BYTES {
+                                return Err(GwError::bad_gateway(RESPONSE_INCOMPLETE));
+                            }
+                            if !candidate.trim().is_empty() {
+                                observed_complete = Some((candidate.to_owned(), candidate_thoughts.to_owned()));
+                            }
+                            if !candidate.trim().is_empty() && readback_candidate.as_ref().is_some_and(|(body, thoughts, queries)| body == candidate && thoughts == candidate_thoughts && queries == candidate_queries) {
+                                candidate_confirmed = true;
+                                // The original picker is stale; confirm the stable candidate on the exact saved thread.
+                                let deadline = (Instant::now() + Duration::from_millis(opts.startup_timeout_ms)).min(overall_deadline);
+                                let result = reopen_regular_turn(&mut tab, opts, req, deadline, thread, &parts[..=turn], candidate_queries, Some((candidate, candidate_thoughts))).await?;
+                                emit_diag("regular_readback_verified", json!({"req_id": &req_id, "turn": turn}));
+                                break result;
+                            }
+                            readback_candidate = Some((candidate.to_owned(), candidate_thoughts.to_owned(), candidate_queries.clone()));
+                        } else {
+                            readback_candidate = None;
+                        }
+                        if selection_pending {
+                            if !is_regular || st_complete || !st_body.is_empty() || !st_thoughts.is_empty() {
+                                return Err(GwError::bad_gateway(SELECTION_MISMATCH));
+                            }
+                            if selection_pending_since.is_none() {
+                                emit_diag("selection_pending", json!({"req_id": &req_id, "turn": turn, "hydrating_picker": state.get("hydratingPicker").and_then(Value::as_bool) == Some(true)}));
+                            }
+                            let since = *selection_pending_since.get_or_insert_with(Instant::now);
+                            if !selector_hovered {
+                                if let (Some(x), Some(y)) = (
+                                    state.pointer("/selectorHover/x").and_then(Value::as_f64),
+                                    state.pointer("/selectorHover/y").and_then(Value::as_f64),
+                                ) {
+                                    selector_hovered = tab.session.send("Input.dispatchMouseEvent", json!({"type": "mouseMoved", "x": x, "y": y}), Duration::from_secs(2)).await.is_ok();
+                                }
+                            }
+                            if st_gen {
+                                selection_pending_since = Some(Instant::now());
+                            } else if since.elapsed() >= Duration::from_secs(8) {
+                                emit_diag("selection_pending_timeout", json!({"req_id": &req_id, "turn": turn}));
+                                return Err(GwError::bad_gateway(SELECTION_MISMATCH));
+                            }
+                        } else {
+                            selection_pending_since = None;
+                            selector_hovered = false;
+                        }
+                        if !is_task && !is_session && !is_regular {
+                            if !st_temp {
+                                if temporary_confirmed {
+                                    temp_miss_streak += 1;
+                                    if temp_miss_streak >= 3 {
+                                        return Err(GwError::bad_gateway(UNSAFE_PAGE));
+                                    }
+                                } else if Instant::now() >= header_deadline {
+                                    return Err(GwError::bad_gateway(TEMPORARY_UNAVAILABLE));
+                                }
+                                tokio::time::sleep(Duration::from_millis(opts.pause_ms)).await;
+                                continue;
+                            }
+                            temporary_confirmed = true;
+                            temp_miss_streak = 0;
+                        }
 
-                    // Track REAL generation progress (visible body/thoughts, collapsed thoughtRawChars,
-                    // or StreamGenerate network bytes), never letting an empty Stop button freeze forever!
-                    if !st_complete {
-                        if let Some((w, h, dpr, mobile)) = viewport_needs_fix(&state) {
-                            let comp = if dpr > 1.05 {
-                                dpr
-                            } else {
-                                (1280.0 / (w.max(320) as f64)).max(1.0)
-                            };
-                            emit_diag(
-                                "viewport_fix",
-                                json!({
-                                    "slot": opts.slot,
-                                    "viewport": format!("{w}x{h}@{dpr}"),
-                                    "mobile": mobile,
-                                    "compensate_scale": comp,
-                                }),
-                            );
-                            tab.enforce_desktop_viewport(comp).await;
+                        // Track REAL generation progress (visible body/thoughts, collapsed thoughtRawChars,
+                        // or StreamGenerate network bytes), never letting an empty Stop button freeze forever!
+                        if !st_complete {
+                            if let Some((w, h, dpr, mobile)) = viewport_needs_fix(&state) {
+                                let comp = if dpr > 1.05 {
+                                    dpr
+                                } else {
+                                    (1280.0 / (w.max(320) as f64)).max(1.0)
+                                };
+                                emit_diag(
+                                    "viewport_fix",
+                                    json!({
+                                        "slot": opts.slot,
+                                        "viewport": format!("{w}x{h}@{dpr}"),
+                                        "mobile": mobile,
+                                        "compensate_scale": comp,
+                                    }),
+                                );
+                                tab.enforce_desktop_viewport(comp).await;
+                            }
                         }
-                    }
-                    let has_signal_now = !st_body.is_empty()
-                        || !st_thoughts.is_empty()
-                        || st_live_chars > 0
-                        || st_thought_raw_chars > 0
-                        || cur_stream_bytes > 0
-                        || st_responses > base_responses;
-                    let content_progress_now = cur_stream_bytes > last_stream_bytes
-                        || st_body != last_progress_body
-                        || st_thoughts != last_progress_thoughts
-                        || st_live_chars > last_live_chars
-                        || st_thought_raw_chars > last_thought_raw_chars;
-                    let gen_started_now = !prev_st_gen && st_gen;
-                    prev_st_gen = st_gen;
+                        let has_signal_now = !st_body.is_empty()
+                            || !st_thoughts.is_empty()
+                            || st_live_chars > 0
+                            || st_thought_raw_chars > 0
+                            || cur_stream_bytes > 0
+                            || st_responses > base_responses;
+                        let content_progress_now = cur_stream_bytes > last_stream_bytes
+                            || st_body != last_progress_body
+                            || st_thoughts != last_progress_thoughts
+                            || st_live_chars > last_live_chars
+                            || st_thought_raw_chars > last_thought_raw_chars;
+                        let gen_started_now = !prev_st_gen && st_gen;
+                        prev_st_gen = st_gen;
 
-                    if content_progress_now {
-                        if st_body != last_progress_body {
-                            last_progress_body.clear();
-                            last_progress_body.push_str(st_body);
-                        }
-                        if st_thoughts != last_progress_thoughts {
-                            last_progress_thoughts.clear();
-                            last_progress_thoughts.push_str(st_thoughts);
-                        }
-                        last_live_chars = last_live_chars.max(st_live_chars);
-                        last_thought_raw_chars = last_thought_raw_chars.max(st_thought_raw_chars);
-                        last_stream_bytes = last_stream_bytes.max(cur_stream_bytes);
-                        last_progress_at = Instant::now();
-                        idle_since = Instant::now();
-                        saw_any_signal = true;
-                        stream_failed_at = None;
-                    } else if gen_started_now || (has_signal_now && !saw_any_signal) {
-                        last_progress_at = Instant::now();
-                        idle_since = Instant::now();
-                        if has_signal_now {
+                        if content_progress_now {
+                            if st_body != last_progress_body {
+                                last_progress_body.clear();
+                                last_progress_body.push_str(st_body);
+                            }
+                            if st_thoughts != last_progress_thoughts {
+                                last_progress_thoughts.clear();
+                                last_progress_thoughts.push_str(st_thoughts);
+                            }
+                            last_live_chars = last_live_chars.max(st_live_chars);
+                            last_thought_raw_chars = last_thought_raw_chars.max(st_thought_raw_chars);
+                            last_stream_bytes = last_stream_bytes.max(cur_stream_bytes);
+                            last_progress_at = Instant::now();
+                            idle_since = Instant::now();
+                            saw_any_signal = true;
+                            stream_failed_at = None;
+                        } else if gen_started_now || (has_signal_now && !saw_any_signal) {
+                            last_progress_at = Instant::now();
+                            idle_since = Instant::now();
+                            if has_signal_now {
+                                saw_any_signal = true;
+                            }
+                        } else if has_signal_now {
                             saw_any_signal = true;
                         }
-                    } else if has_signal_now {
-                        saw_any_signal = true;
-                    }
 
-                    // True incremental streaming: emit stable appended reasoning & body deltas live,
-                    // holding back mutable trailing markdown closing delimiters while generating.
-                    if streaming_this_turn && query_verified {
-                        if let Some(tx) = stream_tx {
-                            if include_thoughts {
-                                let safe_thoughts = if st_gen {
-                                    safe_streaming_prefix(st_thoughts)
+                        // True incremental streaming: emit stable appended reasoning & body deltas live,
+                        // holding back mutable trailing markdown closing delimiters while generating.
+                        if streaming_this_turn && query_verified {
+                            if let Some(tx) = stream_tx {
+                                if include_thoughts {
+                                    let safe_thoughts = if st_gen {
+                                        safe_streaming_prefix(st_thoughts)
+                                    } else {
+                                        st_thoughts
+                                    };
+                                    if let Some(td) =
+                                        compute_stable_delta(&emitted_thoughts, safe_thoughts)
+                                    {
+                                        let _ = tx.send(CdpStreamEvent::ReasoningDelta(td.to_string()));
+                                        emitted_thoughts.push_str(td);
+                                    }
+                                }
+                                let safe_body = if st_gen {
+                                    safe_streaming_prefix(st_body)
                                 } else {
-                                    st_thoughts
+                                    st_body
                                 };
-                                if let Some(td) =
-                                    compute_stable_delta(&emitted_thoughts, safe_thoughts)
-                                {
-                                    let _ = tx.send(CdpStreamEvent::ReasoningDelta(td.to_string()));
-                                    emitted_thoughts.push_str(td);
+                                if let Some(bd) = compute_stable_delta(&emitted_text, safe_body) {
+                                    let _ = tx.send(CdpStreamEvent::TextDelta(bd.to_string()));
+                                    emitted_text.push_str(bd);
                                 }
                             }
-                            let safe_body = if st_gen {
-                                safe_streaming_prefix(st_body)
-                            } else {
-                                st_body
-                            };
-                            if let Some(bd) = compute_stable_delta(&emitted_text, safe_body) {
-                                let _ = tx.send(CdpStreamEvent::TextDelta(bd.to_string()));
-                                emitted_text.push_str(bd);
-                            }
                         }
-                    }
 
-                    // Hard timeout enforcement & fast network-stream failure detection.
-                    if !st_complete {
-                        empty_complete_since = None;
-                        if !is_final_part && turn_started.elapsed() >= ack_hard_limit {
-                            emit_diag(
-                                "step_err",
-                                json!({
-                                    "slot": opts.slot,
-                                    "req_id": &req_id,
-                                    "parent_req_id": parent_req_id,
-                                    "attempt": attempt,
-                                    "model": &sel_model,
-                                    "effort": &sel_effort,
-                                    "delivery": *delivery_ref,
-                                    "turn": turn,
-                                    "total_turns": *total_turns_ref,
-                                    "step": "ack_hard_timeout",
-                                    "elapsed_ms": turn_started.elapsed().as_millis() as u64,
-                                    "err": WEB_IDLE,
-                                }),
-                            );
-                            return Err(GwError::bad_gateway(WEB_IDLE));
-                        }
-                        if let Some(failed_at) = stream_failed_at {
-                            let failed_limit = if st_gen {
-                                Duration::from_secs(15)
-                            } else {
-                                Duration::from_secs(2)
-                            };
-                            if failed_at.elapsed() >= failed_limit {
+                        // Hard timeout enforcement & fast network-stream failure detection.
+                        if !st_complete {
+                            empty_complete_since = None;
+                            if !is_final_part && ack_hard_limit.is_some_and(|limit| turn_started.elapsed() >= limit) {
                                 emit_diag(
                                     "step_err",
                                     json!({
@@ -2832,24 +3146,75 @@ async fn run_cdp_attempt_until(
                                         "delivery": *delivery_ref,
                                         "turn": turn,
                                         "total_turns": *total_turns_ref,
-                                        "st_gen": st_gen,
-                                        "step": "stream_loading_failed",
-                                        "elapsed_ms": failed_at.elapsed().as_millis() as u64,
-                                        "err": WEB_NETWORK,
+                                        "step": "ack_hard_timeout",
+                                        "elapsed_ms": turn_started.elapsed().as_millis() as u64,
+                                        "err": WEB_IDLE,
                                     }),
                                 );
-                                return Err(GwError::bad_gateway(WEB_NETWORK));
+                                return Err(GwError::bad_gateway(WEB_IDLE));
                             }
-                            if !st_gen {
-                                last_body = None;
-                                tokio::time::sleep(Duration::from_millis(opts.pause_ms)).await;
-                                continue;
+                            if let Some(failed_at) = stream_failed_at {
+                                let failed_limit = if st_gen {
+                                    Duration::from_secs(15)
+                                } else {
+                                    Duration::from_secs(2)
+                                };
+                                if failed_at.elapsed() >= failed_limit {
+                                    emit_diag(
+                                        "step_err",
+                                        json!({
+                                            "slot": opts.slot,
+                                            "req_id": &req_id,
+                                            "parent_req_id": parent_req_id,
+                                            "attempt": attempt,
+                                            "model": &sel_model,
+                                            "effort": &sel_effort,
+                                            "delivery": *delivery_ref,
+                                            "turn": turn,
+                                            "total_turns": *total_turns_ref,
+                                            "st_gen": st_gen,
+                                            "step": "stream_loading_failed",
+                                            "elapsed_ms": failed_at.elapsed().as_millis() as u64,
+                                            "err": WEB_NETWORK,
+                                        }),
+                                    );
+                                    return Err(GwError::bad_gateway(WEB_NETWORK));
+                                }
+                                if !st_gen {
+                                    last_body = None;
+                                    tokio::time::sleep(Duration::from_millis(opts.pause_ms)).await;
+                                    continue;
+                                }
                             }
-                        }
-                        if is_final_part || (query_verified && st_gen) {
-                            if !saw_any_signal {
-                                if first_signal_limit
-                                    .is_some_and(|lim| turn_started.elapsed() >= lim)
+                            if is_final_part || (query_verified && st_gen) {
+                                if !saw_any_signal {
+                                    if first_signal_limit
+                                        .is_some_and(|lim| turn_started.elapsed() >= lim)
+                                    {
+                                        emit_diag(
+                                            "step_err",
+                                            json!({
+                                                "slot": opts.slot,
+                                                "req_id": &req_id,
+                                                "parent_req_id": parent_req_id,
+                                                "attempt": attempt,
+                                                "model": &sel_model,
+                                                "effort": &sel_effort,
+                                                "delivery": *delivery_ref,
+                                                "turn": turn,
+                                                "total_turns": *total_turns_ref,
+                                                "st_gen": st_gen,
+                                                "query_verified": query_verified,
+                                                "step": "first_signal_timeout",
+                                                "elapsed_ms": turn_started.elapsed().as_millis() as u64,
+                                                "err": WEB_IDLE,
+                                            }),
+                                        );
+                                        return Err(GwError::bad_gateway(WEB_IDLE));
+                                    }
+                                } else if !is_task
+                                    && stalled_progress_limit
+                                        .is_some_and(|lim| last_progress_at.elapsed() >= lim)
                                 {
                                     emit_diag(
                                         "step_err",
@@ -2865,95 +3230,137 @@ async fn run_cdp_attempt_until(
                                             "total_turns": *total_turns_ref,
                                             "st_gen": st_gen,
                                             "query_verified": query_verified,
-                                            "step": "first_signal_timeout",
-                                            "elapsed_ms": turn_started.elapsed().as_millis() as u64,
+                                            "step": "stalled_progress_timeout",
+                                            "elapsed_ms": last_progress_at.elapsed().as_millis() as u64,
                                             "err": WEB_IDLE,
                                         }),
                                     );
                                     return Err(GwError::bad_gateway(WEB_IDLE));
                                 }
-                            } else if !is_task
-                                && stalled_progress_limit
-                                    .is_some_and(|lim| last_progress_at.elapsed() >= lim)
+                            } else if !is_task && opts.idle_timeout_ms > 0
+                                && idle_since.elapsed() >= Duration::from_millis(opts.idle_timeout_ms)
                             {
-                                emit_diag(
-                                    "step_err",
-                                    json!({
-                                        "slot": opts.slot,
-                                        "req_id": &req_id,
-                                        "parent_req_id": parent_req_id,
-                                        "attempt": attempt,
-                                        "model": &sel_model,
-                                        "effort": &sel_effort,
-                                        "delivery": *delivery_ref,
-                                        "turn": turn,
-                                        "total_turns": *total_turns_ref,
-                                        "st_gen": st_gen,
-                                        "query_verified": query_verified,
-                                        "step": "stalled_progress_timeout",
-                                        "elapsed_ms": last_progress_at.elapsed().as_millis() as u64,
-                                        "err": WEB_IDLE,
-                                    }),
-                                );
                                 return Err(GwError::bad_gateway(WEB_IDLE));
                             }
-                        } else if !is_task
-                            && idle_since.elapsed() >= Duration::from_millis(opts.idle_timeout_ms)
-                        {
-                            return Err(GwError::bad_gateway(WEB_IDLE));
                         }
-                    }
 
-                    if !query_verified || st_responses != turn + 1 || st_gen || !st_complete {
-                        if !st_complete {
-                            empty_complete_since = None;
-                        }
-                        last_body = None;
-                        tokio::time::sleep(Duration::from_millis(opts.pause_ms)).await;
-                        continue;
-                    }
-
-                    if st_body.len() > RESPONSE_BYTES {
-                        return Err(GwError::bad_gateway(RESPONSE_INCOMPLETE));
-                    }
-                    if st_body.trim().is_empty() {
-                        if is_final_part {
-                            let since = *empty_complete_since.get_or_insert_with(Instant::now);
-                            if since.elapsed() < Duration::from_secs(6) {
-                                last_body = None;
-                                tokio::time::sleep(Duration::from_millis(opts.pause_ms)).await;
-                                continue;
+                        if !query_verified || st_responses != turn + 1 || st_gen || !st_complete {
+                            if !st_complete {
+                                empty_complete_since = None;
                             }
+                            last_body = None;
+                            tokio::time::sleep(Duration::from_millis(opts.pause_ms)).await;
+                            continue;
                         }
-                        return Err(GwError::bad_gateway(RESPONSE_INCOMPLETE));
-                    }
-                    empty_complete_since = None;
-                    if last_body.as_deref() == Some(st_body) {
-                        // Emit any remaining tail delta before completing.
-                        if streaming_this_turn {
-                            if let Some(tx) = stream_tx {
-                                if include_thoughts {
-                                    if let Some(td) =
-                                        compute_stable_delta(&emitted_thoughts, st_thoughts)
-                                    {
-                                        let _ =
-                                            tx.send(CdpStreamEvent::ReasoningDelta(td.to_string()));
+
+                        if st_body.len() > RESPONSE_BYTES {
+                            return Err(GwError::bad_gateway(RESPONSE_INCOMPLETE));
+                        }
+                        if st_body.trim().is_empty() {
+                            if is_final_part {
+                                let since = *empty_complete_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() < Duration::from_secs(6) {
+                                    last_body = None;
+                                    tokio::time::sleep(Duration::from_millis(opts.pause_ms)).await;
+                                    continue;
+                                }
+                            }
+                            return Err(GwError::bad_gateway(RESPONSE_INCOMPLETE));
+                        }
+                        empty_complete_since = None;
+                        observed_complete = Some((st_body.to_owned(), st_thoughts.to_owned()));
+                        if last_body.as_deref() == Some(st_body) {
+                            if is_regular && regular_picker_drift {
+                                // The initial preference reappeared during the first thread render.
+                                // Verify both menu radio groups without changing the selection, then
+                                // re-read the same completed turn before returning any text.
+                                let _ui_guard = match opts.ui_op_lock {
+                                    Some(ref m) => Some(m.lock().await),
+                                    None => None,
+                                };
+                                let verified = select_model_and_effort(&tab, req, opts.pause_ms, false).await?;
+                                if verified != (sel_model.clone(), sel_effort.clone()) {
+                                    return Err(GwError::bad_gateway(SELECTION_MISMATCH));
+                                }
+                                let confirmed = tab.call("state", state_args.clone(), poll_eval_base).await?;
+                                if confirmed.get("path") != state.get("path")
+                                    || confirmed.get("thread") != state.get("thread")
+                                    || confirmed.get("queries") != state.get("queries")
+                                    || confirmed.get("responses") != state.get("responses")
+                                    || confirmed.get("queryMatches").and_then(Value::as_bool) != Some(true)
+                                    || confirmed.get("complete").and_then(Value::as_bool) != Some(true)
+                                    || confirmed.get("generating").and_then(Value::as_bool) != Some(false)
+                                    || confirmed.get("body") != state.get("body")
+                                    || confirmed.get("thoughts") != state.get("thoughts") {
+                                    return Err(GwError::bad_gateway(UNSAFE_PAGE));
+                                }
+                            }
+                            // Emit any remaining tail delta before completing.
+                            if streaming_this_turn {
+                                if let Some(tx) = stream_tx {
+                                    if include_thoughts {
+                                        if let Some(td) =
+                                            compute_stable_delta(&emitted_thoughts, st_thoughts)
+                                        {
+                                            let _ =
+                                                tx.send(CdpStreamEvent::ReasoningDelta(td.to_string()));
+                                        }
+                                    }
+                                    if let Some(bd) = compute_stable_delta(&emitted_text, st_body) {
+                                        let _ = tx.send(CdpStreamEvent::TextDelta(bd.to_string()));
                                     }
                                 }
-                                if let Some(bd) = compute_stable_delta(&emitted_text, st_body) {
-                                    let _ = tx.send(CdpStreamEvent::TextDelta(bd.to_string()));
+                            }
+                            let thoughts_out = if include_thoughts && !st_thoughts.trim().is_empty() {
+                                Some(st_thoughts.to_string())
+                            } else {
+                                None
+                            };
+                            break (st_body.to_string(), thoughts_out, st_thread);
+                        }
+                        last_body = Some(st_body.to_string());
+                        tokio::time::sleep(Duration::from_millis(opts.pause_ms)).await;
+                    };
+                    Ok::<_, GwError>(response)
+                }
+                .await;
+
+                let (final_body, final_thoughts, final_thread) = match turn_result {
+                    Ok(response) => response,
+                    Err(mut err) => {
+                        let Some((thread, query_texts)) = regular_snapshot.as_ref() else { return Err(err); };
+                        let expected = observed_complete.as_ref().map(|(body, thoughts)| (body.as_str(), thoughts.as_str()));
+                        let mut recovered = None;
+                        while regular_recoveries > 0 && regular_recovery_error(err.code) && Instant::now() < overall_deadline {
+                            regular_recoveries -= 1;
+                            let deadline = if regular_recoveries == 0 { overall_deadline } else {
+                                overall_deadline.min(Instant::now() + Duration::from_millis(opts.startup_timeout_ms.min(opts.recovery_probe_timeout_ms)))
+                            };
+                            emit_diag("regular_recovery_start", json!({"req_id": &req_id, "turn": turn, "err": err.code, "remaining_recoveries": regular_recoveries}));
+                            match reopen_regular_turn(&mut tab, opts, req, deadline, thread, &parts[..=turn], query_texts, expected).await {
+                                Ok(result) => {
+                                    emit_diag("regular_recovery_ok", json!({"req_id": &req_id, "turn": turn}));
+                                    recovered = Some(result);
+                                    break;
                                 }
+                                Err(next) => err = next,
+                            }
+                            if regular_recoveries > 0 && regular_recovery_error(err.code) {
+                                let remaining = overall_deadline.saturating_duration_since(Instant::now());
+                                let base = Duration::from_millis(opts.backoff_ms);
+                                let pending_thread = tab.last_error_class().as_deref() == Some("thread_not_persisted");
+                                let delay = if pending_thread {
+                                    // Spread read-only attempts across the remaining budget when the
+                                    // server has not saved the thread yet, leaving time for verification.
+                                    let verification_budget = Duration::from_millis(opts.startup_timeout_ms.min(opts.recovery_probe_timeout_ms));
+                                    (remaining.saturating_sub(verification_budget) / regular_recoveries as u32)
+                                        .max(base).min(Duration::from_millis(opts.startup_timeout_ms / 2).max(base))
+                                } else { base };
+                                tokio::time::sleep(delay.min(remaining)).await;
                             }
                         }
-                        let thoughts_out = if include_thoughts && !st_thoughts.trim().is_empty() {
-                            Some(st_thoughts.to_string())
-                        } else {
-                            None
-                        };
-                        break (st_body.to_string(), thoughts_out, st_thread);
+                        recovered.ok_or(err)?
                     }
-                    last_body = Some(st_body.to_string());
-                    tokio::time::sleep(Duration::from_millis(opts.pause_ms)).await;
                 };
 
                 if let Some(ref ack) = part.acknowledgement {
@@ -2978,12 +3385,22 @@ async fn run_cdp_attempt_until(
                         return Err(GwError::bad_gateway(FRAGMENT_UNACKNOWLEDGED));
                     }
                 } else {
+                    let session_id = if is_regular || is_session {
+                        let thread = final_thread.as_deref().ok_or_else(|| GwError::bad_gateway(UNSAFE_PAGE))?;
+                        let canonical = normalize_session_path(thread).map_err(|_| GwError::bad_gateway(UNSAFE_PAGE))?;
+                        if is_session && raw_session_path.as_deref() != Some(canonical.as_str()) {
+                            return Err(GwError::bad_gateway(UNSAFE_PAGE));
+                        }
+                        Some(canonical)
+                    } else {
+                        final_thread
+                    };
                     return Ok(WorkerEnvelope {
                         model: sel_model,
                         effort: sel_effort,
                         response: final_body,
                         reasoning: final_thoughts,
-                        session_id: final_thread,
+                        session_id,
                     });
                 }
             }
@@ -3000,6 +3417,12 @@ async fn run_cdp_attempt_until(
             Err(_) => Err(GwError::timeout()),
         }
     };
+
+    if is_regular && body_res.as_ref().is_err_and(|e| regular_recovery_error(e.code) || (!*submit_attempted && is_retryable_tag(e.code))) {
+        if let Some(error) = terminal_network_error(&tab).await {
+            body_res = Err(error);
+        }
+    }
 
     cancel_guard.disarm();
     {
@@ -3095,22 +3518,35 @@ fn is_retryable_tag(code: &str) -> bool {
             | "GW_WEB_IDLE"
             | "GW_BROWSER_UNAVAILABLE"
             | "GW_FRESH_CHAT_REQUIRED"
+            | SELECTION_UNAVAILABLE
+            | FRAGMENT_UNACKNOWLEDGED
+            | RESPONSE_INCOMPLETE
     )
 }
 
 /// Execute a full CDP request with overall timeout, optional JSON check, and controlled chat retry
-/// (NEVER retrying `mode=task` / `mode=session` and NEVER retrying once streaming deltas have already been emitted).
+/// (NEVER replaying a submitted persistent turn or retrying once streaming deltas have been emitted).
 pub async fn execute_cdp_request(
     req: &WorkerRequest,
     opts: &CdpRunOptions,
     warm_pool: Option<&WarmTabPool>,
     stream_tx: Option<mpsc::UnboundedSender<CdpStreamEvent>>,
 ) -> Result<WorkerEnvelope, GwError> {
+    execute_cdp_request_with_budget(req, opts, warm_pool, stream_tx, Duration::from_secs(req.timeout_sec)).await
+}
+
+pub(crate) async fn execute_cdp_request_with_budget(
+    req: &WorkerRequest,
+    opts: &CdpRunOptions,
+    warm_pool: Option<&WarmTabPool>,
+    stream_tx: Option<mpsc::UnboundedSender<CdpStreamEvent>>,
+    timeout: Duration,
+) -> Result<WorkerEnvelope, GwError> {
     let is_task = req.mode.as_deref() == Some("task");
     let is_session = req.mode.as_deref() == Some("session");
-    let no_replay = is_task || is_session;
+    let is_regular = req.mode.as_deref() == Some("regular");
+    let no_replay = is_task || is_session || is_regular;
     let expect_json = req.expect_json_object == Some(true);
-    let timeout = Duration::from_secs(req.timeout_sec);
     let overall_deadline = Instant::now() + timeout;
     let parent_req_id = random_hex_16();
     let max_retries = req.max_retries.unwrap_or(opts.max_retries).min(MAX_RETRIES);
@@ -3148,7 +3584,7 @@ pub async fn execute_cdp_request(
                 }
             }
 
-            let (inner_tx, mut inner_rx) = if stream_tx.is_some() && !expect_json {
+            let (inner_tx, mut inner_rx) = if stream_tx.is_some() && !expect_json && !is_regular {
                 let (t, r) = mpsc::unbounded_channel();
                 (Some(t), Some(r))
             } else {
@@ -3166,6 +3602,7 @@ pub async fn execute_cdp_request(
                 opts
             };
 
+            let mut submit_attempted = false;
             let attempt_fut = Box::pin(run_cdp_attempt_until(
                 req,
                 eff_opts,
@@ -3174,6 +3611,7 @@ pub async fn execute_cdp_request(
                 overall_deadline,
                 &parent_req_id,
                 attempt,
+                &mut submit_attempted,
             ));
             let outcome = if let (Some(outer), Some(mut rx)) = (stream_tx.as_ref(), inner_rx.take())
             {
@@ -3230,12 +3668,9 @@ pub async fn execute_cdp_request(
                     return Ok(env);
                 }
                 Err(err) => {
-                    let retryable = is_retryable_tag(err.code)
-                        || matches!(
-                            err.code,
-                            SELECTION_UNAVAILABLE | FRAGMENT_UNACKNOWLEDGED | RESPONSE_INCOMPLETE
-                        );
-                    if no_replay || emitted_any || !retryable || attempt >= max_retries {
+                    let safe_regular_restart = is_regular && !submit_attempted;
+                    let retryable = is_retryable_tag(err.code) || (safe_regular_restart && err.code == TIMEOUT);
+                    if (no_replay && !safe_regular_restart) || emitted_any || !retryable || attempt >= max_retries {
                         return Err(err);
                     }
                     let remaining = overall_deadline.saturating_duration_since(Instant::now());

@@ -21,9 +21,11 @@
 
 ## 3. Data Retention & Local Storage Hygiene
 
-- **Temporary Chat vs. Native Tasks vs. Optional Session Reuse**:
+- **Temporary Chat, Regular Conversations, Native Tasks and Session Reuse**:
   - `mode="chat"` (`-chat`, `-high`, `-chat-high`, `-chat-med`, `-chat-low`) enables Gemini Web **Temporary Chat** before sending prompts. Per Google's Gemini Web policy, temporary chats may still be retained by Google for up to **72 hours** for abuse prevention and service operation.
-  - `mode="task"` (`-task` or bare model names on HTTP routes) uses Gemini Web **Native Tasks**, which **persist in your Gemini conversation history** on Google's servers and are **never retried automatically** on transient errors.
+  - `mode="task"` (`-task` or an explicit task default for fixed models) uses Gemini Web **Native Tasks**, which **persist in your Gemini conversation history** on Google's servers and are **never retried automatically** on transient errors.
+  - Explicit `mode="regular"` or a `-regular` model alias creates a regular Gemini Web conversation saved in Gemini history. It requires a verified fixed-model and manual thinking-level selection and returns the bound conversation's `session_id`. Transient failures may restart a fresh window before the first send. After a send is attempted, recovery may only reopen the exact verified thread read-only within the original timeout and verify the submitted visible queries, selection and saved answer. Submitted turns are never automatically replayed.
+  - `gemini-auto` explicitly selects Auto in Temporary Chat. The website decides the underlying model and effort. Fixed-model requests require the displayed selection to remain verifiable.
   - `mode="session"` (opt-in via `session_id` / `conversation_id` validated against `^/app/[a-zA-Z0-9_-]{8,128}$`) reuses an explicit persisted Gemini Web thread path.
 - **Never Send Secrets**: Treat Gemini Web as an external untrusted third-party service. Do not send API keys, private keys, credentials, or regulated PII.
 - **Private Local State**: `gwm init` enforces `0700` permissions on `GWM_STATE_DIR` and `GWM_CONFIG_DIR` and `0600` on `gateway.env`, `pace`, and durable task state (`tasks.json` + `tasks.lock`).

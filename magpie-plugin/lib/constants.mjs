@@ -8,7 +8,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 export const PROVIDER_ID = "gemini-web-mcp"
 export const PROVIDER_NAME = "gemini-web-mcp"
 export const PACKAGE_NAME = "@arnoldluo/gemini-web-mcp"
-export const PACKAGE_VERSION = "2.0.7"
+export const PACKAGE_VERSION = "2.0.8"
 
 export const VIRTUAL_HOST = "gemini-web-mcp.local"
 export const VIRTUAL_BASE_URL = `https://${VIRTUAL_HOST}/v1`
@@ -43,17 +43,28 @@ export const BASE_MODELS = Object.freeze([
     label: "Gemini 4 Hydrogen",
     description: "Fast everyday responses (Temporary Chat, default low effort; follows client reasoning_effort)",
   },
+  {
+    id: "gemini-auto",
+    label: "Gemini Auto",
+    description: "Temporary Chat with model and thinking level selected by the website",
+    reasoning: false,
+  },
 ])
 
 export const DEFAULT_MODELS = Object.freeze(
-  BASE_MODELS.map((base) => ({
-    id: base.id,
+  [...BASE_MODELS, ...BASE_MODELS.filter((base) => base.reasoning !== false).map((base) => ({
+    id: `${base.id}-regular`,
     baseModel: base.id,
+    label: `${base.label} (Saved Chat)`,
+    description: "Regular conversation saved in Gemini history; follows client reasoning_effort (low, medium, high)",
+  }))].map((base) => ({
+    id: base.id,
+    baseModel: base.baseModel ?? base.id,
     name: base.label,
     description: base.description,
     context: 1_000_000,
     output: 65_536,
-    reasoning: true,
+    reasoning: base.reasoning ?? true,
     attachment: false,
     tool_call: true,
   })),

@@ -3,6 +3,8 @@
 > 直接复用你的 Google Gemini Web 订阅额度，在 Magpie 中获得轻量、多路并发、100% 本地化的 Gemini 4 模型体验。
 > Reuse your Google Gemini Web subscription directly in Magpie — lightweight, multi-tab concurrent, and 100% local.
 
+[更新日志 / Changelog](./CHANGELOG.md)
+
 ## Architecture / 原理架构
 
 ```text
@@ -41,9 +43,11 @@
 - **免导 Cookie、真浏览器一键登录 / No Cookie Export, Direct Real Chrome Login**
   - 在 Magpie 内直接弹出交互式网页窗口登录真实 Chrome，告别手动抓包与复制 Cookie。
   - 内置登录状态实时监测（`auth.usage()`），支持一键清除/重登及多账号配置（`--authuser`）。
-- **5 路真并发、极简 3 模型 / 5-Tab Concurrency & 3 Clean Models**
+- **5 路并发、清晰的模型选择 / 5-Tab Concurrency & Model Selection**
   - 预热标签页池（WarmTabPool）+ 跨进程 `flock` 槽位锁，默认支持 **5 路并发请求**互不干扰。
-  - 精简呈现 3 个清晰模型（`gemini-4-carbon`、`gemini-4-neon`、`gemini-4-hydrogen`）：默认走 **Temporary Chat（临时对话，不污染侧边栏历史）** 并自动跟随客户端思考等级（`reasoning_effort`）；需要保存进 Gemini 任务历史时，显式使用 `-task`（如 `gemini-4-carbon-task`）或设置 `default_mode: "task"` 即可（旧 `-chat*` / `-high` 别名全兼容）。
+  - 精简呈现 3 个清晰模型（`gemini-4-carbon`、`gemini-4-neon`、`gemini-4-hydrogen`）：默认走 **Temporary Chat（临时对话，不污染侧边栏历史）** 并自动跟随客户端思考等级（`reasoning_effort`）；需要保存进 Gemini 任务历史时，显式使用 `-task`（如 `gemini-4-carbon-task`）即可（旧 `-chat*` / `-high` 别名全兼容）。
+  - 需要精确指定模型与思考等级时，在模型列表选择带 **(Saved Chat)** 的 `gemini-4-carbon-regular`、`gemini-4-neon-regular` 或 `gemini-4-hydrogen-regular`，再选择 `low`、`medium` 或 `high`。普通对话保存在 Gemini 网页历史记录中。原有模型 ID 仍默认使用临时对话。
+  - `gemini-auto` 显式使用网页的自动模型选择与自动思考等级，仅适用于临时对话。当网页无法确认指定模型时，可主动选择此选项。
 - **全链路防护与稳定性机制 / Built-in Anti-Ban & Stability Protections**
   - **智能节流与冷却**：随机请求抖动（Jitter）+ HTTP `429` / `/sorry/` 实时识别与指数级退避冷却。
   - **超长提示词稳定送达**：超过 `24KB` 自动以单文件 `.txt` 附件上传，遇瞬时生成错误自动换干净标签页同模式重试（退避 `8s / 16s / 30s`）。
@@ -56,7 +60,7 @@
 
 1. 在 Magpie 插件市场安装 `@arnoldluo/gemini-web-mcp`。
 2. 打开 **Providers → gemini-web-mcp → Sign in**，点击 **Interactive Web Login** 在弹出窗口中完成 Google 登录。
-3. 直接选择 `gemini-4-carbon`、`gemini-4-neon` 或 `gemini-4-hydrogen` 开始对话；如需切换或清理账号，在 **Usage → gemini-web-mcp** 点击 **Clear Google Sign-In**。
+3. 如需固定模型与思考等级，选择相应的 **(Saved Chat)** 模型及 `low`、`medium`、`high`；临时对话可显式选择 `gemini-auto`，如需切换或清理账号，在 **Usage → gemini-web-mcp** 点击 **Clear Google Sign-In**。
 
 ---
 
@@ -67,7 +71,7 @@
 | Dimension / 对比维度 | `@magpie-community/opencode-gemini-web-auth` | `gemini-mcp-bridge` | `@arnoldluo/gemini-web-mcp` |
 | :--- | :--- | :--- | :--- |
 | **登录与驱动** | Cookie / 访客直调 HTTP 端点 | Chrome CDP (`29229`)，Node/JS 驱动 | Chrome CDP (`29329`，不冲突)，原生 Rust `gwm` + 交互式弹窗登录与失效监测 |
-| **并发与模式** | 仅临时对话 | 单标签页，保存在历史记录 | **5 路并发标签页**；默认临时对话（跟随思考等级），可选 `-task` 持久化；`>24KB` 单文件上传 + 干净标签页重试 |
+| **并发与模式** | 仅临时对话 | 单标签页，保存在历史记录 | **5 路并发标签页**；默认临时对话（跟随思考等级），可选 `-regular` 普通对话与 `-task` 任务模式；`>24KB` 单文件上传 + 干净标签页重试 |
 | **提示词传输** | 直连 Google HTTP | 可选通过公网 `trycloudflare.com` 转发 | **100% 留在本机 `127.0.0.1:14330`**（不经公网转发提示词） |
 | **本地界面** | 无 | Magpie 侧边栏页面 (`14328`) | 令牌保护本地控制台 `http://127.0.0.1:14330/`（无额外 Magpie 权限） |
 | **支持平台** | 跨平台 | 跨平台 | macOS (`arm64`/`x64`) & Linux (`x64`/`arm64`) |

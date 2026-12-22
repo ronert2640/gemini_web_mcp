@@ -30,7 +30,7 @@ use crate::cli_ops::{
 use crate::config::{
     default_config_dir, default_state_dir, load_merged_env, parse_cdp_url,
     resolve_token_with_fallback, DEFAULT_CDP_URL, DEFAULT_GATEWAY_PORT, DEFAULT_SLOTS,
-    DEFAULT_TIMEOUT_SEC,
+    DEFAULT_TIMEOUT_SEC, CDP_TIMEOUT_ENV_KEYS,
 };
 use crate::gateway::{serve, GatewayConfig};
 use crate::mcp::run_mcp_stdio;
@@ -90,7 +90,7 @@ pub enum Commands {
         #[arg(long)]
         port: Option<u16>,
 
-        /// Maximum per-request timeout in seconds (1..=7200; default: GWM_TIMEOUT_SEC or 3600)
+        /// Per-request timeout cap in seconds (1..=7200; default: GWM_TIMEOUT_SEC or 3600)
         #[arg(long = "timeout-sec")]
         timeout_sec: Option<u64>,
 
@@ -122,15 +122,15 @@ pub enum Commands {
         #[arg(long = "authuser")]
         authuser: Option<u8>,
 
-        /// First-signal timeout in seconds while waiting for silent thinking/output (0 disables; 1..=7200; default: GWM_FIRST_SIGNAL_TIMEOUT_SEC or 900)
+        /// First-signal timeout in seconds (0 disables; 1..=7200; defaults to GWM_FIRST_SIGNAL_TIMEOUT_SEC or the request budget)
         #[arg(long = "first-signal-timeout-sec")]
         first_signal_timeout_sec: Option<u64>,
 
-        /// Stalled-progress timeout in seconds during active generation (0 disables; 1..=7200; default: GWM_STALLED_PROGRESS_TIMEOUT_SEC or 900)
+        /// Stalled-progress timeout in seconds (0 disables; 1..=7200; defaults to GWM_STALLED_PROGRESS_TIMEOUT_SEC or the request budget)
         #[arg(long = "stalled-progress-timeout-sec")]
         stalled_progress_timeout_sec: Option<u64>,
 
-        /// Max internal retries on retryable chat failures (0..=5; default: GWM_MAX_RETRIES or 3)
+        /// Max internal retries on retryable failures (0..=5; default: GWM_MAX_RETRIES or 5)
         #[arg(long = "max-retries")]
         max_retries: Option<usize>,
 
@@ -168,11 +168,11 @@ pub enum Commands {
         #[arg(long)]
         model: String,
 
-        /// Thinking effort: low, medium, high, or default
+        /// Thinking effort: low, medium, high, default (task), or auto (gemini-auto)
         #[arg(long)]
         effort: Option<String>,
 
-        /// Execution mode: chat, task, auto, or session
+        /// Execution mode: chat (temporary), regular (new persisted chat), task, auto, or session
         #[arg(long)]
         mode: Option<String>,
 
@@ -389,6 +389,9 @@ pub enum RemoteMcpCmd {
         workers: Vec<PathBuf>,
         #[arg(long = "slots")]
         slots: Option<usize>,
+        /// Per-request timeout cap in seconds (1..=7200; default: GWM_TIMEOUT_SEC or 3600)
+        #[arg(long = "timeout-sec")]
+        timeout_sec: Option<u64>,
         /// Auto-shutdown after N minutes of inactivity (0 disables)
         #[arg(long = "idle-timeout", default_value_t = 60)]
         idle_timeout_min: u64,
@@ -591,6 +594,18 @@ pub fn run_sync() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+
+    if matches!(&cli.command, Commands::Gateway { .. } | Commands::Ask { .. } | Commands::Mcp { .. } | Commands::Agents { .. } | Commands::RemoteMcp { sub: RemoteMcpCmd::Start { .. } }) {
+        let merged = load_merged_env(None);
+        for key in CDP_TIMEOUT_ENV_KEYS.iter().copied().chain(std::iter::once("GWM_TIMEOUT_SEC")) {
+            if std::env::var_os(key).is_none() {
+                if let Some(value) = merged.get(key) {
+                    // The process is still single threaded, before any Tokio runtime starts.
+                    unsafe { std::env::set_var(key, value); }
+                }
+            }
+        }
+    }
 
     match cli.command {
         Commands::Gateway {
@@ -1126,6 +1141,7 @@ pub fn run_sync() -> ExitCode {
                 cdp_url,
                 workers,
                 slots,
+                timeout_sec,
                 idle_timeout_min,
                 allow_query_token,
                 stealth_secret,
@@ -1139,6 +1155,13 @@ pub fn run_sync() -> ExitCode {
                 };
                 let master_secret = resolve_token_with_fallback(None)
                     .unwrap_or_else(new_random_master_secret);
+                let max_timeout_sec = match resolve_timeout_from_env(timeout_sec) {
+                    Ok(timeout) => timeout,
+                    Err(e) => {
+                        eprintln!("{}", e.code);
+                        return ExitCode::from(1);
+                    }
+                };
                 let cfg = RemoteMcpConfig {
                     host,
                     port,
@@ -1146,7 +1169,7 @@ pub fn run_sync() -> ExitCode {
                     master_secret,
                     idle_timeout_min,
                     allow_query_token,
-                    max_timeout_sec: 600,
+                    max_timeout_sec,
                 };
                 let rt = tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(2)
@@ -1234,7 +1257,7 @@ async fn run_ask(
         None => {
             if session_id.is_some() {
                 Some("session")
-            } else if model.ends_with("-task") {
+            } else if model.ends_with("-task") || model.ends_with("-regular") {
                 None
             } else {
                 Some("chat")
@@ -1274,12 +1297,16 @@ async fn run_ask(
     let printer = rx.take().map(|mut r| {
         tokio::spawn(async move {
             let mut stdout = std::io::stdout();
+            let mut emitted = false;
             while let Some(ev) = r.recv().await {
                 if let CdpStreamEvent::TextDelta(d) = ev {
-                    let _ = stdout.write_all(d.as_bytes());
-                    let _ = stdout.flush();
+                    if !d.is_empty() {
+                        stdout.write_all(d.as_bytes()).and_then(|_| stdout.flush()).map_err(|_| GwError::bad_request())?;
+                        emitted = true;
+                    }
                 }
             }
+            Ok::<bool, GwError>(emitted)
         })
     });
 
@@ -1297,16 +1324,20 @@ async fn run_ask(
             } => Err(GwError::new(502, CANCELLED)),
         }
     };
-    if let Some(p) = printer {
-        let _ = p.await;
-    }
+    let emitted = match printer {
+        Some(p) => p.await.unwrap_or_else(|_| Err(GwError::bad_request())),
+        None => Ok(false),
+    };
     backend.drain_and_shutdown().await;
 
     let envelope = outcome?;
+    let emitted = emitted?;
     if stream {
         let mut stdout = std::io::stdout().lock();
-        let _ = stdout.write_all(b"\n");
-        let _ = stdout.flush();
+        if !emitted {
+            stdout.write_all(envelope.response.as_bytes()).map_err(|_| GwError::bad_request())?;
+        }
+        stdout.write_all(b"\n").and_then(|_| stdout.flush()).map_err(|_| GwError::bad_request())?;
         return Ok(());
     }
 

@@ -22,7 +22,7 @@ gwm doctor --probe-ui   # verify authenticated=true and live selectors
 Prefer delegating long reviews or independent audits to the bundled **`gwm-worker`** subagent (defined in `agents/gwm-worker.md`) so the primary conversation stays lean:
 
 - **Fast checks / quick summaries**: `gemini-4-hydrogen` (`effort: "low"` or `"high"`, `mode: "chat"`).
-- **Deep architecture / security audits**: `gemini-4-carbon` or `gemini-4-neon` (`effort: "high"`, `mode: "chat"`, `timeout_sec: 300`–`600`).
+- **Deep architecture / security audits**: `gemini-4-carbon` or `gemini-4-neon` (`effort: "high"`, `mode: "chat"`, timeout defaults to `3600` seconds).
 - **Long-running native Gemini Tasks**: `mode: "task"`, `effort: "default"` (persists in Gemini Web history; never auto-retried).
 
 ## 3. Troubleshooting `GW_*` Errors

@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::convert::Infallible;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -33,11 +33,11 @@ use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
-use crate::config::is_loopback_host;
+use crate::config::{default_request_timeout, is_loopback_host, parse_tool_timeout};
 use crate::protocol::{
     check_allowed_fields, parse_strict_json, random_hex_16, random_hex_8, sha256_hex,
     validate_worker_request, GwError, INVALID_REQUEST, MCP_VERSION, MCP_VERSIONS, PROTOCOL_ERROR,
-    REQUEST_BYTES,
+    REQUEST_BYTES, MAX_TIMEOUT,
 };
 use crate::routing::route_model;
 use crate::slots::WorkerBackend;
@@ -218,7 +218,42 @@ struct RemoteState {
     cfg: RemoteMcpConfig,
     revoked: Mutex<HashSet<String>>,
     f2b: Mutex<Fail2BanState>,
-    last_activity: Mutex<Instant>,
+    activity: StdMutex<RemoteActivity>,
+}
+
+struct RemoteActivity {
+    last_activity: Instant,
+    active_calls: usize,
+    shutting_down: bool,
+}
+
+impl RemoteActivity {
+    fn should_shutdown(&mut self, limit: Duration) -> bool {
+        if self.active_calls == 0 && self.last_activity.elapsed() >= limit {
+            self.shutting_down = true;
+        }
+        self.shutting_down
+    }
+}
+
+struct ActiveRemoteCall<'a>(&'a StdMutex<RemoteActivity>);
+
+impl<'a> ActiveRemoteCall<'a> {
+    fn begin(activity: &'a StdMutex<RemoteActivity>) -> Option<Self> {
+        let mut state = activity.lock().unwrap_or_else(|err| err.into_inner());
+        if state.shutting_down { return None; }
+        state.active_calls += 1;
+        state.last_activity = Instant::now();
+        Some(Self(activity))
+    }
+}
+
+impl Drop for ActiveRemoteCall<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        state.active_calls -= 1;
+        state.last_activity = Instant::now();
+    }
 }
 
 fn empty_404() -> Response<RespBody> {
@@ -240,6 +275,7 @@ fn json_resp(status: StatusCode, val: &Value) -> Response<RespBody> {
 
 pub async fn serve_remote_mcp(backend: WorkerBackend, cfg: RemoteMcpConfig) -> Result<(), GwError> {
     if !is_loopback_host(&cfg.host) || cfg.stealth_secret.len() < 32 || cfg.master_secret.len() < 32
+        || !(1..=MAX_TIMEOUT).contains(&cfg.max_timeout_sec)
     {
         return Err(GwError::bad_request());
     }
@@ -284,7 +320,7 @@ pub async fn serve_remote_mcp(backend: WorkerBackend, cfg: RemoteMcpConfig) -> R
         cfg,
         revoked: Mutex::new(HashSet::new()),
         f2b: Mutex::new(Fail2BanState::new()),
-        last_activity: Mutex::new(Instant::now()),
+        activity: StdMutex::new(RemoteActivity { last_activity: Instant::now(), active_calls: 0, shutting_down: false }),
     });
 
     let mut sigterm =
@@ -311,7 +347,7 @@ pub async fn serve_remote_mcp(backend: WorkerBackend, cfg: RemoteMcpConfig) -> R
             }
             _ = idle_tick.tick() => {
                 if let Some(limit) = idle_dur {
-                    if state.last_activity.lock().await.elapsed() >= limit {
+                    if state.activity.lock().unwrap_or_else(|err| err.into_inner()).should_shutdown(limit) {
                         break;
                     }
                 }
@@ -408,7 +444,7 @@ async fn handle_remote_req(
         }
     };
 
-    *state.last_activity.lock().await = Instant::now();
+    state.activity.lock().unwrap_or_else(|err| err.into_inner()).last_activity = Instant::now();
 
     if req.method() != Method::POST {
         return Response::builder()
@@ -500,9 +536,9 @@ async fn handle_remote_req(
                                 "model": {"type": "string"},
                                 "effort": {"type": "string"},
                                 "mode": {"type": "string"},
-                                "timeout_sec": {"type": "integer", "minimum": 1, "maximum": state.cfg.max_timeout_sec}
+                                "timeout_sec": {"type": "integer", "minimum": 1, "maximum": state.cfg.max_timeout_sec, "default": default_request_timeout(state.cfg.max_timeout_sec)}
                             },
-                            "required": ["prompt", "model", "timeout_sec"],
+                            "required": ["prompt", "model"],
                             "additionalProperties": false
                         }
                     }]
@@ -556,12 +592,12 @@ async fn handle_remote_req(
                     &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":INVALID_REQUEST}}),
                 );
             };
-            let budget = args
-                .get("timeout_sec")
-                .and_then(Value::as_u64)
-                .unwrap_or(state.cfg.max_timeout_sec)
-                .min(state.cfg.max_timeout_sec)
-                .max(1);
+            let Ok(budget) = parse_tool_timeout(args.get("timeout_sec"), default_request_timeout(state.cfg.max_timeout_sec), state.cfg.max_timeout_sec) else {
+                return json_resp(StatusCode::OK, &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":INVALID_REQUEST}}));
+            };
+            if ["mode", "effort"].iter().any(|key| args.get(*key).is_some_and(|value| !value.is_string())) {
+                return json_resp(StatusCode::OK, &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":INVALID_REQUEST}}));
+            }
             let mode = args.get("mode").and_then(Value::as_str);
             let effort = args.get("effort").and_then(Value::as_str);
             let Ok(dec) = route_model(raw_model, mode, effort) else {
@@ -582,6 +618,9 @@ async fn handle_remote_req(
                     StatusCode::OK,
                     &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":INVALID_REQUEST}}),
                 );
+            };
+            let Some(_active_call) = ActiveRemoteCall::begin(&state.activity) else {
+                return json_resp(StatusCode::SERVICE_UNAVAILABLE, &json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":crate::protocol::BUSY}}));
             };
             match state
                 .backend
@@ -610,4 +649,29 @@ async fn handle_remote_req(
 
 pub fn new_random_master_secret() -> String {
     format!("{}{}", random_hex_16(), random_hex_16())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_timeout_ignores_running_tools_and_restarts_after_completion() {
+        let activity = StdMutex::new(RemoteActivity { last_activity: Instant::now(), active_calls: 0, shutting_down: false });
+        let call = ActiveRemoteCall::begin(&activity).unwrap();
+        let limit = Duration::from_secs(3600);
+        {
+            let mut state = activity.lock().unwrap();
+            state.last_activity = Instant::now() - limit - Duration::from_secs(1);
+            assert!(!state.should_shutdown(limit));
+        }
+        drop(call);
+        let mut state = activity.lock().unwrap();
+        assert_eq!(state.active_calls, 0);
+        assert!(!state.should_shutdown(limit));
+        state.last_activity = Instant::now() - limit - Duration::from_secs(1);
+        assert!(state.should_shutdown(limit));
+        drop(state);
+        assert!(ActiveRemoteCall::begin(&activity).is_none());
+    }
 }

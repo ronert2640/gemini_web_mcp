@@ -16,6 +16,50 @@ pub const DEFAULT_GATEWAY_PORT: u16 = 8765;
 pub const DEFAULT_SLOTS: usize = 5;
 pub const DEFAULT_TIMEOUT_SEC: u64 = 3600;
 pub const DEFAULT_LOGIN_LEASE_FILE: &str = "/run/gemini-console/approved";
+pub const CDP_TIMEOUT_ENV_KEYS: &[&str] = &[
+    "GWM_FIRST_SIGNAL_TIMEOUT_SEC", "GWM_STALLED_PROGRESS_TIMEOUT_SEC",
+    "GWM_ACK_FIRST_SIGNAL_TIMEOUT_SEC", "GWM_ACK_TURN_TIMEOUT_SEC", "GWM_UI_IDLE_TIMEOUT_SEC",
+    "GWM_STARTUP_TIMEOUT_SEC", "GWM_MODE_SETTLE_TIMEOUT_SEC", "GWM_UPLOAD_TIMEOUT_SEC",
+    "GWM_SEND_TIMEOUT_SEC", "GWM_RECOVERY_RESERVE_SEC", "GWM_RECOVERY_PROBE_TIMEOUT_SEC",
+    "GWM_RETRY_MIN_REMAINING_SEC", "GWM_MAX_RETRIES",
+];
+
+/// The default request budget can be lower than a server's configured maximum.
+pub fn default_request_timeout(max_timeout: u64) -> u64 {
+    DEFAULT_TIMEOUT_SEC.min(max_timeout)
+}
+
+/// Accept an omitted timeout, but reject malformed or out-of-range explicit values.
+pub fn parse_tool_timeout(value: Option<&serde_json::Value>, default: u64, max_timeout: u64) -> Result<u64, GwError> {
+    let timeout = match value {
+        None => default,
+        Some(value) => value.as_u64().ok_or_else(GwError::bad_request)?,
+    };
+    if !(1..=max_timeout.min(MAX_TIMEOUT)).contains(&timeout) {
+        return Err(GwError::bad_request());
+    }
+    Ok(timeout)
+}
+
+#[cfg(test)]
+mod timeout_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn default_timeout_never_overrides_the_cap_or_an_explicit_budget() {
+        for cap in 1..=MAX_TIMEOUT {
+            let default = default_request_timeout(cap);
+            assert_eq!(default, 3600.min(cap));
+            assert_eq!(parse_tool_timeout(None, default, cap).unwrap(), default);
+            assert_eq!(parse_tool_timeout(Some(&json!(cap)), default, cap).unwrap(), cap);
+            assert!(parse_tool_timeout(Some(&json!(cap + 1)), default, cap).is_err());
+        }
+        for invalid in [json!(0), json!(-1), json!("3600"), json!(null), json!(1.5)] {
+            assert!(parse_tool_timeout(Some(&invalid), 3600, MAX_TIMEOUT).is_err());
+        }
+    }
+}
 
 const SHELL_META: &[u8] = b";|&$`()<>\\\"'{}";
 

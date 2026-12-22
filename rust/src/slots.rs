@@ -17,7 +17,7 @@ use tokio::net::unix::pipe;
 use tokio::sync::{mpsc, Mutex, Notify, Semaphore};
 
 use crate::cdp::{
-    default_upload_threshold_u16, emit_diag, execute_cdp_request, probe_cdp_version,
+    configured_timeout_override_sec, default_upload_threshold_u16, emit_diag, execute_cdp_request_with_budget, probe_cdp_version,
     CdpRunOptions, CdpStreamEvent, RateLimitHook, WarmTabPool,
 };
 use crate::config::{
@@ -1465,8 +1465,6 @@ impl LocalCdpPool {
         if remaining.is_zero() {
             return Err(GwError::timeout());
         }
-        let mut bounded_req = req.clone();
-        bounded_req.timeout_sec = remaining.as_secs().max(1);
         let rate_limit_recorded = Arc::new(AtomicBool::new(false));
         let mut opts =
             CdpRunOptions::default_for(self.cdp_url.clone(), lease.slot, self.selectors.clone());
@@ -1476,11 +1474,12 @@ impl LocalCdpPool {
         opts.rpm_window = (self.max_rpm > 0).then(|| (self.rpm_window.clone(), self.max_rpm));
         opts.on_rate_limit = self.build_rate_limit_hook(lease.slot, rate_limit_recorded.clone());
 
-        let res = Box::pin(execute_cdp_request(
-            &bounded_req,
+        let res = Box::pin(execute_cdp_request_with_budget(
+            req,
             &opts,
             self.warm_pool.as_ref(),
             stream_tx,
+            remaining,
         ))
         .await;
         match &res {
@@ -1678,7 +1677,16 @@ impl WorkerBackend {
         match self {
             Self::LocalCdp(pool) => Box::pin(pool.run_call(req, timeout, stream_tx)).await,
             Self::ExternalWorkers(pool) => {
-                let env = run_worker_call(pool, req, timeout).await?;
+                // Send the watchdog policy in the validated request; SSH worker launchers
+                // intentionally scrub their environment.
+                let mut request = req.clone();
+                if request.first_signal_timeout_sec.is_none() {
+                    request.first_signal_timeout_sec = configured_timeout_override_sec("GWM_FIRST_SIGNAL_TIMEOUT_SEC", true);
+                }
+                if request.stalled_progress_timeout_sec.is_none() {
+                    request.stalled_progress_timeout_sec = configured_timeout_override_sec("GWM_STALLED_PROGRESS_TIMEOUT_SEC", true);
+                }
+                let env = run_worker_call(pool, &request, timeout).await?;
                 if let Some(tx) = stream_tx {
                     let _ = tx.send(CdpStreamEvent::Complete(env.clone()));
                 }

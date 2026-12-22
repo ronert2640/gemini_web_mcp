@@ -18,10 +18,10 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, Mutex};
 use tokio::task::AbortHandle;
 
-use crate::config::{ensure_private_dir, write_private_file};
+use crate::config::{default_request_timeout, ensure_private_dir, parse_tool_timeout, write_private_file, DEFAULT_TIMEOUT_SEC};
 use crate::protocol::{
     check_allowed_fields, is_valid_json_object, parse_strict_json, random_hex_16, sha256_hex,
-    valid_rpc_id, validate_worker_request, GwError, BUSY, INVALID_REQUEST, INVALID_RESPONSE, LIMIT,
+    valid_rpc_id, validate_worker_request, GwError, BUSY, EFFORTS, INVALID_REQUEST, INVALID_RESPONSE, LIMIT,
     MAX_TIMEOUT, MCP_VERSION, MCP_VERSIONS, MODELS, PROMPT_BYTES, PROTOCOL_ERROR,
     TASK_REMOTE_UNKNOWN, TIMEOUT, WORKER_FAILED,
 };
@@ -37,6 +37,37 @@ fn unix_now_f64() -> f64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64()
+}
+
+#[cfg(test)]
+mod deadline_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[tokio::test]
+    async fn an_expired_queued_job_never_invokes_the_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o700)).unwrap();
+        let worker = dir.path().join("worker");
+        fs::write(&worker, b"#!/bin/sh\nprintf 1 > \"${0%/*}/started\"\nexit 1\n").unwrap();
+        fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+        let jobs = DurableJobs::new(dir.path().to_owned(), WorkerBackend::ExternalWorkers(crate::slots::SlotPool::new(vec![worker], None).unwrap())).unwrap();
+        let id = "a".repeat(32);
+        let now = unix_now_f64();
+        {
+            let _lock = jobs.lock_store().unwrap();
+            let mut records = BTreeMap::new();
+            records.insert(id.clone(), DurableJob { id: id.clone(), request_key: "b".repeat(32), digest: "c".repeat(64), state: "queued".into(), deadline: now - 1.0, updated: now, owner_pid: Some(std::process::id()), result: None, error: None });
+            jobs.save_jobs_locked(&records).unwrap();
+        }
+        let req = validate_worker_request("expired fixture".into(), "gemini-4-carbon", "high", "chat", 3600, false).unwrap();
+        jobs.run_background(id.clone(), req, false, false).await;
+        let _lock = jobs.lock_store().unwrap();
+        let records = jobs.load_jobs_locked().unwrap();
+        assert_eq!(records[&id].state, "failed");
+        assert_eq!(records[&id].error.as_deref(), Some(TIMEOUT));
+        assert!(!dir.path().join("started").exists());
+    }
 }
 
 fn is_hex32(s: &str) -> bool {
@@ -158,6 +189,10 @@ impl DurableJobs {
     pub fn tools_schema(&self) -> Vec<Value> {
         let base_props = gemini_ask_schema_props(MAX_TIMEOUT);
         let mut start_props = base_props.as_object().cloned().unwrap_or_default();
+        start_props.remove("session_id");
+        start_props.remove("include_thoughts");
+        start_props["mode"]["enum"] = json!(["chat", "regular", "task", "auto"]);
+        start_props["mode"]["description"] = json!("Regular creates a saved conversation. Native tasks may persist in Gemini. Auto uses task only when prompt starts with [task] + whitespace.");
         start_props.insert(
             "request_key".into(),
             json!({"type": "string", "pattern": "^[0-9a-f]{32}$"}),
@@ -181,7 +216,7 @@ impl DurableJobs {
                 "start",
                 "Start an independent chat or native task. Optional request_key deduplicates retries. Results persist locally.",
                 Value::Object(start_props),
-                &["prompt", "model", "effort", "timeout_sec"],
+                &["prompt", "model", "effort"],
             ),
             make_tool(
                 "status",
@@ -312,12 +347,12 @@ impl DurableJobs {
                 .get("model")
                 .and_then(Value::as_str)
                 .ok_or_else(GwError::bad_request)?;
+            if ["mode", "effort"].iter().any(|key| m.get(*key).is_some_and(|value| !value.is_string())) {
+                return Err(GwError::bad_request());
+            }
             let raw_effort = m.get("effort").and_then(Value::as_str);
             let raw_mode = m.get("mode").and_then(Value::as_str).unwrap_or("chat");
-            let timeout_sec = m
-                .get("timeout_sec")
-                .and_then(Value::as_u64)
-                .ok_or_else(GwError::bad_request)?;
+            let timeout_sec = parse_tool_timeout(m.get("timeout_sec"), DEFAULT_TIMEOUT_SEC, MAX_TIMEOUT)?;
             let expect_json = m
                 .get("expect_json_object")
                 .and_then(Value::as_bool)
@@ -389,15 +424,13 @@ impl DurableJobs {
 
             let this = self.clone();
             let tid_c = task_id.clone();
-            let is_native = decision.mode == "task";
+            let is_native = matches!(decision.mode, "task" | "regular");
+            let mut active_handles = self.active_handles.lock().await;
             let handle = tokio::spawn(async move {
                 this.run_background(tid_c, worker_req, strict_json, is_native)
                     .await;
             });
-            self.active_handles
-                .lock()
-                .await
-                .insert(task_id.clone(), handle.abort_handle());
+            active_handles.insert(task_id.clone(), handle.abort_handle());
             return Ok(json!({"task_id": task_id, "state": "queued"}));
         }
 
@@ -494,28 +527,31 @@ impl DurableJobs {
         };
 
         if !should_run {
+            self.active_handles.lock().await.remove(&task_id);
             self.finalize_cancel(&task_id, false);
             return;
         }
 
-        let exec_fut = self
-            .backend
-            .execute(&req, Duration::from_secs_f64(remaining_secs.max(0.1)), None);
-        tokio::pin!(exec_fut);
+        let outcome = if remaining_secs <= 0.0 {
+            Some(Err(GwError::timeout()))
+        } else {
+            let exec_fut = self.backend.execute(&req, Duration::from_secs_f64(remaining_secs), None);
+            tokio::pin!(exec_fut);
 
-        let mut poll = tokio::time::interval(Duration::from_millis(200));
-        let outcome = loop {
-            tokio::select! {
-                res = &mut exec_fut => break Some(res),
-                _ = poll.tick() => {
-                    if let Ok(_lock) = self.lock_store() {
-                        if let Ok(jobs) = self.load_jobs_locked() {
-                            let still_active = jobs
-                                .get(&task_id)
-                                .map(|j| matches!(j.state.as_str(), "queued" | "running"))
-                                .unwrap_or(false);
-                            if !still_active {
-                                break None;
+            let mut poll = tokio::time::interval(Duration::from_millis(200));
+            loop {
+                tokio::select! {
+                    res = &mut exec_fut => break Some(res),
+                    _ = poll.tick() => {
+                        if let Ok(_lock) = self.lock_store() {
+                            if let Ok(jobs) = self.load_jobs_locked() {
+                                let still_active = jobs
+                                    .get(&task_id)
+                                    .map(|j| matches!(j.state.as_str(), "queued" | "running"))
+                                    .unwrap_or(false);
+                                if !still_active {
+                                    break None;
+                                }
                             }
                         }
                     }
@@ -659,7 +695,7 @@ impl MultiAgents {
                             }
                         }
                     },
-                    "timeout_sec": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT}
+                    "timeout_sec": {"type": "integer", "minimum": 1, "maximum": MAX_TIMEOUT, "default": DEFAULT_TIMEOUT_SEC}
                 }
             }
         })
@@ -736,13 +772,7 @@ impl MultiAgents {
             .and_then(Value::as_array)
             .filter(|a| !a.is_empty() && a.len() <= self.backend.worker_count())
             .ok_or_else(GwError::bad_request)?;
-        let timeout_sec = obj
-            .get("timeout_sec")
-            .and_then(Value::as_u64)
-            .unwrap_or(MAX_TIMEOUT);
-        if !(1..=MAX_TIMEOUT).contains(&timeout_sec) {
-            return Err(GwError::bad_request());
-        }
+        let timeout_sec = parse_tool_timeout(obj.get("timeout_sec"), DEFAULT_TIMEOUT_SEC, MAX_TIMEOUT)?;
 
         let mut seen_roles = HashSet::new();
         let mut validated_tasks = Vec::with_capacity(tasks.len());
@@ -958,16 +988,16 @@ fn gemini_ask_schema_props(max_timeout: u64) -> Value {
         "model": {"type": "string", "enum": MODELS},
         "effort": {
             "type": "string",
-            "enum": ["low", "medium", "high", "default"],
-            "description": "Use default only to opt in to a native task with no thinking selector."
+            "enum": EFFORTS,
+            "description": "Use default for native tasks and auto for gemini-auto, where the website selects the model and thinking level."
         },
         "mode": {
             "type": "string",
-            "enum": ["chat", "task", "auto", "session"],
+            "enum": ["chat", "regular", "task", "auto", "session"],
             "default": "chat",
-            "description": "Native tasks may persist in Gemini. Auto uses task only when prompt starts with [task] + whitespace."
+            "description": "Regular creates a saved conversation. Session resumes one using session_id. Native tasks may persist in Gemini. Auto uses task only when prompt starts with [task] + whitespace."
         },
-        "timeout_sec": {"type": "integer", "minimum": 1, "maximum": max_timeout},
+        "timeout_sec": {"type": "integer", "minimum": 1, "maximum": max_timeout, "default": default_request_timeout(max_timeout)},
         "expect_json_object": {"type": "boolean", "default": false},
         "include_thoughts": {"type": "boolean", "default": false},
         "session_id": {"type": "string"}
@@ -977,11 +1007,11 @@ fn gemini_ask_schema_props(max_timeout: u64) -> Value {
 fn gemini_ask_tool_schema() -> Value {
     json!({
         "name": "gemini_ask",
-        "description": "Ask Gemini in a temporary chat, opt-in native task, or session and return the visible response.",
+        "description": "Ask Gemini in a temporary chat, explicitly create a saved regular conversation, resume a session, or use an opt-in native task and return the visible response.",
         "inputSchema": {
             "type": "object",
             "properties": gemini_ask_schema_props(MAX_TIMEOUT),
-            "required": ["prompt", "model", "effort", "timeout_sec"],
+            "required": ["prompt", "model", "effort"],
             "additionalProperties": false
         }
     })
@@ -1263,16 +1293,30 @@ pub async fn run_mcp_stdio(
                     send_err(&reply_tx, id, -32602, INVALID_REQUEST).await;
                     continue;
                 }
-                let (Some(prompt), Some(raw_model), Some(budget)) = (
+                let (Some(prompt), Some(raw_model), Ok(budget)) = (
                     aobj.get("prompt").and_then(Value::as_str),
                     aobj.get("model").and_then(Value::as_str),
-                    aobj.get("timeout_sec").and_then(Value::as_u64),
+                    parse_tool_timeout(aobj.get("timeout_sec"), DEFAULT_TIMEOUT_SEC, MAX_TIMEOUT),
                 ) else {
                     send_err(&reply_tx, id, -32602, INVALID_REQUEST).await;
                     continue;
                 };
-                let raw_effort = aobj.get("effort").and_then(Value::as_str);
-                let raw_mode = aobj.get("mode").and_then(Value::as_str).unwrap_or("chat");
+                let raw_effort = match aobj.get("effort") {
+                    None => None,
+                    Some(Value::String(s)) => Some(s.as_str()),
+                    Some(_) => {
+                        send_err(&reply_tx, id, -32602, INVALID_REQUEST).await;
+                        continue;
+                    }
+                };
+                let raw_mode = match aobj.get("mode") {
+                    None => "chat",
+                    Some(Value::String(s)) => s.as_str(),
+                    Some(_) => {
+                        send_err(&reply_tx, id, -32602, INVALID_REQUEST).await;
+                        continue;
+                    }
+                };
                 let expect_json = aobj
                     .get("expect_json_object")
                     .and_then(Value::as_bool)
@@ -1281,10 +1325,20 @@ pub async fn run_mcp_stdio(
                     .get("include_thoughts")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let session_id = aobj
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .map(String::from);
+                let session_id = match aobj.get("session_id") {
+                    None => None,
+                    Some(Value::String(s)) => match crate::cdp::normalize_session_path(s) {
+                        Ok(p) => Some(p),
+                        Err(_) => {
+                            send_err(&reply_tx, id, -32602, INVALID_REQUEST).await;
+                            continue;
+                        }
+                    },
+                    Some(_) => {
+                        send_err(&reply_tx, id, -32602, INVALID_REQUEST).await;
+                        continue;
+                    }
+                };
 
                 let eff_mode = if raw_mode == "auto" {
                     let is_auto_task = prompt.starts_with("[task]")
@@ -1302,6 +1356,10 @@ pub async fn run_mcp_stdio(
                     send_err(&reply_tx, id, -32602, INVALID_REQUEST).await;
                     continue;
                 };
+                if (dec.mode == "session") != session_id.is_some() {
+                    send_err(&reply_tx, id, -32602, INVALID_REQUEST).await;
+                    continue;
+                }
                 let Ok(mut req) = validate_worker_request(
                     prompt.to_string(),
                     &dec.model,
@@ -1316,15 +1374,7 @@ pub async fn run_mcp_stdio(
                 if include_thoughts {
                     req.include_thoughts = Some(true);
                 }
-                if let Some(sid) = session_id {
-                    match crate::cdp::normalize_session_path(&sid) {
-                        Ok(p) => req.session_id = Some(p),
-                        Err(_) => {
-                            send_err(&reply_tx, id, -32602, INVALID_REQUEST).await;
-                            continue;
-                        }
-                    }
-                }
+                req.session_id = session_id;
 
                 let mut guard = active.lock().await;
                 if guard.len() >= capacity {

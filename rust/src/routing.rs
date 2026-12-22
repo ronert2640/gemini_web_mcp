@@ -1,6 +1,6 @@
-//! AGY-safe model routing (`-task`, `-chat`, `-chat-high`, `-chat-med`, `-chat-low`, `-high`).
+//! AGY-safe model routing (`-task`, `-chat`, `-chat-high`, `-chat-med`, `-chat-low`, `-high`, `-regular`).
 
-use crate::protocol::{GwError, MODELS};
+use crate::protocol::{GwError, AUTO_EFFORT, AUTO_MODEL, MODELS};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteDecision {
@@ -19,6 +19,7 @@ pub struct RouteDecision {
 /// - Explicit `effort="default"` with `mode=None` selects `mode="task"`; explicit `low`/`medium`/`high`
 ///   with `mode=None` selects `mode="chat"`.
 /// - Explicit suffixes:
+///   - `-regular` -> `mode="regular"`, with manual or per-model default effort.
 ///   - `-task` -> `mode="task", effort="default"`
 ///   - `-chat-high` -> `mode="chat", effort="high"`
 ///   - `-chat-med` -> `mode="chat", effort="medium"`
@@ -26,14 +27,28 @@ pub struct RouteDecision {
 ///   - `-chat` -> `mode="chat", effort="high"` (AGY alias for `-high`; rejects conflicting explicit `low`/`medium`/`default`)
 ///   - `-high` -> `mode="chat", effort="high"` (legacy alias)
 /// - Any conflicting suffix + explicit mode/effort is rejected with `400 GW_INVALID_REQUEST`.
+/// - `gemini-auto` explicitly selects the web UI's Auto option in Temporary Chat; its effort is `auto`.
+/// - Explicit `mode="regular"` starts a persisted ordinary chat with a fixed model and manual effort.
 /// - Invariant: `(mode == "task") == (effort == "default")`.
 pub fn route_model(
     raw_model: &str,
     explicit_mode: Option<&str>,
     explicit_effort: Option<&str>,
 ) -> Result<RouteDecision, GwError> {
+    if raw_model == AUTO_MODEL {
+        if !matches!(explicit_mode, None | Some("chat"))
+            || !matches!(explicit_effort, None | Some(AUTO_EFFORT))
+        {
+            return Err(GwError::bad_request());
+        }
+        return Ok(RouteDecision {
+            model: AUTO_MODEL.into(),
+            mode: "chat",
+            effort: AUTO_EFFORT,
+        });
+    }
     if let Some(m) = explicit_mode {
-        if !matches!(m, "chat" | "task" | "session") {
+        if !matches!(m, "chat" | "task" | "regular" | "session") {
             return Err(GwError::bad_request());
         }
     }
@@ -47,6 +62,7 @@ pub fn route_model(
     let mut mode: Option<&'static str> = match explicit_mode {
         Some("chat") => Some("chat"),
         Some("task") => Some("task"),
+        Some("regular") => Some("regular"),
         Some("session") => Some("session"),
         None => None,
         _ => return Err(GwError::bad_request()),
@@ -60,44 +76,50 @@ pub fn route_model(
         _ => return Err(GwError::bad_request()),
     };
 
-    // Match longest suffixes first (rejecting explicit mode="session" on suffixed models).
-    if let Some(stripped) = base.strip_suffix("-chat-high") {
-        if matches!(mode, Some("task" | "session")) || matches!(effort, Some(e) if e != "high") {
+    // Match explicit route suffixes; saved chat aliases let model-only clients opt into history.
+    if let Some(stripped) = base.strip_suffix("-regular") {
+        if matches!(mode, Some("task" | "chat" | "session")) || effort == Some("default") {
+            return Err(GwError::bad_request());
+        }
+        base = stripped;
+        mode = Some("regular");
+    } else if let Some(stripped) = base.strip_suffix("-chat-high") {
+        if matches!(mode, Some("task" | "regular" | "session")) || matches!(effort, Some(e) if e != "high") {
             return Err(GwError::bad_request());
         }
         base = stripped;
         mode = Some("chat");
         effort = Some("high");
     } else if let Some(stripped) = base.strip_suffix("-chat-med") {
-        if matches!(mode, Some("task" | "session")) || matches!(effort, Some(e) if e != "medium") {
+        if matches!(mode, Some("task" | "regular" | "session")) || matches!(effort, Some(e) if e != "medium") {
             return Err(GwError::bad_request());
         }
         base = stripped;
         mode = Some("chat");
         effort = Some("medium");
     } else if let Some(stripped) = base.strip_suffix("-chat-low") {
-        if matches!(mode, Some("task" | "session")) || matches!(effort, Some(e) if e != "low") {
+        if matches!(mode, Some("task" | "regular" | "session")) || matches!(effort, Some(e) if e != "low") {
             return Err(GwError::bad_request());
         }
         base = stripped;
         mode = Some("chat");
         effort = Some("low");
     } else if let Some(stripped) = base.strip_suffix("-task") {
-        if matches!(mode, Some("chat" | "session")) || matches!(effort, Some(e) if e != "default") {
+        if matches!(mode, Some("chat" | "regular" | "session")) || matches!(effort, Some(e) if e != "default") {
             return Err(GwError::bad_request());
         }
         base = stripped;
         mode = Some("task");
         effort = Some("default");
     } else if let Some(stripped) = base.strip_suffix("-chat") {
-        if matches!(mode, Some("task" | "session")) || matches!(effort, Some(e) if e != "high") {
+        if matches!(mode, Some("task" | "regular" | "session")) || matches!(effort, Some(e) if e != "high") {
             return Err(GwError::bad_request());
         }
         base = stripped;
         mode = Some("chat");
         effort = Some("high");
     } else if let Some(stripped) = base.strip_suffix("-high") {
-        if matches!(mode, Some("task" | "session")) || matches!(effort, Some(e) if e != "high") {
+        if matches!(mode, Some("task" | "regular" | "session")) || matches!(effort, Some(e) if e != "high") {
             return Err(GwError::bad_request());
         }
         base = stripped;
@@ -105,7 +127,7 @@ pub fn route_model(
         effort = Some("high");
     }
 
-    if !MODELS.contains(&base) {
+    if !MODELS.contains(&base) || base == AUTO_MODEL {
         return Err(GwError::bad_request());
     }
 
@@ -153,11 +175,7 @@ pub fn route_model(
     })
 }
 
-/// Advertised base model list for `GET /v1/models` (3 clean models; explicit suffixes remain accepted).
+/// Advertised base model list for `GET /v1/models`.
 pub fn advertised_models() -> Vec<String> {
-    vec![
-        "gemini-4-carbon".into(),
-        "gemini-4-neon".into(),
-        "gemini-4-hydrogen".into(),
-    ]
+    MODELS.iter().map(|model| (*model).into()).collect()
 }

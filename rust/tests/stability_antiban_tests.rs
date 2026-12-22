@@ -893,14 +893,14 @@ async fn test_7_slot_cancel_during_rpm_wait_releases_flock_raii() {
 }
 
 #[tokio::test]
-async fn test_8_deep_thinking_900s_defaults_zero_disable_and_no_sentinel_discard() {
+async fn test_8_deep_thinking_3600s_defaults_zero_disable_and_no_sentinel_discard() {
     use gwm::cdp::{execute_cdp_request, JSON_SUFFIX_SENTINEL};
     use gwm::config::DEFAULT_TIMEOUT_SEC;
 
     assert_eq!(DEFAULT_TIMEOUT_SEC, 3600, "default total timeout must cover multi-attempt deep thinking");
     let def = CdpRunOptions::default_for("http://127.0.0.1:29229".into(), 1, load_selectors(None).unwrap());
-    assert_eq!(def.first_signal_timeout_ms, 900_000);
-    assert_eq!(def.stalled_progress_timeout_ms, 900_000);
+    assert_eq!(def.first_signal_timeout_ms, 3_600_000);
+    assert_eq!(def.stalled_progress_timeout_ms, 3_600_000);
     assert_eq!(def.upload_timeout_ms, 60_000);
     assert_eq!(def.max_retries, 5);
     assert_eq!(gwm::cdp::MAX_RETRIES, 8);

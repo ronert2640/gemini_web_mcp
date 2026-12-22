@@ -10,9 +10,11 @@ use sha2::{Digest, Sha256};
 /// Absolute safety invariant: this gateway never executes live trading orders or tool calls.
 pub const EXECUTABLE: bool = false;
 
-pub const MODELS: [&str; 3] = ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"];
-pub const EFFORTS: [&str; 4] = ["low", "medium", "high", "default"];
-pub const MODES: [&str; 4] = ["chat", "task", "auto", "session"];
+pub const AUTO_MODEL: &str = "gemini-auto";
+pub const AUTO_EFFORT: &str = "auto";
+pub const MODELS: [&str; 4] = ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", AUTO_MODEL];
+pub const EFFORTS: [&str; 5] = ["low", "medium", "high", "default", AUTO_EFFORT];
+pub const MODES: [&str; 5] = ["chat", "task", "auto", "regular", "session"];
 
 pub const MAX_TIMEOUT: u64 = 7200;
 pub const MAX_WORKERS: usize = 12;
@@ -291,6 +293,9 @@ pub fn validate_worker_request(
     {
         return Err(GwError::bad_request());
     }
+    if (model == AUTO_MODEL) != (effort == AUTO_EFFORT) || (model == AUTO_MODEL && mode != "chat") {
+        return Err(GwError::bad_request());
+    }
 
     let is_auto_task = mode == "auto"
         && prompt.starts_with("[task]")
@@ -303,11 +308,11 @@ pub fn validate_worker_request(
 
     let resolved_mode = if mode == "task" || is_auto_task {
         Some("task".to_string())
-    } else if mode == "session" {
+    } else if matches!(mode, "session" | "regular") {
         if effort == "default" {
             return Err(GwError::bad_request());
         }
-        Some("session".to_string())
+        Some(mode.to_string())
     } else if effort != "default" {
         None
     } else {
@@ -356,11 +361,21 @@ pub fn validate_envelope(value: Value, req: &WorkerRequest) -> Result<WorkerEnve
         Some(Value::String(s)) => Some(s.clone()),
         _ => return Err(GwError::bad_gateway(INVALID_RESPONSE)),
     };
-    let session_id = match obj.get("session_id") {
+    let mut session_id = match obj.get("session_id") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) => Some(s.clone()),
         _ => return Err(GwError::bad_gateway(INVALID_RESPONSE)),
     };
+    if matches!(req.mode.as_deref(), Some("regular" | "session")) {
+        let supplied = session_id.as_deref().ok_or_else(|| GwError::bad_gateway(INVALID_RESPONSE))?;
+        let canonical = crate::cdp::normalize_session_path(supplied)
+            .map_err(|_| GwError::bad_gateway(INVALID_RESPONSE))?;
+        if req.mode.as_deref() == Some("session")
+            && req.session_id.as_deref() != Some(canonical.as_str()) {
+            return Err(GwError::bad_gateway(INVALID_RESPONSE));
+        }
+        session_id = Some(canonical);
+    }
 
     match (status, model, effort, response, usage) {
         (Some("SUCCESS"), Some(m), Some(e), Some(resp), Some(Value::Null))

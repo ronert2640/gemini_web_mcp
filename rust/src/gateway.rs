@@ -24,6 +24,7 @@ use tokio::sync::{mpsc, watch, Notify, Semaphore};
 use tokio::task::JoinSet;
 
 use crate::cdp::CdpStreamEvent;
+use crate::config::{default_request_timeout, parse_tool_timeout};
 use crate::dedup::TaskDedupGuard;
 use crate::framing::{frame_messages_with_identity, FramedPrompt, Message};
 use crate::prompt_ref::{
@@ -31,7 +32,7 @@ use crate::prompt_ref::{
 };
 use crate::protocol::{
     check_allowed_fields, parse_strict_json, valid_maybe_text, valid_rpc_id, validate_token,
-    validate_worker_request, GwError, WorkerEnvelope, WorkerRequest, EXECUTABLE, INVALID_REQUEST,
+    validate_worker_request, GwError, WorkerEnvelope, WorkerRequest, EFFORTS, EXECUTABLE, INVALID_REQUEST, MODELS,
     LIMIT, MAX_TIMEOUT, MCP_VERSION, MCP_VERSIONS, PROMPT_BYTES, PROTOCOL_ERROR, REQUEST_BYTES,
     WORKER_FAILED,
 };
@@ -511,10 +512,10 @@ async fn read_body_bounded(body: Incoming, limit: usize, hint: usize) -> Result<
         .map_err(|_| GwError::timeout())?
 }
 
-fn parse_header_timeout(req: &Request<Incoming>, max_timeout: u64) -> Result<u64, GwError> {
+fn parse_header_timeout(req: &Request<Incoming>, max_timeout: u64) -> Result<Option<u64>, GwError> {
     let vals: Vec<_> = req.headers().get_all("x-gw-timeout-sec").iter().collect();
     if vals.is_empty() {
-        return Ok(max_timeout);
+        return Ok(None);
     }
     if vals.len() != 1 {
         return Err(GwError::bad_request());
@@ -524,7 +525,7 @@ fn parse_header_timeout(req: &Request<Incoming>, max_timeout: u64) -> Result<u64
     if parsed == 0 {
         return Err(GwError::bad_request());
     }
-    Ok(parsed.min(max_timeout))
+    Ok(Some(parsed.min(max_timeout)))
 }
 
 fn parse_header_single_trimmed<'a>(
@@ -720,10 +721,12 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Res
         return error_response(&GwError::bad_request());
     }
 
-    let req_timeout_sec = match parse_header_timeout(&req, state.timeout_sec) {
+    let header_timeout = match parse_header_timeout(&req, state.timeout_sec) {
         Ok(v) => v,
         Err(e) => return error_response(&e),
     };
+    let req_timeout_sec = header_timeout.unwrap_or_else(|| default_request_timeout(state.timeout_sec));
+    let mcp_timeout_cap = header_timeout.unwrap_or(state.timeout_sec);
     let expect_json = match parse_header_expect_json(&req) {
         Ok(v) => v,
         Err(e) => return error_response(&e),
@@ -797,7 +800,7 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Res
     drop(raw_body);
 
     match endpoint {
-        ParsedEndpoint::Mcp => handle_mcp(state, parsed_json, req_timeout_sec, overrides, permit).await,
+        ParsedEndpoint::Mcp => handle_mcp(state, parsed_json, req_timeout_sec, mcp_timeout_cap, overrides, permit).await,
         ParsedEndpoint::Inference {
             route,
             profile,
@@ -1550,7 +1553,7 @@ async fn handle_inference(
             && !expect_json
             && !verified_stream
             && !parse_tools_output
-            && decision.mode != "task";
+            && !matches!(decision.mode, "task" | "regular");
         return stream_inference(
             state,
             route,
@@ -1836,6 +1839,7 @@ fn stream_inference(
 async fn handle_mcp(
     state: Arc<GatewayState>,
     body: Value,
+    default_timeout: u64,
     server_timeout: u64,
     overrides: RequestOverrides,
     permit: tokio::sync::OwnedSemaphorePermit,
@@ -1919,21 +1923,22 @@ async fn handle_mcp(
                 json!({
                     "tools": [{
                         "name": "gemini_ask",
-                        "description": "Default HTTP tasks may persist in Gemini history. Use mode=chat for a temporary conversation.",
+                        "description": "Ask Gemini in a temporary chat, explicitly create a regular conversation saved in history, resume a session, or run a native task.",
                         "inputSchema": {
                             "type": "object",
                             "properties": {
                                 "prompt": {"type": "string", "minLength": 1, "maxLength": PROMPT_BYTES},
-                                "model": {"type": "string", "enum": ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]},
-                                "effort": {"type": "string", "enum": ["low", "medium", "high", "default"],
-                                           "description": "Tasks use default. Explicit low, medium or high selects temporary chat when mode is omitted."},
-                                "mode": {"type": "string", "enum": ["chat", "task", "auto"], "default": "task",
-                                         "description": "Native tasks may persist in Gemini. Auto uses task only when the prompt starts with [task] followed by whitespace and text."},
-                                "timeout_sec": {"type": "integer", "minimum": 1, "maximum": server_timeout},
+                                "model": {"type": "string", "enum": MODELS},
+                                "effort": {"type": "string", "enum": EFFORTS,
+                                           "description": "Tasks use default. For gemini-auto use auto (or omit effort); the website selects the underlying model and thinking level."},
+                                "mode": {"type": "string", "enum": ["chat", "regular", "session", "task", "auto"],
+                                         "description": "Use chat for temporary conversation, regular to create a saved conversation, or session with session_id to resume one. Fixed models follow the configured default when mode is omitted. Auto mode uses task only when the prompt starts with [task] followed by whitespace and text."},
+                                "session_id": {"type": "string", "description": "Existing conversation path for mode=session."},
+                                "timeout_sec": {"type": "integer", "minimum": 1, "maximum": server_timeout, "default": default_timeout},
                                 "expect_json_object": {"type": "boolean",
                                                        "description": "Require a single JSON object reply and retry malformed chat replies."}
                             },
-                            "required": ["prompt", "model", "timeout_sec"],
+                            "required": ["prompt", "model"],
                             "additionalProperties": false
                         }
                     }]
@@ -1952,7 +1957,7 @@ async fn handle_mcp(
             };
             if check_allowed_fields(
                 args,
-                &["prompt", "model", "effort", "mode", "timeout_sec", "expect_json_object"],
+                &["prompt", "model", "effort", "mode", "session_id", "timeout_sec", "expect_json_object"],
             )
             .is_err()
             {
@@ -1964,15 +1969,12 @@ async fn handle_mcp(
             let Some(raw_model) = args.get("model").and_then(Value::as_str) else {
                 return rpc_error(id, -32602, INVALID_REQUEST);
             };
-            let Some(budget) = args.get("timeout_sec").and_then(Value::as_u64) else {
-                return rpc_error(id, -32602, INVALID_REQUEST);
-            };
-            if budget == 0 {
-                return rpc_error(id, -32602, INVALID_REQUEST);
-            }
-            if budget > server_timeout {
+            if args.get("timeout_sec").and_then(Value::as_u64).is_some_and(|n| n > server_timeout) {
                 return error_response(&GwError::bad_request());
             }
+            let Ok(budget) = parse_tool_timeout(args.get("timeout_sec"), default_timeout, server_timeout) else {
+                return rpc_error(id, -32602, INVALID_REQUEST);
+            };
             let raw_mode = match args.get("mode") {
                 None => None,
                 Some(Value::String(s)) => Some(s.as_str()),
@@ -1986,6 +1988,14 @@ async fn handle_mcp(
             let mcp_expect_json = match args.get("expect_json_object") {
                 None => None,
                 Some(Value::Bool(b)) => Some(*b),
+                Some(_) => return rpc_error(id, -32602, INVALID_REQUEST),
+            };
+            let normalized_session_id = match args.get("session_id") {
+                None => None,
+                Some(Value::String(s)) => match crate::cdp::normalize_session_path(s) {
+                    Ok(p) => Some(p),
+                    Err(_) => return rpc_error(id, -32602, INVALID_REQUEST),
+                },
                 Some(_) => return rpc_error(id, -32602, INVALID_REQUEST),
             };
             let expect_json_opt = mcp_expect_json.or(overrides.expect_json_object);
@@ -2008,6 +2018,9 @@ async fn handle_mcp(
                 Ok(d) => d,
                 Err(_) => return rpc_error(id, -32602, INVALID_REQUEST),
             };
+            if (decision.mode == "session") != normalized_session_id.is_some() {
+                return rpc_error(id, -32602, INVALID_REQUEST);
+            }
             let mut worker_req = match validate_worker_request(
                 prompt.to_string(),
                 &decision.model,
@@ -2020,6 +2033,7 @@ async fn handle_mcp(
                 Err(_) => return rpc_error(id, -32602, INVALID_REQUEST),
             };
             worker_req.expect_json_object = expect_json_opt;
+            worker_req.session_id = normalized_session_id;
             worker_req.first_signal_timeout_sec = overrides.first_signal_timeout_sec;
             worker_req.stalled_progress_timeout_sec = overrides.stalled_progress_timeout_sec;
             worker_req.max_retries = overrides.max_retries;

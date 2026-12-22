@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "version": "2026.12.3",
+  "version": "2026.12.22",
   "locales": ["en", "zh-CN"],
   "description": "Versioned Gemini Web UI DOM selectors and localized label patterns (EN + zh-CN; classic Angular + 2026 Lexical/React UI).",
   "selectors": {
@@ -23,8 +23,12 @@
     "sendButton": "button[aria-label=\"Send\"],button[aria-label=\"Send message\"],button[aria-label=\"发送\"],button[aria-label=\"发送消息\"],button.send-button",
     "stopButton": "button[aria-label=\"Stop\"],button[aria-label=\"Stop response\"],button[aria-label=\"停止\"],button[aria-label=\"停止生成\"],button[aria-label=\"停止回答\"],button.stop-button,.stop-icon",
     "completeActions": "button[aria-label=\"复制\"],button[aria-label=\"Copy\"],button[aria-label=\"复制回答\"],button[aria-label=\"Copy response\" i],button[aria-label=\"答得好\"],button[aria-label=\"Good response\"],button[data-test-id=\"copy-button\"]",
-    "completeActionExclusions": "message-content,code-block,pre,model-thoughts",
+    "completeActionExclusions": "message-content,code-block,[data-testid=\"code-block\"],pre,model-thoughts",
     "responseMarkdown": "message-content .markdown",
+    "reactResponse": "section[data-test-id=\"model-response\"]",
+    "responseActionBar": "[data-testid=\"chat-response-action-bar\"][role=\"toolbar\"]",
+    "reactCodeBlock": "[data-testid=\"code-block\"]",
+    "reactCodeContent": "[role=\"region\"]",
     "nestedMarkdownExclusions": ".markdown .markdown,model-thoughts,thinking-process,.thoughts-container,[data-test-id*=\"thought\"],[data-test-id*=\"thinking\"]",
     "excludedMarkdown": "button,svg,mat-icon,[role=\"button\"],script,style,[aria-hidden=\"true\"],model-thoughts,thinking-process,[data-test-id*=\"thought\"],[data-test-id*=\"thinking\"],.thoughts-container,.code-block-decoration,.code-block-actions",
     "thoughtsContainer": "model-thoughts .markdown,model-thoughts,thinking-process .markdown,.thoughts-container .markdown,[data-test-id*=\"thought\"] .markdown,[data-test-id*=\"thinking\"] .markdown",
@@ -39,14 +43,14 @@
     "High": "high"
   },
   "regex": {
-    "modelOption": "^4 (Carbon|Neon|Hydrogen)$",
+    "modelOption": "^(?:4 )?(Carbon|Neon|Hydrogen|Helium|氦)$",
     "autoOption": "^(?:Auto|自动)$",
     "signedOut": "^(?:Sign in|登录|登入)$",
     "tempHeader": "^(?:临时对话|Temporary chat)",
     "taskButton": "^(?:任务|Tasks?)$",
     "chatButton": "^(?:对话|Chats?)$",
     "thinkingMenu": "^(?:思考等级|Thinking level)(?:\\b|\\s|$)",
-    "modeButtonHeader": "^(?:Gemini)?\\s*(Carbon|Neon|Hydrogen)\\s*([中高低]|Low|Medium|High)?$",
+    "modeButtonHeader": "^(?:Gemini)?\\s*(?:4\\s+)?(Carbon|Neon|Hydrogen|Helium|氦)\\s*([中高低]|Low|Medium|High)?$",
     "approvalLabels": "^(?:Approve|Allow|Allow once|Always allow|Run tool|批准|允许|仅允许一次|始终允许|运行工具)$",
     "taskPermissionLabels": "^(?:接管|允许|始终允许|仅允许一次|Take control|Allow|Always allow|Allow once)$",
     "genericError": "(?:something went wrong|try again later|rate limit|reached your (?:usage )?limit|quota exceeded|unable to load|network error|response was blocked|出了点问题|发生错误|稍后再试|重试可能有效|达到.{0,12}上限|发生了错误|遇到.{0,8}问题|网络错误)",

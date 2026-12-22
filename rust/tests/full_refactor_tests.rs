@@ -69,6 +69,16 @@ enum MockCdpScenario {
     TransientRetry { fail_count: usize, final_body: String },
     /// Echoes the submitted prompt (or acknowledges 24k context chunks with GEMINI_ACK_*).
     EchoAndChunkAck,
+    /// The effort submenu replaces the model radio list in the new UI.
+    ExclusiveEffortMenu { drift_model: bool },
+    /// A fixed selection changes to Auto after a successful submission.
+    PostSubmitAutoReset,
+    RegularChat { fail_after_submit: bool },
+    RegularReadback { mismatch: &'static str, interruption: &'static str },
+    RegularPreSubmitRetry,
+    RegularSendReplyLost,
+    SendBecomesReadyLate,
+    HangOnNavigate,
     /// Refuses to remove the target from `/json/list` so closeTarget verification fails.
     LingerOnClose,
     /// Returns a tool-bridge XML response for testing `--tool-bridge`.
@@ -214,11 +224,15 @@ async fn handle_mock_ws(
     // Per-page tab state
     let mut temp_active = false;
     let mut task_active = false;
+    let mut regular_active = false;
+    let mut selector_hovered = false;
+    let mut regular_readback = false;
     let mut selected_model = "gemini-4-carbon".to_string();
     let mut selected_effort = "high".to_string();
     let mut menu_open = false;
     let mut effort_menu_open = false;
     let mut sent_turns: Vec<String> = Vec::new();
+    let mut send_polled = false;
     let mut state_poll_count: usize = 0;
     let mut attempt_index: usize = 0;
     let mut network_enabled = false;
@@ -269,6 +283,10 @@ async fn handle_mock_ws(
                 }
                 json!({"success": true})
             }
+            "Page.navigate" if matches!(st.scenario, MockCdpScenario::HangOnNavigate) => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                json!({})
+            }
             "Page.enable" | "Runtime.enable" | "Page.navigate" | "Input.dispatchKeyEvent" => {
                 if method == "Input.dispatchKeyEvent" {
                     menu_open = false;
@@ -278,6 +296,11 @@ async fn handle_mock_ws(
             }
             "Network.enable" => {
                 network_enabled = true;
+                json!({})
+            }
+            "Input.dispatchMouseEvent" => {
+                assert_eq!(params["type"], "mouseMoved");
+                selector_hovered = true;
                 json!({})
             }
             "Runtime.evaluate" => {
@@ -299,7 +322,19 @@ async fn handle_mock_ws(
                 let val = match op {
                     "ready" => {
                         attempt_index = st.attempts.fetch_add(1, Ordering::SeqCst) + 1;
-                        json!({"ready": true, "responses": 0, "queries": 0, "path": "/app"})
+                        if let (MockCdpScenario::RegularReadback { mismatch, interruption }, Some(path)) = (&st.scenario, args.get("sessionPath").and_then(Value::as_str)) {
+                            assert_eq!(path, "/app/regularthread1234");
+                            assert_eq!(args["recoveryReadback"], true);
+                            if *mismatch == "model" { selected_model = "gemini-4-neon".into(); }
+                            if *mismatch == "effort" { selected_effort = "medium".into(); }
+                            if *interruption == "pending_root" && attempt_index == 2 {
+                                json!({"error":"web_idle","detail":"thread_not_persisted"})
+                            } else {
+                                json!({"ready": true, "responses": 1, "queries": 1, "path": path})
+                            }
+                        } else {
+                            json!({"ready": true, "responses": 0, "queries": 0, "path": "/app"})
+                        }
                     }
                     "probe-ui" => match &st.scenario {
                         MockCdpScenario::GuestSignedOut => json!({
@@ -330,6 +365,21 @@ async fn handle_mock_ws(
                         temp_active = true;
                         json!({"active": true})
                     }
+                    "regular" => {
+                        if matches!(st.scenario, MockCdpScenario::RegularPreSubmitRetry) && attempt_index == 1 {
+                            json!({"error": "web_idle"})
+                        } else {
+                            regular_active = true;
+                            json!({"active": true})
+                        }
+                    }
+                    "regular-readback" => {
+                        assert_eq!(args["sessionPath"], "/app/regularthread1234");
+                        assert_eq!(args["prompts"], json!(["readback fixture"]));
+                        assert_eq!(args["queryTexts"], json!(["readback fixture"]));
+                        regular_readback = true;
+                        json!({"confirmed": true})
+                    }
                     "task" => {
                         task_active = true;
                         selected_effort = "default".into();
@@ -341,8 +391,10 @@ async fn handle_mock_ws(
                         json!({"clicked": true})
                     }
                     "menu" => {
-                        let models = if menu_open && !matches!(st.scenario, MockCdpScenario::GuestSignedOut) {
+                        let models = if menu_open && !matches!(st.scenario, MockCdpScenario::GuestSignedOut)
+                            && !(effort_menu_open && matches!(st.scenario, MockCdpScenario::ExclusiveEffortMenu { .. })) {
                             json!([
+                                ["auto", selected_model == "auto"],
                                 ["gemini-4-carbon", selected_model == "gemini-4-carbon"],
                                 ["gemini-4-neon", selected_model == "gemini-4-neon"],
                                 ["gemini-4-hydrogen", selected_model == "gemini-4-hydrogen"]
@@ -369,7 +421,11 @@ async fn handle_mock_ws(
                         json!({"clicked": true})
                     }
                     "effort-menu" => {
+                        assert_ne!(selected_model, "auto", "Auto must skip the thinking level menu");
                         effort_menu_open = true;
+                        if matches!(st.scenario, MockCdpScenario::ExclusiveEffortMenu { drift_model: true }) {
+                            selected_model = "gemini-4-neon".into();
+                        }
                         json!({"clicked": true})
                     }
                     "effort" => {
@@ -381,7 +437,26 @@ async fn handle_mock_ws(
                         json!({"clicked": true})
                     }
                     "fill" => json!({}),
+                    "send" if matches!(st.scenario, MockCdpScenario::SendBecomesReadyLate) && !send_polled => {
+                        send_polled = true;
+                        json!({"submitted":false})
+                    }
                     "send" => {
+                        if matches!(st.scenario, MockCdpScenario::RegularChat { .. } | MockCdpScenario::RegularReadback { .. } | MockCdpScenario::RegularPreSubmitRetry | MockCdpScenario::RegularSendReplyLost) {
+                            assert!(regular_active && !temp_active && !task_active);
+                            assert_eq!(args["model"], selected_model);
+                            assert_eq!(args["effort"], selected_effort);
+                        }
+                        if selected_model == "auto" {
+                            assert_eq!(args["model"], "gemini-auto");
+                            assert_eq!(args["effort"], "auto");
+                            assert!(!menu_open && !effort_menu_open);
+                        }
+                        if matches!(st.scenario, MockCdpScenario::ExclusiveEffortMenu { .. }) {
+                            assert_eq!(args["model"], selected_model);
+                            assert_eq!(args["effort"], selected_effort);
+                            assert!(!menu_open && !effort_menu_open);
+                        }
                         let text = args
                             .get("text")
                             .and_then(Value::as_str)
@@ -406,7 +481,11 @@ async fn handle_mock_ws(
                             });
                             let _ = ws.send(WsMsg::Text(ev.to_string().into())).await;
                         }
-                        json!({"submitted": true})
+                        if matches!(st.scenario, MockCdpScenario::RegularSendReplyLost) {
+                            json!({"error":"browser_unavailable"})
+                        } else {
+                            json!({"submitted": true})
+                        }
                     }
                     "clear-draft" => json!({"cleared": true}),
                     "state" => {
@@ -419,6 +498,72 @@ async fn handle_mock_ws(
                             .unwrap_or(false);
 
                         match &st.scenario {
+                            MockCdpScenario::RegularReadback { mismatch, interruption } => {
+                                if regular_readback {
+                                    assert!(sent_turns.is_empty());
+                                    json!({"path":"/app/regularthread1234","thread":"/app/regularthread1234","task":false,"queries":1,"responses":1,"complete":true,"generating":false,"body":if *mismatch == "answer" { "different answer" } else { "saved answer" },"thoughts":"","queryMatches":true,"queryTexts":["readback fixture"],"temporary":false})
+                                } else if !interruption.is_empty() {
+                                    assert!(regular_active && sent_turns.len() == 1);
+                                    if state_poll_count == 1 || *interruption == "soft" {
+                                        let path = if *interruption == "no_binding" { "/app" } else { "/app/regularthread1234" };
+                                        let complete = *interruption == "completed_then_network";
+                                        json!({"path":path,"thread":path,"task":false,"queries":1,"responses":if complete { 1 } else { 0 },"complete":complete,"generating":!complete,"body":if complete { "first answer" } else { "" },"thoughts":"","queryMatches":true,"queryTexts":["readback fixture"],"temporary":false})
+                                    } else {
+                                        if *interruption == "rate_limit" && network_enabled {
+                                            let event = json!({"method":"Network.responseReceived","params":{"response":{"url":"https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate","status":429}}});
+                                            let _ = ws.send(WsMsg::Text(event.to_string().into())).await;
+                                        }
+                                        json!({"error":"web_network"})
+                                    }
+                                } else {
+                                    assert!(regular_active && sent_turns.len() == 1);
+                                    json!({"path":"/app/regularthread1234","thread":"/app/regularthread1234","task":false,"queries":1,"responses":1,"complete":false,"generating":false,"selectionPending":true,"hydratingPicker":true,"regularPickerDrift":true,"readbackNeeded":true,"candidateBody":"saved answer","candidateThoughts":"","candidateQueries":["readback fixture"],"body":"","thoughts":"","queryMatches":true,"temporary":false})
+                                }
+                            }
+                            MockCdpScenario::RegularChat { fail_after_submit } => {
+                                assert!(regular_active && !sent_turns.is_empty());
+                                if *fail_after_submit {
+                                    json!({"error": "web_generation"})
+                                } else if state_poll_count <= 2 {
+                                    json!({
+                                        "path": "/app/regularthread1234",
+                                        "thread": "/app/regularthread1234",
+                                        "task": false,
+                                        "queries": sent_turns.len(),
+                                        "responses": sent_turns.len(),
+                                        "selectionPending": true,
+                                        "hydratingPicker": state_poll_count == 2,
+                                        "regularPickerDrift": state_poll_count == 2,
+                                        "selectorHover": if state_poll_count == 2 { json!({"x": 300, "y": 390}) } else { Value::Null },
+                                        "complete": false,
+                                        "generating": true,
+                                        "body": "",
+                                        "thoughts": "",
+                                        "queryMatches": true,
+                                        "temporary": false
+                                    })
+                                } else {
+                                    assert!(selector_hovered, "hover must run when the composer appears after the first pending frame");
+                                    json!({
+                                        "path": "/app/regularthread1234",
+                                        "thread": "/app/regularthread1234",
+                                        "task": false,
+                                        "queries": sent_turns.len(),
+                                        "responses": sent_turns.len(),
+                                        "complete": true,
+                                        "regularPickerDrift": true,
+                                        "generating": false,
+                                        "body": last_prompt,
+                                        "thoughts": "",
+                                        "queryMatches": true,
+                                        "temporary": false
+                                    })
+                                }
+                            }
+                            MockCdpScenario::PostSubmitAutoReset => {
+                                assert!(!sent_turns.is_empty());
+                                json!({"error": "selection_mismatch", "detail": "selected_model_auto"})
+                            }
                             MockCdpScenario::Streaming {
                                 reasoning_steps,
                                 text_steps,
@@ -490,7 +635,13 @@ async fn handle_mock_ws(
                                     })
                                 }
                             }
-                            MockCdpScenario::EchoAndChunkAck => {
+                            MockCdpScenario::RegularPreSubmitRetry => {
+                                assert!(regular_active && sent_turns.len() == 1);
+                                json!({"path":"/app/regularthread1234","thread":"/app/regularthread1234","task":false,"queries":1,"responses":1,"complete":true,"generating":false,"body":last_prompt,"thoughts":"","queryMatches":true,"queryTexts":["retry fixture"],"temporary":false})
+                            }
+                            MockCdpScenario::RegularSendReplyLost => json!({"error":"internal_error"}),
+                            MockCdpScenario::HangOnNavigate | MockCdpScenario::SendBecomesReadyLate => json!({"error":"internal_error"}),
+                            MockCdpScenario::EchoAndChunkAck | MockCdpScenario::ExclusiveEffortMenu { .. } => {
                                 // Check if this is a chunk requesting GEMINI_ACK_<token>
                                 let body = if let Some(pos) = last_prompt.find("GEMINI_ACK_") {
                                     let tok: String = last_prompt[pos..]
@@ -590,6 +741,226 @@ fn make_req(prompt: &str, mode: &str, effort: &str) -> WorkerRequest {
 // =============================================================================
 // 1. Mock CDP Driver Tests (Streaming, Network 429, 24k Chunking, Retries, WarmTabPool)
 // =============================================================================
+
+#[tokio::test]
+async fn cdp_explicit_auto_skips_manual_effort_menu_and_keeps_accounting_honest() {
+    let mock = start_mock_cdp(MockCdpScenario::EchoAndChunkAck).await;
+    let mut req = make_req("auto fixture", "chat", "auto");
+    req.model = "gemini-auto".into();
+    let env = gwm::cdp::run_cdp_attempt(&req, &fast_cdp_opts(&mock.http_base), None, None)
+        .await
+        .expect("explicit Auto must select the Auto radio without a level menu");
+    assert_eq!(env.model, "gemini-auto");
+    assert_eq!(env.effort, "auto");
+    assert_eq!(env.to_json_value()["usage"], Value::Null);
+    assert_eq!(mock.state.submitted_prompts.lock().unwrap().len(), 1);
+    assert!(mock.state.targets.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cdp_fixed_model_auto_reset_is_not_replayed_or_accepted() {
+    let mock = start_mock_cdp(MockCdpScenario::PostSubmitAutoReset).await;
+    let mut req = make_req("explicit model only", "chat", "high");
+    req.max_retries = Some(3);
+    let error = execute_cdp_request(&req, &fast_cdp_opts(&mock.http_base), None, None)
+        .await.expect_err("unverified model must be rejected");
+    assert_eq!(error.code, gwm::protocol::SELECTION_MISMATCH);
+    assert_eq!(mock.state.submitted_prompts.lock().unwrap().len(), 1);
+    assert!(mock.state.targets.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cdp_regular_chat_binds_thread_and_never_replays() {
+    for fail_after_submit in [false, true] {
+        let mock = start_mock_cdp(MockCdpScenario::RegularChat { fail_after_submit }).await;
+        let mut req = make_req("regular fixture", "regular", "high");
+        req.max_retries = Some(3);
+        let result = execute_cdp_request(&req, &fast_cdp_opts(&mock.http_base), None, None).await;
+        if fail_after_submit {
+            assert_eq!(result.expect_err("persistent chat must not replay").code, WEB_GENERATION);
+        } else {
+            let env = result.expect("regular conversation must bind its verified thread");
+            assert_eq!(env.model, req.model);
+            assert_eq!(env.effort, req.effort);
+            assert_eq!(env.response, req.prompt);
+            assert_eq!(env.session_id.as_deref(), Some("/app/regularthread1234"));
+        }
+        assert_eq!(mock.state.submitted_prompts.lock().unwrap().len(), 1);
+        assert!(mock.state.targets.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn cdp_regular_readback_requires_same_saved_selection_and_answer() {
+    for mismatch in ["", "model", "effort", "answer"] {
+        let mock = start_mock_cdp(MockCdpScenario::RegularReadback { mismatch, interruption: "" }).await;
+        let mut req = make_req("readback fixture", "regular", "high");
+        req.max_retries = Some(3);
+        let result = execute_cdp_request(&req, &fast_cdp_opts(&mock.http_base), None, None).await;
+        if mismatch.is_empty() {
+            let env = result.expect("same saved thread must be verified");
+            assert_eq!(env.response, "saved answer");
+            assert_eq!(env.session_id.as_deref(), Some("/app/regularthread1234"));
+        } else if mismatch == "answer" {
+            assert_eq!(result.unwrap_err().code, gwm::protocol::UNSAFE_PAGE);
+        } else {
+            assert_eq!(result.unwrap_err().code, gwm::protocol::SELECTION_MISMATCH);
+        }
+        assert_eq!(mock.state.submitted_prompts.lock().unwrap().len(), 1);
+        assert!(mock.state.targets.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn cdp_regular_transport_failure_recovers_saved_thread_without_resubmission() {
+    let mock = start_mock_cdp(MockCdpScenario::RegularReadback { mismatch: "", interruption: "network" }).await;
+    let mut req = make_req("readback fixture", "regular", "high");
+    req.max_retries = Some(2);
+    let env = execute_cdp_request(&req, &fast_cdp_opts(&mock.http_base), None, None).await.expect("reopen the verified saved conversation after transport failure");
+    assert_eq!(env.response, "saved answer");
+    assert_eq!(env.session_id.as_deref(), Some("/app/regularthread1234"));
+    assert_eq!(mock.state.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(mock.state.submitted_prompts.lock().unwrap().len(), 1);
+    assert!(mock.state.targets.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cdp_regular_waits_and_reopens_when_saved_thread_is_not_yet_available() {
+    let mock = start_mock_cdp(MockCdpScenario::RegularReadback { mismatch: "", interruption: "pending_root" }).await;
+    let mut req = make_req("readback fixture", "regular", "high");
+    req.timeout_sec = 6;
+    req.max_retries = Some(2);
+    let env = execute_cdp_request(&req, &fast_cdp_opts(&mock.http_base), None, None).await.expect("temporarily unavailable history must be reopened without sending again");
+    assert_eq!(env.response, "saved answer");
+    assert_eq!(mock.state.attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(mock.state.submitted_prompts.lock().unwrap().len(), 1);
+    assert!(mock.state.targets.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cdp_regular_reserves_time_to_reopen_a_slow_window() {
+    let mock = start_mock_cdp(MockCdpScenario::RegularReadback { mismatch: "", interruption: "soft" }).await;
+    let mut req = make_req("readback fixture", "regular", "high");
+    req.timeout_sec = 3;
+    req.max_retries = Some(1);
+    let started = Instant::now();
+    let env = execute_cdp_request(&req, &fast_cdp_opts(&mock.http_base), None, None).await.expect("soft cutoff must leave time to retrieve the saved turn");
+    assert_eq!(env.response, "saved answer");
+    assert!(started.elapsed() < Duration::from_secs(req.timeout_sec));
+    assert_eq!(mock.state.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(mock.state.submitted_prompts.lock().unwrap().len(), 1);
+    assert!(mock.state.targets.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cdp_regular_never_replays_after_uncertain_submission_or_missing_thread() {
+    for scenario in [MockCdpScenario::RegularSendReplyLost, MockCdpScenario::RegularReadback { mismatch: "", interruption: "no_binding" }] {
+        let mock = start_mock_cdp(scenario).await;
+        let mut req = make_req("readback fixture", "regular", "high");
+        req.max_retries = Some(3);
+        assert!(execute_cdp_request(&req, &fast_cdp_opts(&mock.http_base), None, None).await.is_err());
+        assert_eq!(mock.state.attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(mock.state.submitted_prompts.lock().unwrap().len(), 1);
+        assert!(mock.state.targets.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn cdp_regular_zero_retries_disables_automatic_recovery() {
+    let mock = start_mock_cdp(MockCdpScenario::RegularReadback { mismatch: "", interruption: "network" }).await;
+    let mut req = make_req("readback fixture", "regular", "high");
+    req.max_retries = Some(0);
+    let error = execute_cdp_request(&req, &fast_cdp_opts(&mock.http_base), None, None).await.unwrap_err();
+    assert_eq!(error.code, gwm::cdp::WEB_NETWORK);
+    assert_eq!(mock.state.attempts.load(Ordering::SeqCst), 1);
+    assert_eq!(mock.state.submitted_prompts.lock().unwrap().len(), 1);
+    assert!(mock.state.targets.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cdp_send_phase_deadline_prevents_a_late_submission() {
+    let mock = start_mock_cdp(MockCdpScenario::SendBecomesReadyLate).await;
+    let mut opts = fast_cdp_opts(&mock.http_base);
+    opts.send_timeout_ms = 100;
+    opts.pause_ms = 150;
+    let mut req = make_req("late send fixture", "regular", "high");
+    req.max_retries = Some(0);
+    let error = execute_cdp_request(&req, &opts, None, None).await.unwrap_err();
+    assert_eq!(error.code, gwm::protocol::PROMPT_MISMATCH);
+    assert!(mock.state.submitted_prompts.lock().unwrap().is_empty());
+    assert!(mock.state.targets.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cdp_regular_recovery_rejects_rate_limits_and_changed_completed_answers() {
+    for (interruption, expected, opened) in [("rate_limit", WEB_LIMIT, 1), ("completed_then_network", gwm::protocol::UNSAFE_PAGE, 2)] {
+        let mock = start_mock_cdp(MockCdpScenario::RegularReadback { mismatch: "", interruption }).await;
+        let mut req = make_req("readback fixture", "regular", "high");
+        req.max_retries = Some(3);
+        let error = execute_cdp_request(&req, &fast_cdp_opts(&mock.http_base), None, None).await.unwrap_err();
+        assert_eq!(error.code, expected);
+        assert_eq!(mock.state.attempts.load(Ordering::SeqCst), opened);
+        assert_eq!(mock.state.submitted_prompts.lock().unwrap().len(), 1);
+        assert!(mock.state.targets.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn cdp_cancel_during_tab_creation_closes_the_owned_target() {
+    let mock = start_mock_cdp(MockCdpScenario::HangOnNavigate).await;
+    let opts = fast_cdp_opts(&mock.http_base);
+    let start = mock.state.next_id.load(Ordering::SeqCst);
+    let result = tokio::time::timeout(Duration::from_millis(200), gwm::cdp::ManagedTab::open(&opts, "https://gemini.google.com/app", Instant::now() + Duration::from_secs(3))).await;
+    assert!(result.is_err());
+    assert!(mock.state.next_id.load(Ordering::SeqCst) > start, "the target must have been created before cancellation");
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while !mock.state.targets.lock().unwrap().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(mock.state.targets.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cdp_regular_retries_a_fresh_window_only_before_send() {
+    let mock = start_mock_cdp(MockCdpScenario::RegularPreSubmitRetry).await;
+    let mut req = make_req("retry fixture", "regular", "high");
+    req.max_retries = Some(2);
+    let env = execute_cdp_request(&req, &fast_cdp_opts(&mock.http_base), None, None).await.expect("pre-submission failure must retry in a fresh window");
+    assert_eq!(env.response, "retry fixture");
+    assert_eq!(mock.state.attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(mock.state.submitted_prompts.lock().unwrap().len(), 1);
+    assert!(mock.state.targets.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cdp_selection_succeeds_when_effort_submenu_replaces_model_radios() {
+    let mock = start_mock_cdp(MockCdpScenario::ExclusiveEffortMenu { drift_model: false }).await;
+    let opts = fast_cdp_opts(&mock.http_base);
+    for model in ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"] {
+        for effort in ["low", "medium", "high"] {
+            let mut req = make_req("selection fixture", "chat", effort);
+            req.model = model.into();
+            let env = gwm::cdp::run_cdp_attempt(&req, &opts, None, None)
+                .await
+                .expect("exclusive effort submenu must complete selection");
+            assert_eq!(env.model, model);
+            assert_eq!(env.effort, effort);
+        }
+    }
+    assert_eq!(mock.state.submitted_prompts.lock().unwrap().len(), 9);
+    assert!(mock.state.targets.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cdp_exclusive_effort_submenu_rejects_model_drift_before_submission() {
+    let mock = start_mock_cdp(MockCdpScenario::ExclusiveEffortMenu { drift_model: true }).await;
+    let req = make_req("must not submit", "chat", "high");
+    let err = gwm::cdp::run_cdp_attempt(&req, &fast_cdp_opts(&mock.http_base), None, None)
+        .await
+        .expect_err("model must be checked again after effort selection");
+    assert_eq!(err.code, gwm::protocol::SELECTION_MISMATCH);
+    assert!(mock.state.submitted_prompts.lock().unwrap().is_empty());
+}
 
 #[tokio::test]
 async fn cdp_live_streaming_with_reasoning_and_usage_null() {
@@ -1181,7 +1552,7 @@ if not line:
 req = json.loads(line)
 if {sleep_ms} > 0:
     time.sleep({sleep_ms} / 1000.0)
-out = {{"status": "SUCCESS", "model": req["model"], "effort": req["effort"], "response": "ECHO:" + req["prompt"], "usage": None}}
+out = {{"status": "SUCCESS", "model": req["model"], "effort": req["effort"], "response": str(req["timeout_sec"]) if req["prompt"] == "timeout-budget-fixture" else "ECHO:" + req["prompt"], "usage": None}}
 sys.stdout.write(json.dumps(out) + "\n")
 sys.stdout.flush()
 "#
@@ -1201,6 +1572,15 @@ async fn native_durable_jobs_lifecycle_idempotency_and_cancel() {
     let w1 = make_echo_worker(tmp.path(), "worker-1", 30);
     let pool = SlotPool::new(vec![w1], None).unwrap();
     let jobs = DurableJobs::new(tasks_dir, WorkerBackend::ExternalWorkers(pool)).unwrap();
+
+    for field in ["mode", "effort"] {
+        for invalid in [json!(false), json!(123), Value::Null] {
+            let mut args = json!({"prompt":"invalid fixture", "model":"gemini-4-neon", "mode":"regular", "effort":"medium", "timeout_sec":30});
+            args[field] = invalid;
+            let result = jobs.call("gemini_task_start", &args).await;
+            assert_eq!(result.unwrap_err().code, "GW_INVALID_REQUEST");
+        }
+    }
 
     let rk = "a".repeat(32);
     let started = jobs
@@ -1368,6 +1748,16 @@ fn gwm_mcp_stdio_jsonrpc_handshake_and_gemini_ask() {
         reader.read_line(&mut line).expect("read mcp reply");
         lines.push(serde_json::from_str::<Value>(&line).expect("valid mcp json"));
     }
+    let schema = &lines[1]["result"]["tools"][0]["inputSchema"];
+    assert_eq!(schema["properties"]["timeout_sec"]["default"], 3600);
+    assert!(!schema["required"].as_array().unwrap().contains(&json!("timeout_sec")));
+    writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"gemini_ask","arguments":{"prompt":"timeout-budget-fixture","model":"gemini-4-carbon","effort":"high"}}})).unwrap();
+    stdin.flush().unwrap();
+    let mut reply = String::new();
+    reader.read_line(&mut reply).unwrap();
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    let default_env: Value = serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(default_env["response"], "3600");
     drop(stdin);
     let status = child.wait().unwrap();
     assert!(status.success(), "gwm mcp failed");
@@ -1870,6 +2260,8 @@ async fn remote_mcp_http_stealth_origin_xff_scope_and_tool_name_regression() {
             &mock.http_base,
             "--slots",
             "2",
+            "--timeout-sec",
+            "7200",
             "--stealth-secret",
             &stealth,
         ])
@@ -1950,6 +2342,12 @@ async fn remote_mcp_http_stealth_origin_xff_scope_and_tool_name_regression() {
     assert_eq!(bad_tool_json["error"]["code"], -32602);
 
     // 5. full scope token + gemini_ask succeeds
+    let schema_response = http_call(port, "POST", &valid_path, &[("Authorization", &format!("Bearer {full_tok}")), ("Content-Type", "application/json")], Some(r#"{"jsonrpc":"2.0","id":10,"method":"tools/list"}"#));
+    let schema: Value = serde_json::from_str(&schema_response.body).unwrap();
+    let input = &schema["result"]["tools"][0]["inputSchema"];
+    assert_eq!(input["properties"]["timeout_sec"]["default"], 3600);
+    assert_eq!(input["properties"]["timeout_sec"]["maximum"], 7200);
+    assert!(!input["required"].as_array().unwrap().contains(&json!("timeout_sec")));
     let r_ok = http_call(
         port,
         "POST",
@@ -1958,11 +2356,24 @@ async fn remote_mcp_http_stealth_origin_xff_scope_and_tool_name_regression() {
             ("Authorization", &format!("Bearer {full_tok}")),
             ("Content-Type", "application/json"),
         ],
-        Some(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"gemini_ask","arguments":{"prompt":"remote audit ok","model":"gemini-4-carbon-chat-high","timeout_sec":30}}}"#),
+        Some(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"gemini_ask","arguments":{"prompt":"remote audit ok","model":"gemini-4-carbon-chat-high"}}}"#),
     );
     assert_eq!(r_ok.status, 200);
     let ok_json: Value = serde_json::from_str(&r_ok.body).unwrap();
     assert_eq!(ok_json["result"]["isError"], false);
+
+    // Malformed optional fields must not be treated as an omitted mode or effort.
+    for field in ["mode", "effort"] {
+        for invalid in [json!(false), json!(123), Value::Null] {
+            let mut arguments = json!({"prompt":"invalid fixture", "model":"gemini-4-neon-regular", "timeout_sec":1});
+            arguments[field] = invalid;
+            let request = json!({"jsonrpc":"2.0", "id":11, "method":"tools/call", "params":{"name":"gemini_ask", "arguments":arguments}}).to_string();
+            let r = http_call(port, "POST", &valid_path,
+                &[("Authorization", &format!("Bearer {full_tok}")), ("Content-Type", "application/json")], Some(&request));
+            let response: Value = serde_json::from_str(&r.body).unwrap();
+            assert_eq!(response["error"]["code"], -32602, "{field}: {response}");
+        }
+    }
 
     // 6. X-Forwarded-For spoofing does NOT bypass Fail2Ban (3 more failures -> total 5 -> banned 404)
     for ip in ["2.2.2.2", "3.3.3.3", "4.4.4.4"] {

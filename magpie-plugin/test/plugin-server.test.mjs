@@ -54,11 +54,18 @@ test("ESM entrypoints export ONLY GwmPlugin and package.json/UI manifest matches
       assert.ok(p.message && p.messages?.zh, `prompt ${p.key} must have EN and ZH messages`)
     }
   }
-  // Regression: expose only the 3 clean base models with unique display names
+  // Regression: fixed, Auto and saved-chat model IDs must have unique display names.
   assert.deepEqual(
     DEFAULT_MODELS.map((m) => m.id),
-    ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"],
+    ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-auto", "gemini-4-carbon-regular", "gemini-4-neon-regular", "gemini-4-hydrogen-regular"],
   )
+  assert.equal(DEFAULT_MODELS.find((m) => m.id === "gemini-auto").reasoning, false)
+  for (const base of ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]) {
+    const regular = DEFAULT_MODELS.find((m) => m.id === `${base}-regular`)
+    assert.equal(regular.baseModel, base)
+    assert.equal(regular.reasoning, true)
+    assert.match(regular.name, /saved/i)
+  }
   const modelNames = DEFAULT_MODELS.map((m) => m.name)
   assert.equal(new Set(modelNames).size, modelNames.length, "DEFAULT_MODELS must have unique display names")
 
@@ -117,9 +124,9 @@ test("Unsigned-in GwmPlugin load is strictly lazy: no state.json write, no port 
     await hooks.config(cfg)
     assert.deepEqual(
       Object.keys(cfg.provider[PROVIDER_ID].models),
-      ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"],
+      ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-auto", "gemini-4-carbon-regular", "gemini-4-neon-regular", "gemini-4-hydrogen-regular"],
     )
-    assert.equal(Object.keys(await hooks.provider.models({})).length, 3)
+    assert.equal(Object.keys(await hooks.provider.models({})).length, 7)
     assert.deepEqual(await hooks.auth.loader(() => null), {})
     const usageUnsigned = await hooks.auth.usage(() => null)
     assert.equal(usageUnsigned.signIn, "expired")
@@ -165,7 +172,7 @@ test("Thin server.mjs proxies API/SSE/health to upstream Rust gwm gateway with H
     const chunks = []
     req.on("data", (c) => chunks.push(c))
     req.on("end", () => {
-      upstreamCalls.push({ method: req.method, url: req.url, auth: req.headers.authorization })
+      upstreamCalls.push({ method: req.method, url: req.url, auth: req.headers.authorization, body: Buffer.concat(chunks).toString("utf8") })
       if (req.url === "/health") {
         res.writeHead(200, { "Content-Type": "application/json" })
         res.end(JSON.stringify({ status: "ok", cdpReachable: true, totalSlots: 5, freeSlots: 5, busySlots: 0 }))
@@ -236,7 +243,7 @@ test("Thin server.mjs proxies API/SSE/health to upstream Rust gwm gateway with H
     assert.equal(unauthUi.status, 401)
     const authUi = await fetch(`${base}/api/ui/status`, { headers: { "X-UI-Token": svc.store.uiToken } })
     assert.equal(authUi.status, 200)
-    assert.equal((await authUi.json()).models.length, 3)
+    assert.equal((await authUi.json()).models.length, 7)
 
     // 3b. /api/ui/settings rejects non-loopback cdpUrl, accepts loopback, and /api/ui/rotate-key rotates >=32 char key
     const badSettings = await fetch(`${base}/api/ui/settings`, {
@@ -314,7 +321,7 @@ test("Thin server.mjs proxies API/SSE/health to upstream Rust gwm gateway with H
 
     const plugin = await GwmPlugin({}, { disableWatch: true, port: svc.port, dataDir, upstreamUrl: mockUrl })
     const models = await plugin.provider.models({})
-    assert.equal(Object.keys(models).length, 3)
+    assert.equal(Object.keys(models).length, 7)
 
     const remoteLoaded = await plugin.auth.loader(() => ({
       key: JSON.stringify({ baseUrl: mockUrl, apiKey: "remote_tok" }),
@@ -340,7 +347,8 @@ test("Thin server.mjs proxies API/SSE/health to upstream Rust gwm gateway with H
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          model: "gemini-4-hydrogen-chat-low",
+          model: "gemini-4-hydrogen-regular",
+          reasoning_effort: "medium",
           max_tokens: 65536,
           stream: true,
           stream_options: { include_usage: true },
@@ -349,6 +357,10 @@ test("Thin server.mjs proxies API/SSE/health to upstream Rust gwm gateway with H
       }),
     )
     assert.equal(localRes.status, 200)
+    const regularCall = upstreamCalls.find((c) => c.url === "/raw/v1/chat/completions" && c.body.includes("via magpie local"))
+    assert.ok(regularCall)
+    assert.equal(JSON.parse(regularCall.body).model, "gemini-4-hydrogen-regular")
+    assert.equal(JSON.parse(regularCall.body).reasoning_effort, "medium")
     assert.ok(
       upstreamCalls.some((c) => c.url === "/raw/v1/chat/completions"),
       "local Magpie loader must forward /v1/* to /raw/v1/* on Rust gwm gateway",

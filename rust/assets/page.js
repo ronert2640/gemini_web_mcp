@@ -9,18 +9,25 @@
       .filter((part) => part && !iconLigatureRe.test(part));
   }
 
+  function modelId(label) {
+    const name = label?.toLowerCase();
+    // Preserve the public Hydrogen ID for the new Helium / 氦 web UI label.
+    return `gemini-4-${name === 'helium' || name === '氦' ? 'hydrogen' : name}`;
+  }
+
   function readMenuOption(label, config) {
     const lines = stripIconLines(label);
-    const modelRe = config?.regex?.modelOption ? new RegExp(config.regex.modelOption, 'u') : /^4 (Carbon|Neon|Hydrogen)$/u;
+    const modelRe = config?.regex?.modelOption ? new RegExp(config.regex.modelOption, 'u') : /^(?:4 )?(Carbon|Neon|Hydrogen|Helium|氦)$/u;
     const autoRe = config?.regex?.autoOption ? new RegExp(config.regex.autoOption, 'iu') : /^(?:Auto|自动)$/iu;
     const effortMap = config?.effortLabels ?? { '低': 'low', '中': 'medium', '高': 'high', Low: 'low', Medium: 'medium', High: 'high' };
-    const model = lines.map((part) => modelRe.exec(part)).filter(Boolean);
-    if (model.length === 1) return { group: 'model', value: `gemini-4-${model[0][1].toLowerCase()}` };
-    if (lines.some((part) => autoRe.test(part))) return { group: 'model', value: 'auto' };
+    const choices = [];
     for (const part of lines) {
-      if (typeof effortMap[part] === 'string') return { group: 'effort', value: effortMap[part] };
+      const model = modelRe.exec(part);
+      if (model) choices.push({ group: 'model', value: modelId(model[1]) });
+      else if (autoRe.test(part)) choices.push({ group: 'model', value: 'auto' });
+      else if (typeof effortMap[part] === 'string') choices.push({ group: 'effort', value: effortMap[part] });
     }
-    return null;
+    return choices.length === 1 ? choices[0] : null;
   }
 
   function renderMarkdown(root, visible, excludedSelector) {
@@ -29,6 +36,7 @@
       + 'model-thoughts,thinking-process,[data-test-id*="thought"],[data-test-id*="thinking"],'
       + '.thoughts-container,.code-block-decoration,.code-block-actions'
     );
+    let incomplete = false;
 
     function included(element) {
       return visible(element) && !element.matches(excluded);
@@ -46,20 +54,23 @@
       return '`'.repeat(width);
     }
 
-    function codeBlock(node) {
-      const text = raw(node);
-      const code = node.querySelector('code');
-      const block = node.closest('code-block');
-      const declared = [code?.dataset.language, node.dataset.language, block?.dataset.language,
-        code?.className, node.className].find((value) => typeof value === 'string'
-        && /(?:^|\s)(?:language-)?(?:json|[a-z][\w+-]*)(?:\s|$)/iu.test(value));
-      let language = /(?:^|\s)language-([\w+-]+)(?:\s|$)/iu.exec(declared ?? '')?.[1]
-        ?? (declared && /^[\w+-]+$/u.test(declared) ? declared : '');
+    function fencedCode(text, language) {
       if (!language && /^\s*\{/u.test(text)) {
         try { JSON.parse(text); language = 'json'; } catch {}
       }
       const ticks = fence(text, 3);
       return `\n\n${ticks}${language}\n${text}${text.endsWith('\n') ? '' : '\n'}${ticks}\n\n`;
+    }
+
+    function codeBlock(node) {
+      const code = node.querySelector('code');
+      const block = node.closest('code-block');
+      const declared = [code?.dataset.language, node.dataset.language, block?.dataset.language,
+        code?.className, node.className].find((value) => typeof value === 'string'
+        && /(?:^|\s)(?:language-)?(?:json|[a-z][\w+-]*)(?:\s|$)/iu.test(value));
+      const language = /(?:^|\s)language-([\w+-]+)(?:\s|$)/iu.exec(declared ?? '')?.[1]
+        ?? (declared && /^[\w+-]+$/u.test(declared) ? declared : '');
+      return fencedCode(raw(node), language);
     }
 
     function table(node) {
@@ -80,6 +91,15 @@
       if (node.nodeType === 3) return node.nodeValue;
       if (node.nodeType !== 1 || !included(node)) return '';
       const tag = node.tagName;
+      if (node.matches(S.reactCodeBlock ?? '[data-testid="code-block"]')) {
+        const regions = Array.from(node.querySelectorAll(S.reactCodeContent ?? '[role="region"]')).filter(included);
+        if (regions.length !== 1) {
+          incomplete = true;
+          return '';
+        }
+        const language = (regions[0].getAttribute('aria-label') || '').trim().toLowerCase();
+        return fencedCode(regions[0].innerText, /^[\w+-]+$/u.test(language) ? language : '');
+      }
       if (tag === 'PRE') return codeBlock(node);
       if (tag === 'TABLE') return table(node);
       if (tag === 'BR') return '\n';
@@ -106,7 +126,8 @@
       return content;
     }
 
-    return output(root).trim();
+    const result = output(root).trim();
+    return incomplete ? null : result;
   }
 
   const { operation, args = {}, token, selectors: manifest } = payload;
@@ -130,7 +151,7 @@
     sendButton: 'button[aria-label="Send"],button[aria-label="Send message"],button[aria-label="发送"],button.send-button',
     stopButton: 'button[aria-label="Stop"],button[aria-label="Stop response"],button[aria-label="停止"],button[aria-label="停止生成"],button[aria-label="停止回答"],button.stop-button,.stop-icon',
     completeActions: 'button[aria-label="复制"],button[aria-label="Copy"],button[aria-label="答得好"],button[aria-label="Good response"],button[data-test-id="copy-button"]',
-    completeActionExclusions: 'message-content,code-block,pre,model-thoughts',
+    completeActionExclusions: 'message-content,code-block,[data-testid="code-block"],pre,model-thoughts',
     responseMarkdown: 'message-content .markdown',
     nestedMarkdownExclusions: '.markdown .markdown,model-thoughts,thinking-process,.thoughts-container,[data-test-id*="thought"],[data-test-id*="thinking"]',
     excludedMarkdown: null,
@@ -149,12 +170,21 @@
   const expectedAppPath = (typeof args.appPath === 'string' && /^\/(?:u\/[0-9]\/)?app$/u.test(args.appPath))
     ? args.appPath
     : '/app';
-  const isThreadPath = new RegExp(`^${expectedAppPath.replace(/\//gu, '\\/')}\\/[a-zA-Z0-9_-]{8,128}$`, 'u').test(path);
-  const taskThread = operation === 'state' && scoped?.task && scoped.sent.length === 1 && isThreadPath;
+  const threadPathPattern = new RegExp(`^${expectedAppPath.replace(/\//gu, '\\/')}\\/[a-zA-Z0-9_-]{8,128}$`, 'u');
+  const isThreadPath = threadPathPattern.test(path);
+  const newThread = operation === 'state' && (scoped?.task || scoped?.regular) && scoped.sent.length === 1 && isThreadPath;
+  const boundRegularThread = Boolean(scoped?.regular && scoped.thread === path && isThreadPath);
   const sessionThread = Boolean(args.sessionPath && path === args.sessionPath && isThreadPath);
-  if (scoped?.thread && scoped.thread !== path) return error('unsafe_page');
   if (location.origin === 'https://www.google.com' && path.startsWith('/sorry/')) return error('web_limit');
-  if (location.origin !== 'https://gemini.google.com' || (path !== expectedAppPath && !taskThread && !sessionThread) || location.search || location.hash) {
+  if (args.sessionPath && !sessionThread) {
+    if (operation === 'ready' && args.recoveryReadback === true && location.origin === 'https://gemini.google.com'
+        && path === expectedAppPath && !location.search && !location.hash && threadPathPattern.test(args.sessionPath)) {
+      return error('web_idle', 'thread_not_persisted');
+    }
+    return error('unsafe_page');
+  }
+  if (scoped?.thread && scoped.thread !== path) return error('unsafe_page');
+  if (location.origin !== 'https://gemini.google.com' || (path !== expectedAppPath && !newThread && !sessionThread && !boundRegularThread) || location.search || location.hash) {
     return error('unsafe_page');
   }
   if (operation !== 'ready' && operation !== 'probe-ui' && !scoped) return error('unsafe_page');
@@ -183,29 +213,38 @@
     const matches = all(selector);
     return matches.length === 1 ? matches[0] : null;
   }
-  const button = unique(S.modeButton);
+  const modeButtons = all(S.modeButton);
+  const button = modeButtons.length === 1 ? modeButtons[0] : null;
   const editor = unique(S.editor);
   const responses = Array.from(document.querySelectorAll(S.modelResponse));
   const queryNodes = document.querySelectorAll(S.userQuery);
   const queries = queryNodes.length;
 
-  function recordedQueryMatches(turn) {
+  function recordedQueryText(turn) {
     const baseOffset = scoped?.baseQueries ?? 0;
     const roots = queryNodes[baseOffset + turn]?.querySelectorAll(S.queryText);
-    if (roots?.length > 1) return false;
+    if (roots?.length > 1) return { ambiguous: true };
     const root = roots?.[0];
     if (!root) return null;
     const classicLines = root.querySelectorAll('p.query-text-line');
     if (classicLines.length) {
-      return Array.from(classicLines, (line) => line.textContent).join('\n') === scoped.sent[turn];
+      return { text: Array.from(classicLines, (line) => line.textContent).join('\n'), layout: 'classic' };
     }
     const lines = root.querySelectorAll(S.queryTextLine);
     if (lines.length) {
-      const joined = Array.from(lines, (line) => (line.textContent === '\u00a0' ? '' : line.textContent)).join('\n');
-      return joined === scoped.sent[turn] || joined.trimEnd() === scoped.sent[turn].trimEnd();
+      return { text: Array.from(lines, (line) => (line.textContent === '\u00a0' ? '' : line.textContent)).join('\n'), layout: 'lines' };
     }
-    const fallback = (root.innerText || root.textContent || '').replace(/\r\n/gu, '\n').trim();
-    return fallback ? fallback === scoped.sent[turn].trim() : null;
+    return { text: (root.innerText || root.textContent || '').replace(/\r\n/gu, '\n'), layout: 'fallback' };
+  }
+
+  function recordedQueryMatches(turn) {
+    const observed = recordedQueryText(turn);
+    if (!observed) return null;
+    if (observed.ambiguous) return false;
+    const expected = scoped.sent[turn];
+    if (observed.layout === 'classic') return observed.text === expected;
+    if (observed.layout === 'lines') return observed.text === expected || observed.text.trimEnd() === expected.trimEnd();
+    return observed.text.trim() ? observed.text.trim() === expected.trim() : null;
   }
 
   function prefixMatches(turn) {
@@ -285,6 +324,7 @@
     return {
       conflict,
       enable: enable[0],
+      disable: disable[0],
       composer: !conflict && disable.length === 1,
       history: !conflict && headers.length === 1 && tempHeaderRe.test(headers[0].innerText.trim()),
     };
@@ -319,7 +359,7 @@
       hasTemporaryToggle: Boolean(mode.enable || mode.composer),
       hasTaskPicker: Boolean(tp.active || tp.switchToTask),
       modeButtonText: (button?.innerText ?? '').trim(),
-      models: options.filter(({ option }) => option?.group === 'model').map(({ option }) => option.value),
+      models: options.filter(({ element, option }) => enabled(element) && option?.group === 'model').map(({ option }) => option.value),
       path,
       viewport: viewportInfo(),
     };
@@ -351,7 +391,7 @@
   if (operation === 'ready') {
     if (!sessionThread && (responses.length || queries)) return error('fresh_chat_required');
     if (signedOut()) return { ready: false, login: document.readyState === 'complete' };
-    if (sessionThread && document.readyState !== 'complete') return { ready: false };
+    if (sessionThread && (document.readyState !== 'complete' || !queries || queries !== responses.length || all(S.stopButton).length)) return { ready: false };
     if (!button || !editor) return { ready: false, viewport: viewportInfo() };
     if (editor.textContent) return error('fresh_chat_required');
     document[requestDocument] = {
@@ -391,13 +431,50 @@
     return { active: false };
   }
 
+  if (operation === 'regular') {
+    if (signedOut()) return error('not_authenticated');
+    if (path !== expectedAppPath || queries || responses.length || !editor || editor.textContent
+        || scoped.session || scoped.task || taskPicker().active) return error('fresh_chat_required');
+    const mode = temporaryMode();
+    if (!mode.conflict && enabled(mode.enable) && !mode.composer && !mode.history) {
+      scoped.regular = true;
+      scoped.regularInitialPicker = {
+        text: stripIconLines(button?.innerText ?? '').join('\n').trim(),
+        accessible: button?.getAttribute('aria-label') ?? '',
+      };
+      return { active: true };
+    }
+    if (!mode.conflict && mode.composer && !mode.history && !scoped.regularRequested && enabled(mode.disable)) {
+      scoped.regularRequested = true;
+      mode.disable.click();
+    }
+    return { active: false };
+  }
+
+  if (operation === 'regular-readback') {
+    // A fresh, already loaded session is read only until every submitted prompt is matched.
+    const prompts = args.prompts;
+    if (!scoped.session || !sessionThread || !Array.isArray(prompts) || !prompts.length
+        || !Array.isArray(args.queryTexts) || args.queryTexts.length !== prompts.length
+        || args.queryTexts.some(text => typeof text !== 'string') || taskPicker().active
+        || prompts.some(prompt => typeof prompt !== 'string') || queries !== prompts.length
+        || responses.length !== prompts.length || all(S.stopButton).length || !editor || editor.textContent) return error('unsafe_page');
+    scoped.sent = prompts.slice();
+    scoped.baseQueries = 0;
+    scoped.baseResponses = 0;
+    if (!prefixMatches(prompts.length) || prompts.some((_, i) => recordedQueryText(i)?.text !== args.queryTexts[i])) return error('prompt_mismatch');
+    scoped.regular = true;
+    scoped.regularPickerRecovered = true;
+    return { confirmed: true };
+  }
+
   if (operation === 'open-menu') {
     if (!enabled(button) || radios.length || all(S.overlayMenuItem).length) return { clicked: false };
     button.click();
     return { clicked: true };
   }
   if (operation === 'menu') {
-    const group = (name) => options.filter(({ option }) => option?.group === name)
+    const group = (name) => options.filter(({ element, option }) => enabled(element) && option?.group === name)
       .map(({ element, option }) => [option.value, element.getAttribute('aria-checked') === 'true']);
     return { models: group('model'), efforts: group('effort') };
   }
@@ -412,24 +489,53 @@
     return { clicked: true };
   }
 
-  const modeHeaderRe = rx('modeButtonHeader', '^(?:Gemini)?\\s*(Carbon|Neon|Hydrogen)\\s*([中高低]|Low|Medium|High)?$', 'u');
-  function selectionOnButton() {
-    const cleanLines = stripIconLines(button?.innerText ?? '');
-    const text = cleanLines.join('\n').trim();
-    if (scoped.task) return args.effort === 'default' && 'gemini-4-' + text.toLowerCase() === args.model;
+  const modeHeaderRe = rx('modeButtonHeader', '^(?:Gemini)?\\s*(?:4\\s+)?(Carbon|Neon|Hydrogen|Helium|氦)\\s*([中高低]|Low|Medium|High)?$', 'u');
+  const autoHeaderRe = rx('autoOption', '^(?:Auto|自动)$');
+  function automaticSelection(text) {
+    return autoHeaderRe.test(text.trim().replace(/^Gemini\s+/iu, ''));
+  }
+  function readSelectionHeader(text) {
+    if (automaticSelection(text)) return { model: 'gemini-auto', effort: 'auto' };
     const header = modeHeaderRe.exec(text);
     if (header) {
-      const accessible = button.getAttribute('aria-label') ?? '';
-      if (accessible.startsWith('打开模式选择器')
-          && accessible.replace(/ /gu, '') !== `打开模式选择器，当前模式为“${text.replace(/ /gu, '')}”`) return false;
-      return `gemini-4-${header[1].toLowerCase()}` === args.model
-        && readMenuOption(header[2] ?? '低', manifest)?.value === args.effort;
+      return { model: modelId(header[1]), effort: header[2] ? readMenuOption(header[2], manifest)?.value : null };
     }
-    const tokens = cleanLines.flatMap((line) => line.split(/\s+/u)).filter(Boolean);
+    const tokens = text.split(/\s+/u).filter(Boolean);
     if (tokens.length > 1 && (tokens[0] === '4' || /^Gemini$/iu.test(tokens[0]))) tokens.shift();
     const [model, effort, unexpected] = tokens;
-    const shown = readMenuOption(effort ?? '', manifest)?.value ?? (effort ? null : 'low');
-    return !unexpected && `gemini-4-${model?.toLowerCase()}` === args.model && shown === args.effort;
+    const id = modelId(model);
+    if (unexpected || !['gemini-4-carbon', 'gemini-4-neon', 'gemini-4-hydrogen'].includes(id)) return null;
+    const shown = effort ? readMenuOption(effort, manifest)?.value : null;
+    return effort && !shown ? null : { model: id, effort: shown };
+  }
+  function matchesSelectionHeader(text) {
+    const selected = readSelectionHeader(text);
+    return selected?.model === args.model && (selected.effort ?? 'low') === args.effort;
+  }
+  const buttonLabel = stripIconLines(button?.innerText ?? '').join('\n').trim();
+  const accessibleLabel = button?.getAttribute('aria-label') ?? '';
+  const selectedLabel = /^(?:已选模型：|Selected model:\s*)(.*)$/iu.exec(accessibleLabel)?.[1].trim();
+  function fixedPickerPair(text, accessible) {
+    const a = readSelectionHeader(text);
+    const b = readSelectionHeader(/^(?:已选模型：|Selected model:\s*)(.*)$/iu.exec(accessible)?.[1].trim() ?? '');
+    if (!a || !b || a.model === 'gemini-auto' || a.model !== b.model || (a.effort ?? 'low') !== (b.effort ?? 'low')) return null;
+    return `${a.model}/${a.effort ?? 'low'}`;
+  }
+  function selectionOnButton() {
+    if (scoped.task) return args.effort === 'default' && modelId(buttonLabel) === args.model;
+    if (accessibleLabel.startsWith('打开模式选择器')
+        && accessibleLabel.replace(/ /gu, '') !== `打开模式选择器，当前模式为“${buttonLabel.replace(/ /gu, '')}”`) return false;
+    return matchesSelectionHeader(buttonLabel) && (selectedLabel === undefined || matchesSelectionHeader(selectedLabel));
+  }
+  function explicitSelectionConflict() {
+    return [buttonLabel, selectedLabel ?? ''].some(label => {
+      const selected = readSelectionHeader(label);
+      return selected && (selected.model !== args.model || (selected.effort && selected.effort !== args.effort));
+    });
+  }
+  function selectionMismatch() {
+    return error('selection_mismatch', automaticSelection(buttonLabel) || automaticSelection(selectedLabel ?? '') ? 'selected_model_auto'
+      : scoped.regular ? (modeButtons.length > 1 ? 'selector_ambiguous' : 'selector_mismatch') : undefined);
   }
 
   if (operation === 'verify-selection') {
@@ -539,11 +645,14 @@
     const mode = temporaryMode();
     if (scoped.task) {
       if (args.turn !== 0 || !taskPicker().active || mode.composer || mode.history) return error('task_unavailable');
+    } else if (scoped.regular) {
+      if (mode.conflict || mode.composer || mode.history || taskPicker().active
+          || (args.turn === 0 ? path !== expectedAppPath || !enabled(mode.enable) : !boundRegularThread)) return error('unsafe_page');
     } else if (!scoped.session && (!scoped.temporary || !(args.turn === 0 ? mode.composer : mode.history))) {
       return error('temporary_unavailable');
     }
     if (radios.length || all(S.overlayMenuItem).length) return error('unsafe_ui');
-    if (!selectionOnButton()) return error('selection_mismatch');
+    if (!selectionOnButton()) return selectionMismatch();
     if (!editor) return error('prompt_mismatch');
     if (operation === 'fill') {
       if (editor.textContent) return error(scoped.task ? 'fresh_chat_required' : 'prompt_mismatch');
@@ -577,35 +686,74 @@
   if (operation === 'state') {
     if (signedOut()) return error('not_authenticated');
     const mode = temporaryMode();
-    if (!scoped.task && !scoped.session && (!scoped.temporary || mode.enable || mode.conflict)) return error('temporary_unavailable');
-    if (button && !selectionOnButton()) return error('selection_mismatch');
+    if (scoped.regular && (mode.conflict || mode.composer || mode.history || taskPicker().active)) return error('unsafe_page');
+    if (!scoped.task && !scoped.session && !scoped.regular && (!scoped.temporary || mode.enable || mode.conflict)) return error('temporary_unavailable');
+    const selectionConfirmed = Boolean(button && selectionOnButton());
+    if (permanent && !selectionConfirmed) return permanent;
     if (scoped.sent.length !== args.turn + 1) return error('unsafe_page');
     if (!prefixMatches(args.turn)) return error('prompt_mismatch');
     const expQ = (scoped.baseQueries ?? 0) + args.turn + 1;
     const expR = (scoped.baseResponses ?? 0) + args.turn + 1;
     const queryMatches = queries === expQ ? recordedQueryMatches(args.turn) : null;
+    const generating = all(S.stopButton).length > 0;
+    if (newThread && (scoped.regular || queryMatches)) {
+      if (scoped.regular && !scoped.thread) scoped.regularThreadObservedAt = Date.now();
+      scoped.thread = path;
+    }
+    // The new conversation may briefly unmount or partially repaint the model selector during a route change.
+    // Observe the same submitted turn, but expose no answer until the selector is visible again.
+    const initialPair = scoped.regularInitialPicker && fixedPickerPair(scoped.regularInitialPicker.text, scoped.regularInitialPicker.accessible);
+    const hydratingPicker = !!(scoped.regular && args.turn === 0 && scoped.thread && queryMatches === true
+      && !scoped.regularPickerRecovered && (scoped.regularPickerDrift || (generating && Date.now() - scoped.regularThreadObservedAt <= 12000))
+      && initialPair && initialPair !== `${args.model}/${args.effort}` && fixedPickerPair(buttonLabel, accessibleLabel) === initialPair);
+    if (hydratingPicker) scoped.regularPickerDrift = true;
+    if (selectionConfirmed && scoped.regularPickerDrift) scoped.regularPickerRecovered = true;
+    const selectionPending = Boolean(scoped.regular && !selectionConfirmed && modeButtons.length <= 1 && (!explicitSelectionConflict() || hydratingPicker));
+    const hoverRect = selectionPending ? editor?.getBoundingClientRect?.() : null;
+    const selectorHover = hoverRect && hoverRect.width > 0 && hoverRect.height > 0
+      && hoverRect.x + hoverRect.width / 2 >= 0 && hoverRect.x + hoverRect.width / 2 < window.innerWidth
+      && hoverRect.y + hoverRect.height / 2 >= 0 && hoverRect.y + hoverRect.height / 2 < window.innerHeight
+      ? { x: hoverRect.x + hoverRect.width / 2, y: hoverRect.y + hoverRect.height / 2 } : null;
+    // A visible server limit or block may accompany a reset of the model picker.
+    if (!selectionPending && !selectionConfirmed) return permanent ?? selectionMismatch();
     const taskPermRe = rx('taskPermissionLabels', '^(?:接管|允许|始终允许|仅允许一次|Take control|Allow|Always allow|Allow once)$');
     if (scoped.task && all('button').some(e => taskPermRe.test(label(e)))) return error('task_permission');
-    if (taskThread && queryMatches) scoped.thread = path;
-    const verified = scoped.task ? Boolean(scoped.thread) : (scoped.session ? true : mode.history);
-    const generating = all(S.stopButton).length > 0;
+    const verified = scoped.task || scoped.regular ? Boolean(scoped.thread) : (scoped.session ? true : mode.history);
     if (banner && queryMatches === false) return error('prompt_mismatch');
     const latest = responses.length === expR ? responses.at(-1) : null;
-    const complete = verified && !generating && queryMatches && responses.length === expR
+    const responseComplete = verified && !generating && queryMatches === true && responses.length === expR
       && Boolean(latest && all(S.completeActions, latest)
         .some((element) => !element.closest(S.completeActionExclusions)));
-    if (banner && (permanent || (!complete && !(generating && queryMatches && (mode.history || scoped.session))))) return banner;
+    const complete = !selectionPending && responseComplete;
+    const readbackNeeded = hydratingPicker && responseComplete;
+    if (banner && (permanent || (!complete && !(generating && queryMatches && (mode.history || scoped.session || (scoped.regular && verified)))))) return banner;
 
     // Render body both on complete AND incrementally while streaming when latest response exists.
-    const shouldRenderBody = complete || (Boolean(args.streaming) && verified && queryMatches === true && Boolean(latest));
+    const shouldRenderBody = readbackNeeded || (!selectionPending && (complete || (Boolean(args.streaming) && verified && queryMatches === true && Boolean(latest))));
     const mdNodes = latest ? all(S.responseMarkdown, latest)
       .filter((element) => !element.closest(S.nestedMarkdownExclusions)) : [];
-    const effectiveRoots = mdNodes.length ? mdNodes : (latest ? [latest] : []);
+    let effectiveRoots = mdNodes;
+    if (!mdNodes.length && latest) {
+      if (latest.matches(S.reactResponse ?? 'section[data-test-id="model-response"]')) {
+        // In the React UI the answer is a single direct sibling before the action toolbar.
+        // The disclaimer follows the toolbar and must never be included in the answer.
+        const bars = all(S.responseActionBar ?? '[data-testid="chat-response-action-bar"][role="toolbar"]', latest)
+          .filter((element) => element.parentElement === latest);
+        const candidate = bars.length === 1 ? bars[0].previousElementSibling : null;
+        if (candidate === latest.firstElementChild && candidate?.tagName === 'DIV' && visible(candidate)) {
+          effectiveRoots = [candidate];
+        }
+      } else {
+        effectiveRoots = [latest];
+      }
+    }
     const roots = shouldRenderBody ? effectiveRoots : [];
-    const body = roots.map((root) => renderMarkdown(root, visible, S.excludedMarkdown)).filter(Boolean).join('\n\n');
+    const renderedRoots = roots.map((root) => renderMarkdown(root, visible, S.excludedMarkdown));
+    const renderedBody = renderedRoots.includes(null) ? '' : renderedRoots.filter(Boolean).join('\n\n');
+    const body = selectionPending ? '' : renderedBody;
 
     let thoughts = '';
-    if (args.includeThoughts && latest && S.thoughtsContainer) {
+    if ((!selectionPending || readbackNeeded) && args.includeThoughts && latest && S.thoughtsContainer) {
       const tRoots = all(S.thoughtsContainer, latest).filter((el, idx, arr) => !arr.some((other, oi) => oi !== idx && other.contains(el)));
       thoughts = tRoots.map((root) => renderMarkdown(root, visible, S.thoughtsExcluded)).filter(Boolean).join('\n\n');
     }
@@ -629,7 +777,7 @@
     }
     const mdLen = mdNodes.length
       ? mdNodes.reduce((n, el) => n + (el.textContent || '').trim().length, 0)
-      : (latest ? renderMarkdown(latest, visible, S.excludedMarkdown).length : 0);
+      : (shouldRenderBody ? body.length : effectiveRoots.reduce((n, root) => n + (renderMarkdown(root, visible, S.excludedMarkdown) ?? '').length, 0));
     const thoughtLen = (latest && S.thoughtsContainer)
       ? all(S.thoughtsContainer, latest)
           .filter((el, idx, arr) => !arr.some((other, oi) => oi !== idx && other.contains(el)))
@@ -648,9 +796,18 @@
       queries: queries - (scoped.baseQueries ?? 0),
       responses: responses.length - (scoped.baseResponses ?? 0),
       complete,
+      selectionPending,
+      hydratingPicker,
+      regularPickerDrift: Boolean(scoped.regularPickerDrift),
+      selectorHover,
       generating,
       body,
-      thoughts,
+      thoughts: selectionPending ? '' : thoughts,
+      readbackNeeded,
+      candidateBody: readbackNeeded ? renderedBody : '',
+      candidateThoughts: readbackNeeded ? thoughts : '',
+      candidateQueries: readbackNeeded ? scoped.sent.map((_, i) => recordedQueryText(i)?.text ?? null) : [],
+      queryTexts: args.needQuerySnapshot && scoped.regular && queryMatches === true ? scoped.sent.map((_, i) => recordedQueryText(i)?.text ?? null) : [],
       liveChars,
       thoughtRawChars,
       queryMatches,

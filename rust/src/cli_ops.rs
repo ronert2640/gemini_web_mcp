@@ -24,7 +24,7 @@ use crate::config::{
     discover_chrome_binary, ensure_private_dir, generate_gateway_token, home_dir, is_loopback_host,
     load_merged_env, parse_cdp_url, parse_env_file, resolve_token_with_fallback,
     validate_proxy_url, which_in_path, write_private_file, GwmConfig, DEFAULT_CDP_URL,
-    DEFAULT_GATEWAY_HOST, DEFAULT_GATEWAY_PORT, DEFAULT_SLOTS,
+    DEFAULT_GATEWAY_HOST, DEFAULT_GATEWAY_PORT, DEFAULT_SLOTS, DEFAULT_TIMEOUT_SEC, CDP_TIMEOUT_ENV_KEYS,
 };
 use crate::protocol::{validate_token, GwError, MAX_WORKERS};
 use crate::selectors::load_selectors;
@@ -541,6 +541,9 @@ pub async fn run_up(
         if let Some(ref sel) = cfg.selectors_file {
             cmd.env("GWM_SELECTORS_FILE", sel);
         }
+        for key in CDP_TIMEOUT_ENV_KEYS {
+            if let Some(value) = env.get(*key) { cmd.env(key, value); }
+        }
 
         let child = cmd
             .spawn()
@@ -766,7 +769,7 @@ async fn run_login_full(
         slots: DEFAULT_SLOTS,
         pace_file: default_state_dir().join("pace"),
         proxy_url: String::new(),
-        timeout_sec: 600,
+        timeout_sec: DEFAULT_TIMEOUT_SEC,
         prompt_ref_dir: None,
         selectors_file: None,
     });
@@ -1207,7 +1210,7 @@ pub fn run_connect(
         slots: DEFAULT_SLOTS,
         pace_file: default_state_dir().join("pace"),
         proxy_url: String::new(),
-        timeout_sec: 600,
+        timeout_sec: DEFAULT_TIMEOUT_SEC,
         prompt_ref_dir: None,
         selectors_file: None,
     });
@@ -1330,6 +1333,7 @@ pub fn run_connect(
                         "gemini-4-carbon-task": {"name": "Gemini 4 Carbon (Task)"},
                         "gemini-4-neon-chat-high": {"name": "Gemini 4 Neon (Chat High)"},
                         "gemini-4-hydrogen-chat-high": {"name": "Gemini 4 Hydrogen (Chat High)"},
+                        "gemini-auto": {"name": "Gemini Auto (Temporary Chat)", "reasoning": false},
                     }
                 })
             };

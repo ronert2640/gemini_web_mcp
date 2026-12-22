@@ -75,6 +75,14 @@ env = {{
     "response": prompt,
     "usage": None,
 }}
+if "timeout-budget-fixture" in prompt:
+    env["response"] = str(req["timeout_sec"])
+if "watchdog-budget-fixture" in prompt:
+    env["response"] = str(req.get("first_signal_timeout_sec", req["timeout_sec"])) + "/" + str(req.get("stalled_progress_timeout_sec", req["timeout_sec"]))
+if req.get("mode") == "regular":
+    env["session_id"] = "/app/regularthread1234"
+elif req.get("mode") == "session":
+    env["session_id"] = req["session_id"]
 sys.stdout.write(json.dumps(env, ensure_ascii=False, separators=(",", ":")) + "\n")
 sys.stdout.flush()
 "#,
@@ -103,6 +111,10 @@ impl RunningGateway {
             .env_remove("GWM_GATEWAY_TOKEN")
             .env_remove("GW_PACE_FILE")
             .env_remove("GWM_PACE_FILE")
+            .env_remove("GWM_TIMEOUT_SEC")
+            .env_remove("GWM_FIRST_SIGNAL_TIMEOUT_SEC")
+            .env_remove("GWM_STALLED_PROGRESS_TIMEOUT_SEC")
+            .env("GWM_CONFIG_DIR", worker.parent().unwrap())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -237,6 +249,50 @@ fn wait_for_file(path: &Path, timeout: Duration) {
 }
 
 #[test]
+fn gateway_inference_and_mcp_default_to_3600_with_explicit_larger_cap() {
+    let tmp = TempDir::new().unwrap();
+    let worker = create_mock_worker(tmp.path(), "worker-1");
+    let gw = RunningGateway::start(&worker, &["--timeout-sec", "7200"]);
+    let auth = format!("Bearer {TOKEN}");
+    let base_headers = [("Authorization", auth.as_str()), ("Content-Type", "application/json")];
+    let body = serde_json::to_vec(&json!({"model":"gemini-4-carbon","messages":[{"role":"user","content":"timeout-budget-fixture"}]})).unwrap();
+    let result = raw_http(gw.port, "POST", "/raw/v1/chat/completions", &base_headers, Some(&body));
+    assert_eq!(result.json()["choices"][0]["message"]["content"], "3600");
+    let result = raw_http(gw.port, "POST", "/raw/v1/chat/completions", &[("Authorization", &auth), ("Content-Type", "application/json"), ("X-GW-Timeout-Sec", "5400")], Some(&body));
+    assert_eq!(result.json()["choices"][0]["message"]["content"], "5400");
+    let watchdog = serde_json::to_vec(&json!({"model":"gemini-4-carbon","messages":[{"role":"user","content":"watchdog-budget-fixture"}]})).unwrap();
+    let result = raw_http(gw.port, "POST", "/raw/v1/chat/completions", &base_headers, Some(&watchdog));
+    assert_eq!(result.json()["choices"][0]["message"]["content"], "3600/3600");
+    let result = raw_http(gw.port, "POST", "/raw/v1/chat/completions", &[("Authorization", &auth), ("Content-Type", "application/json"), ("X-GW-First-Signal-Timeout-Sec", "0"), ("X-GW-Stalled-Timeout-Sec", "123")], Some(&watchdog));
+    assert_eq!(result.json()["choices"][0]["message"]["content"], "0/123");
+    let env_file = tmp.path().join("gateway.env");
+    fs::write(&env_file, "GWM_FIRST_SIGNAL_TIMEOUT_SEC=5000\nGWM_STALLED_PROGRESS_TIMEOUT_SEC=0\n").unwrap();
+    fs::set_permissions(&env_file, fs::Permissions::from_mode(0o600)).unwrap();
+    let configured = RunningGateway::start(&worker, &["--timeout-sec", "7200", "--first-signal-timeout-sec", "5400"]);
+    let result = raw_http(configured.port, "POST", "/raw/v1/chat/completions", &base_headers, Some(&watchdog));
+    assert_eq!(result.json()["choices"][0]["message"]["content"], "5400/0");
+    let result = raw_http(configured.port, "POST", "/raw/v1/chat/completions", &[("Authorization", &auth), ("Content-Type", "application/json"), ("X-GW-First-Signal-Timeout-Sec", "0"), ("X-GW-Stalled-Timeout-Sec", "123")], Some(&watchdog));
+    assert_eq!(result.json()["choices"][0]["message"]["content"], "0/123");
+    let schema = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"})).unwrap();
+    let r = raw_http(gw.port, "POST", "/mcp", &base_headers, Some(&schema)).json();
+    let input = &r["result"]["tools"][0]["inputSchema"];
+    assert_eq!(input["properties"]["timeout_sec"]["default"], 3600);
+    assert_eq!(input["properties"]["timeout_sec"]["maximum"], 7200);
+    assert!(!input["required"].as_array().unwrap().contains(&json!("timeout_sec")));
+    for (explicit, header, expected) in [(None, None, "3600"), (Some(5400), None, "5400"), (None, Some("120"), "120"), (None, Some("5400"), "5400")] {
+        let mut args = json!({"prompt":"timeout-budget-fixture","model":"gemini-4-carbon"});
+        if let Some(value) = explicit { args["timeout_sec"] = json!(value); }
+        let body = serde_json::to_vec(&json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"gemini_ask","arguments":args}})).unwrap();
+        let mut headers = base_headers.to_vec();
+        if let Some(value) = header { headers.push(("X-GW-Timeout-Sec", value)); }
+        let result = raw_http(gw.port, "POST", "/mcp", &headers, Some(&body)).json();
+        assert_eq!(result["result"]["isError"], false);
+        let inner: Value = serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(inner["response"], expected);
+    }
+}
+
+#[test]
 fn gateway_e2e_routes_headers_auth_raw_prompt_ref_dedup_and_errors() {
     let tmp = TempDir::new().unwrap();
     let ref_dir = tmp.path().join("refs");
@@ -269,7 +325,7 @@ fn gateway_e2e_routes_headers_auth_raw_prompt_ref_dedup_and_errors() {
             .iter()
             .map(|m| m["id"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(ids, vec!["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]);
+        assert_eq!(ids, vec!["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-auto"]);
         assert_eq!(r.json()["data"][0]["owned_by"], "gemini-web-mcp");
     }
 
@@ -372,6 +428,21 @@ fn gateway_e2e_routes_headers_auth_raw_prompt_ref_dedup_and_errors() {
         "exact verbatim \"raw\" line\n2"
     );
     assert!(tmp.path().join("expect_json.calls").exists());
+
+    // Model-only clients such as Magpie explicitly opt into saved history through the suffix.
+    let regular = serde_json::to_vec(&json!({
+        "model": "gemini-4-neon-regular",
+        "reasoning_effort": "medium",
+        "messages": [{"role": "user", "content": "regular alias fixture"}]
+    })).unwrap();
+    let r = raw_http(gw.port, "POST", "/raw/v1/chat/completions",
+        &[("Authorization", &auth), ("Content-Type", "application/json"), ("X-GW-Timeout-Sec", "30")],
+        Some(&regular));
+    assert_eq!(r.status, 200);
+    assert_eq!(r.header("X-GW-Model"), Some("gemini-4-neon"));
+    assert_eq!(r.header("X-GW-Mode"), Some("regular"));
+    assert_eq!(r.header("X-GW-Effort"), Some("medium"));
+    assert_eq!(r.json()["choices"][0]["message"]["content"], "regular alias fixture");
 
     // 4. --allow-prompt-ref on /raw/ resolves and unlinks (single-use)
     let ref_id = "11111111-2222-4333-8444-555555555555";
@@ -517,6 +588,50 @@ fn gateway_e2e_routes_headers_auth_raw_prompt_ref_dedup_and_errors() {
     );
     assert_eq!(r.status, 200);
     assert_eq!(r.json()["result"]["isError"], false);
+
+    let auto_call = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+        "params": {"name": "gemini_ask", "arguments": {"prompt": "auto-mcp-ok", "model": "gemini-auto", "mode": "chat", "timeout_sec": 30}}
+    })).unwrap();
+    let r = raw_http(gw.port, "POST", "/mcp", &[("Authorization", &auth), ("Content-Type", "application/json")], Some(&auto_call));
+    assert_eq!(r.status, 200);
+    let result = r.json();
+    assert_eq!(result["result"]["isError"], false);
+    let envelope: Value = serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(envelope["model"], "gemini-auto");
+    assert_eq!(envelope["effort"], "auto");
+    assert_eq!(envelope["usage"], Value::Null);
+    assert_eq!(envelope["response"], "auto-mcp-ok");
+
+    let invalid_auto_call = serde_json::to_vec(&json!({
+        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+        "params": {"name": "gemini_ask", "arguments": {"prompt": "must reject", "model": "gemini-auto", "effort": "high", "timeout_sec": 30}}
+    })).unwrap();
+    let r = raw_http(gw.port, "POST", "/mcp", &[("Authorization", &auth), ("Content-Type", "application/json")], Some(&invalid_auto_call));
+    assert_eq!(r.json()["error"]["code"], -32602);
+
+    for (mode, model, effort, session_id) in [
+        ("regular", "gemini-4-carbon", "high", None),
+        ("session", "gemini-4-neon", "medium", Some("/u/1/app/regularthread1234")),
+    ] {
+        let mut arguments = json!({"prompt": "fixed model fixture", "model": model, "effort": effort, "mode": mode, "timeout_sec": 30});
+        if let Some(sid) = session_id {
+            arguments["session_id"] = json!(sid);
+        }
+        let call = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "gemini_ask", "arguments": arguments}})).unwrap();
+        let r = raw_http(gw.port, "POST", "/mcp", &[("Authorization", &auth), ("Content-Type", "application/json")], Some(&call));
+        let result = r.json();
+        assert_eq!(result["result"]["isError"], false);
+        let env: Value = serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(env["model"], model);
+        assert_eq!(env["effort"], effort);
+        assert_eq!(env["session_id"], "/app/regularthread1234");
+    }
+    for (mode, sid) in [("session", Value::Null), ("session", json!(123)), ("regular", json!("/app/regularthread1234")), ("chat", json!("/app/regularthread1234"))] {
+        let call = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "gemini_ask", "arguments": {"prompt": "must reject", "model": "gemini-4-carbon", "effort": "high", "mode": mode, "session_id": sid, "timeout_sec": 30}}})).unwrap();
+        let r = raw_http(gw.port, "POST", "/mcp", &[("Authorization", &auth), ("Content-Type", "application/json")], Some(&call));
+        assert_eq!(r.json()["error"]["code"], -32602);
+    }
 }
 
 #[test]
@@ -636,6 +751,24 @@ fn gwm_ask_cli_end_to_end_and_expect_json_alias() {
     assert_eq!(v["response"], "hello from gwm ask CLI");
     assert_eq!(v["usage"], Value::Null);
     assert!(tmp.path().join("expect_json.calls").exists());
+}
+
+#[test]
+fn gwm_ask_stream_prints_verified_final_when_worker_has_no_text_deltas() {
+    let tmp = TempDir::new().unwrap();
+    let worker = create_mock_worker(tmp.path(), "worker-1");
+    let mut child = Command::new(gwm_bin())
+        .args(["ask", "--worker", worker.to_str().unwrap(), "--model", "gemini-auto", "--stream", "--timeout-sec", "30"])
+        .env_remove("GW_PACE_FILE")
+        .env_remove("GWM_PACE_FILE")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn().unwrap();
+    child.stdin.take().unwrap().write_all(b"verified final text").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(output.stdout, b"verified final text\n");
 }
 
 #[test]
@@ -1059,6 +1192,12 @@ fn p1_06_chat_suffix_effort_conflicts_empty_effort_and_gwm_ask_task_suffix() {
     assert_eq!(v["model"], "gemini-4-carbon");
     assert_eq!(v["effort"], "default");
     assert_eq!(v["response"], "ask-task-no-mode");
+    let out = run_ask(&["--model", "gemini-4-neon-regular", "--effort", "medium", "--timeout-sec", "30"], b"ask-regular-no-mode");
+    assert!(out.status.success(), "stderr: {}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["model"], "gemini-4-neon");
+    assert_eq!(v["effort"], "medium");
+    assert_eq!(v["session_id"], "/app/regularthread1234");
     let task_calls = fs::read_to_string(tmp.path().join("task.calls")).unwrap();
     assert!(task_calls.lines().any(|l| l == "ask-task-no-mode"));
 

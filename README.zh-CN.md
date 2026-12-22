@@ -46,8 +46,8 @@ gwm connect claude --write        # 或: gwm launch claude | gwm connect codex -
   - **Anthropic Messages**（`/v1/messages`、`/raw/v1/messages`、`/v1/messages/count_tokens`，支持 `x-api-key` 鉴权、`thinking` 块与诚实 `usage: null` / `input_tokens: null`）
   - Gemini 原生协议（`streamGenerateContent?alt=sse`、`generateContent`、`x-goog-api-key`）
   - **默认开启实时增量流式**：在原生 CDP 路径下边生成边推增量 delta（`X-GW-Include-Thoughts: 1` 同步流式推送思考过程）；当命中 `X-GW-Expect-Json: 1`、`X-GW-Verified-Stream: 1`、`--tool-bridge` 或 `mode="task"` 时自动切回严格校验后输出 SSE。
-- **无损 Harness 网关（`/raw/` + `/text/` + Prompt-Ref 旁路）**：自动剥离 Pi 空白系统提示词、Codex `<environment_context>`、AGY `<USER_REQUEST>` 外壳并逐字节透传；多轮对话采用随机 Nonce 分隔符帧（`<<<GW_MSG_{nonce} role=...>>>`）；暴露完整 21 个模型变体目录；支持 `--allow-prompt-ref <dir>`（`GW_PROMPT_REF:<id>:<sha256>`）配合 `O_NOFOLLOW`、`0700`/UID 校验、SHA-256 与即读即删。
-- **双通道原生 Rust CDP + 暖标签页池 + 默认节流**：内置中英双语 `selectors.json`（支持 `GWM_SELECTORS_FILE` 热覆盖）与 `page.js`，通过 `Network.enable` 精准被动监听顶层文档 / `StreamGenerate` HTTP 429 与未登录跳转（绝不读取 Cookie），`LocalCdpPool` 默认启用 `$GWM_STATE_DIR/pace` 共享节流防突发 429（设 `GWM_PACE_FILE=off` 可关闭），支持暖标签页池（`--warm-pool`）、24,000 UTF-16 安全分片与 UUID 确认、临时对话 5 次指数退避重试（原生 Task 与 Session 永不自动重放）、可选 `session_id` 会话复用以及含超时路径在内的 12 秒 `/json/list` 消失验证关闭（`GW_CLEANUP_FAILED`）。
+- **无损 Harness 网关（`/raw/` + `/text/` + Prompt-Ref 旁路）**：自动剥离 Pi 空白系统提示词、Codex `<environment_context>`、AGY `<USER_REQUEST>` 外壳并逐字节透传；多轮对话采用随机 Nonce 分隔符帧（`<<<GW_MSG_{nonce} role=...>>>`）；暴露 4 个基础模型 ID，并支持既有别名；支持 `--allow-prompt-ref <dir>`（`GW_PROMPT_REF:<id>:<sha256>`）配合 `O_NOFOLLOW`、`0700`/UID 校验、SHA-256 与即读即删。
+- **双通道原生 Rust CDP + 暖标签页池 + 默认节流**：内置中英双语 `selectors.json`（支持 `GWM_SELECTORS_FILE` 热覆盖）与 `page.js`，通过 `Network.enable` 精准被动监听顶层文档 / `StreamGenerate` HTTP 429 与未登录跳转（绝不读取 Cookie），`LocalCdpPool` 默认启用 `$GWM_STATE_DIR/pace` 共享节流防突发 429（设 `GWM_PACE_FILE=off` 可关闭），支持暖标签页池（`--warm-pool`）、24,000 UTF-16 安全分片与 UUID 确认、临时对话 5 次指数退避重试（原生 Task、Regular 与 Session 永不自动重放）、可选 `session_id` 会话复用以及含超时路径在内的 12 秒 `/json/list` 消失验证关闭（`GW_CLEANUP_FAILED`）。
 - **开箱即用 CLI + 内置一键临时网页/扫码登录**：提供 `gwm init`、`gwm up`（无桌面 Linux 自动优先通过 `xvfb-run` 以完整 X11 Chrome 模式启动，避免 `HeadlessChrome` 被 Google 拦截）、`gwm login`（支持 `--tunnel` 自动拉起官方校验版 `cloudflared` 临时隧道并输出终端二维码供手机扫码登录，或 `--web --web-host <LAN-IP>` 内网直连；内置 192 位隐身路径、CSWSH Origin/Host 校验、HiDPI 精准鼠标/触屏映射，页面极简仅保留「关闭链接」单按钮——验真登录后 10 秒倒计时自动关闭并销毁隧道，手动点击立即关闭；免设备码、免 VNC/nginx）、`gwm status`、`gwm doctor --probe-ui`、`gwm connect <claude|codex|pi|opencode|agy|mcp> --write`、`gwm launch claude`、`gwm relay install` 与可选安全加固 `gwm remote-mcp`（192 位隐身路径 + HMAC-SHA256 `gwm1.` 令牌 + 5 次失败 15 分钟 Fail2Ban）。
 - **诚实记账与零 Cookie 抽取**：全链路严格返回 `usage: null`，`EXECUTABLE = false`（`--tool-bridge` 仅合成供客户端人工批准的 XML 调用块），绝不抽取或解密浏览器 Cookie / Keychain。
 
@@ -251,6 +251,18 @@ gwm connect mcp --write         # Stdio MCP + 持久化任务
 
 ## Harness 集成示例
 
+为兼容 12 月 22 日新版网页的模型菜单，原有 API ID `gemini-4-hydrogen` 也识别 Helium（氦）选项。这是网页模型标签的兼容映射。
+
+如需网页的自动选模功能，请在临时对话中显式请求 `gemini-auto`，省略 `reasoning_effort` 或设为 `auto`。MCP 调用 `gemini_ask` 时可指定 `model="gemini-auto"`、`mode="chat"`、`effort="auto"`。响应标记为 Auto 选模模式，实际底层模型和思考等级由网页决定。指定具体模型的请求若无法确认选模，仍返回 `GW_SELECTION_MISMATCH`。普通模式首轮新线程加载时，若回显已记录的原固定模型及档位，等待期间不返回响应；恢复后重新核验两个菜单，必要时只读重新打开已保存的同一会话，核对已提交的可见问题文本、答案、模型和档位。
+
+需要手动指定模型和思考等级时，可显式使用 `mode="regular"` 创建保存于 Gemini 历史记录的普通对话。网页必须提供所请求的模型及 `low`、`medium`、`high` 中的思考等级；GWM 会在提交前和收集响应期间核验网页显示的选择。临时对话可能将选模重置为 Auto，默认仍使用临时对话。Magpie 等仅支持模型 ID 的客户端可显式选择 `gemini-4-carbon-regular`、`gemini-4-neon-regular` 或 `gemini-4-hydrogen-regular`，并指定支持的 `reasoning_effort`。本地 MCP 和非流式 CLI 返回普通对话的 `session_id`，后续可使用 `mode="session"` 和该 ID 继续对话；独立远端 MCP 暂不接受 `session_id`。普通对话及会话复用均不会自动重放请求。
+
+普通对话支持在 `timeout_sec` 总预算内自动恢复窗口。首次发送前遇到可重试故障时，可以重新打开干净的新窗口。已核对提交问题并绑定会话后，恢复仅重新打开同一条已保存会话，核对可见问题、模型、思考等级和稳定答案。默认预留最多总预算的三分之一且不超过 60 秒供恢复使用。请求头 `X-GW-Max-Retries: 0` 可关闭自动恢复及首次发送前的重试。
+
+```json
+{"model":"gemini-4-carbon","effort":"high","mode":"regular","prompt":"解释这个概念。","timeout_sec":180}
+```
+
 ### 1. Claude Code（Anthropic Messages 协议）
 
 ```bash
@@ -330,9 +342,19 @@ gwm connect agy
 | `GWM_SLOTS` | `5` | 并行浏览器槽位数量（`1..12`）。 |
 | `GWM_PACE_FILE` | `$GWM_STATE_DIR/pace` | 跨进程共享 `0600` 单调时钟节流与冷却文件，`LocalCdpPool` 默认自动开启（设 `off` 或 `none` 可关闭；兼容别名：`GW_PACE_FILE`）。 |
 | `GWM_PROXY_URL` | *（空）* | 可选本地 Chromium 代理地址（支持 `http://`、`https://`、`socks5://`、`socks5h://`）。 |
-| `GWM_TIMEOUT_SEC` | `600` | 默认单请求超时秒数（`1..7200`），可通过 `X-GW-Timeout-Sec` 按请求下调。 |
+| `GWM_TIMEOUT_SEC` | `3600` | 网关请求时限上限（`1..7200` 秒）。省略请求超时时使用 `min(3600, 上限)`；可通过 MCP `timeout_sec` 或 `X-GW-Timeout-Sec` 显式指定上限内的时限。 |
+| `GWM_FIRST_SIGNAL_TIMEOUT_SEC` | 跟随请求预算（通常 `3600`） | 静默推理首信号监测时限，`0` 禁用；请求头覆盖：`X-GW-First-Signal-Timeout-Sec`。 |
+| `GWM_STALLED_PROGRESS_TIMEOUT_SEC` | 跟随请求预算（通常 `3600`） | 推理进展停滞监测时限，`0` 禁用；请求头覆盖：`X-GW-Stalled-Timeout-Sec`。 |
+| `GWM_ACK_FIRST_SIGNAL_TIMEOUT_SEC` / `GWM_ACK_TURN_TIMEOUT_SEC` | `60` / `90` | 中间分片确认的首信号和完成时限，分别设 `0` 可禁用。 |
+| `GWM_STARTUP_TIMEOUT_SEC` / `GWM_MODE_SETTLE_TIMEOUT_SEC` | `60` / `12` | 浏览器启动和会话模式就绪时限。 |
+| `GWM_UPLOAD_TIMEOUT_SEC` / `GWM_SEND_TIMEOUT_SEC` | `60` / `15`（对话）、`20`（任务） | 附件上传和发送按钮就绪时限。 |
+| `GWM_UI_IDLE_TIMEOUT_SEC` | `45` | 非末尾分片的界面空闲监测，`0` 禁用。 |
+| `GWM_RECOVERY_RESERVE_SEC` / `GWM_RECOVERY_PROBE_TIMEOUT_SEC` | `60` / `20` | 普通会话恢复预留上限（同时限制在剩余总预算的三分之一内）及非末次窗口读回探测时限；最后一次使用剩余总预算。预留设 `0` 禁用主动重开。 |
+| `GWM_RETRY_MIN_REMAINING_SEC` | `0`（自动） | 新建窗口重试前所需最小剩余时间；自动值为重推理 30 秒、其他请求 45 秒。 |
 | `GWM_PROMPT_REF_DIR` | *（未启用）* | 可选私有 `0700` 目录，用于在 `/raw/` 路由上解析 `GW_PROMPT_REF:<id>:<sha256>`。 |
 | `GWM_SELECTORS_FILE` | *（内置）* | 可选外部 `selectors.json` 路径，覆盖内置 EN + zh-CN 页面选择器。 |
+
+推理总预算与短控制操作的时限独立。本地 HTTP 网关的请求头和请求体读取各有 10 秒时限，单次 CDP 控制操作通常为 2–30 秒，标签页验证关闭保留 12 秒清理时限。远端 MCP 的空闲关闭排除正在执行的工具调用，`remote-mcp start --timeout-sec` 可设置其上限。交互登录的 900 秒有效期与认证令牌有效期属于独立安全限制。Magpie 推理代理无额外 Node HTTP 响应或响应体超时。
 
 ---
 
@@ -348,6 +370,7 @@ gwm connect agy
 | `GW_BROWSER_UNAVAILABLE` | 502 | Chromium CDP 不可达或 WebSocket 断开。 | 运行 `gwm doctor` 或 `gwm up` 检查 `127.0.0.1:29229`。 |
 | `GW_NOT_AUTHENTICATED` | 502 | 检测到登录按钮或跳转 `accounts.google.com`。 | 运行 `gwm login` 在专用配置目录重新交互登录。 |
 | `GW_WEB_LIMIT` | 502 | 被动捕获 HTTP 429、配额横幅或 `/sorry/` 拦截页；自动写入 60 秒全槽位共享冷却。 | 等待冷却结束并降低 `GWM_SLOTS` 并发。 |
+| `GW_SELECTION_MISMATCH` | 502 | 网页显示的模型或思考等级发生变化，或无法核实。 | 在 Gemini 中确认模型可用性。如允许网页自动选模，请显式指定 `gemini-auto`。 |
 | `GW_CLEANUP_FAILED` | 502 | 创建的 CDP 标签页 12 秒内未能从 `/json/list` 消失。 | 检查 Chromium 状态，必要时执行 `gwm down && gwm up`。 |
 | `GW_TASK_REMOTE_UNKNOWN` | — | 原生任务已提交后在本地被取消，远端状态未知。 | 前往 Gemini Web 历史记录确认远端任务最终结果。 |
 
