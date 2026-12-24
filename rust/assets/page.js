@@ -242,6 +242,8 @@
     if (!observed) return null;
     if (observed.ambiguous) return false;
     const expected = scoped.sent[turn];
+    const pinned = scoped.regularQueries?.[turn];
+    if (pinned !== undefined && observed.text !== pinned) return false;
     if (observed.layout === 'classic') return observed.text === expected;
     if (observed.layout === 'lines') return observed.text === expected || observed.text.trimEnd() === expected.trimEnd();
     return observed.text.trim() ? observed.text.trim() === expected.trim() : null;
@@ -464,10 +466,14 @@
     scoped.baseResponses = 0;
     if (!prefixMatches(prompts.length) || prompts.some((_, i) => recordedQueryText(i)?.text !== args.queryTexts[i])) return error('prompt_mismatch');
     scoped.regular = true;
+    scoped.regularQueries = args.queryTexts.slice();
     scoped.regularPickerRecovered = true;
     return { confirmed: true };
   }
 
+  // A locked model still appears as an enabled radio. Its upgrade dialog replaces the menu.
+  if ((operation === 'open-menu' || operation === 'menu') && all('.cdk-overlay-pane').some(e => /^(?:解锁|Unlock)\s*(?:Carbon|Neon|Helium|Hydrogen|氦)\s*$/imu.test(e.innerText)
+        && /^(?:升级|Upgrade)$/imu.test(e.innerText))) return error('model_upgrade_required');
   if (operation === 'open-menu') {
     if (!enabled(button) || radios.length || all(S.overlayMenuItem).length) return { clicked: false };
     button.click();
@@ -480,6 +486,7 @@
   }
   const thinkingMenuRe = rx('thinkingMenu', '^(?:思考等级|Thinking level)(?:\\b|\\s|$)');
   if (operation === 'model' || operation === 'effort' || operation === 'effort-menu') {
+    if (scoped.regular && scoped.sent.length && operation !== 'effort-menu') return { clicked: false };
     const choices = operation === 'effort-menu'
       ? all(S.overlayMenuItem).filter((item) => stripIconLines(item.innerText).some((line) => thinkingMenuRe.test(line)))
       : options.filter(({ option }) => option?.group === operation && option.value === args.value).map(({ element }) => element);
@@ -514,17 +521,18 @@
   }
   const buttonLabel = stripIconLines(button?.innerText ?? '').join('\n').trim();
   const accessibleLabel = button?.getAttribute('aria-label') ?? '';
-  const selectedLabel = /^(?:已选模型：|Selected model:\s*)(.*)$/iu.exec(accessibleLabel)?.[1].trim();
+  const selectedText = aria => /^(?:已选模型：|Selected model:\s*)(.*)$/iu.exec(aria.replace(/\s+/gu, ' '))?.[1].trim();
+  const selectedLabel = selectedText(accessibleLabel);
   function fixedPickerPair(text, accessible) {
     const a = readSelectionHeader(text);
-    const b = readSelectionHeader(/^(?:已选模型：|Selected model:\s*)(.*)$/iu.exec(accessible)?.[1].trim() ?? '');
+    const b = readSelectionHeader(selectedText(accessible) ?? /^打开模式选择器，当前模式为“(.+)”$/u.exec(accessible)?.[1] ?? '');
     if (!a || !b || a.model === 'gemini-auto' || a.model !== b.model || (a.effort ?? 'low') !== (b.effort ?? 'low')) return null;
     return `${a.model}/${a.effort ?? 'low'}`;
   }
   function selectionOnButton() {
     if (scoped.task) return args.effort === 'default' && modelId(buttonLabel) === args.model;
     if (accessibleLabel.startsWith('打开模式选择器')
-        && accessibleLabel.replace(/ /gu, '') !== `打开模式选择器，当前模式为“${buttonLabel.replace(/ /gu, '')}”`) return false;
+        && accessibleLabel.replace(/\s/gu, '') !== `打开模式选择器，当前模式为“${buttonLabel.replace(/\s/gu, '')}”`) return false;
     return matchesSelectionHeader(buttonLabel) && (selectedLabel === undefined || matchesSelectionHeader(selectedLabel));
   }
   function explicitSelectionConflict() {
@@ -678,6 +686,10 @@
     const send = all(S.sendButton);
     if (send.length > 1) return error('unsafe_ui');
     if (!enabled(send[0])) return { submitted: false };
+    if (scoped.regular) {
+      scoped.regularPickerDrift = null;
+      scoped.regularPickerRecovered = false;
+    }
     scoped.sent.push(args.text);
     send[0].click();
     return { submitted: true };
@@ -702,11 +714,22 @@
     }
     // The new conversation may briefly unmount or partially repaint the model selector during a route change.
     // Observe the same submitted turn, but expose no answer until the selector is visible again.
+    if (scoped.regular && scoped.thread && queryMatches === true) {
+      const pinned = scoped.regularQueries ??= [];
+      pinned[args.turn] ??= recordedQueryText(args.turn).text;
+    }
+    if (scoped.regular && queryMatches === false) return error('prompt_mismatch');
     const initialPair = scoped.regularInitialPicker && fixedPickerPair(scoped.regularInitialPicker.text, scoped.regularInitialPicker.accessible);
-    const hydratingPicker = !!(scoped.regular && args.turn === 0 && scoped.thread && queryMatches === true
-      && !scoped.regularPickerRecovered && (scoped.regularPickerDrift || (generating && Date.now() - scoped.regularThreadObservedAt <= 12000))
-      && initialPair && initialPair !== `${args.model}/${args.effort}` && fixedPickerPair(buttonLabel, accessibleLabel) === initialPair);
-    if (hydratingPicker) scoped.regularPickerDrift = true;
+    const shown = scoped.regular && !selectionConfirmed && fixedPickerPair(buttonLabel, accessibleLabel);
+    const initialRepaint = args.turn === 0 && shown === initialPair && Date.now() - scoped.regularThreadObservedAt <= 12000;
+    const lateRepaint = !generating && shown && (shown === initialPair || shown.endsWith('/' + args.effort));
+    // A late fixed-model repaint can first appear when the stop button disappears.
+    // Quarantine one consistent pair until the requested radios and saved turn are verified.
+    const hydratingPicker = !!(scoped.regular && scoped.thread && queryMatches === true
+      && !scoped.regularPickerRecovered && args.model !== 'gemini-auto' && shown && shown !== args.model + '/' + args.effort
+      && (scoped.regularPickerDrift ? scoped.regularPickerDrift === shown
+        : initialRepaint || lateRepaint));
+    if (hydratingPicker) scoped.regularPickerDrift = shown;
     if (selectionConfirmed && scoped.regularPickerDrift) scoped.regularPickerRecovered = true;
     const selectionPending = Boolean(scoped.regular && !selectionConfirmed && modeButtons.length <= 1 && (!explicitSelectionConflict() || hydratingPicker));
     const hoverRect = selectionPending ? editor?.getBoundingClientRect?.() : null;
@@ -729,7 +752,7 @@
     if (banner && (permanent || (!complete && !(generating && queryMatches && (mode.history || scoped.session || (scoped.regular && verified)))))) return banner;
 
     // Render body both on complete AND incrementally while streaming when latest response exists.
-    const shouldRenderBody = readbackNeeded || (!selectionPending && (complete || (Boolean(args.streaming) && verified && queryMatches === true && Boolean(latest))));
+    const shouldRenderBody = readbackNeeded || (!selectionPending && (complete || (!scoped.regular && Boolean(args.streaming) && verified && queryMatches === true && Boolean(latest))));
     const mdNodes = latest ? all(S.responseMarkdown, latest)
       .filter((element) => !element.closest(S.nestedMarkdownExclusions)) : [];
     let effectiveRoots = mdNodes;
@@ -753,7 +776,7 @@
     const body = selectionPending ? '' : renderedBody;
 
     let thoughts = '';
-    if ((!selectionPending || readbackNeeded) && args.includeThoughts && latest && S.thoughtsContainer) {
+    if ((scoped.regular ? complete || readbackNeeded : !selectionPending) && args.includeThoughts && latest && S.thoughtsContainer) {
       const tRoots = all(S.thoughtsContainer, latest).filter((el, idx, arr) => !arr.some((other, oi) => oi !== idx && other.contains(el)));
       thoughts = tRoots.map((root) => renderMarkdown(root, visible, S.thoughtsExcluded)).filter(Boolean).join('\n\n');
     }

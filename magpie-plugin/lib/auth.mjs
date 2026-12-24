@@ -1,14 +1,11 @@
-import path from "node:path"
-import { fileURLToPath, pathToFileURL } from "node:url"
-import { DEFAULT_LOCAL_HOST, PROVIDER_ID, VIRTUAL_BASE_URL, VIRTUAL_HOST } from "./constants.mjs"
+import crypto from "node:crypto"
+import { gatewayProof, readStoredApiKey } from "./store.mjs"
+import { DEFAULT_LOCAL_HOST, PACKAGE_VERSION, PROVIDER_ID, VIRTUAL_BASE_URL, VIRTUAL_HOST } from "./constants.mjs"
 
-const HERE = path.dirname(fileURLToPath(import.meta.url))
-const SERVER_PATH = path.join(HERE, "..", "server.mjs")
 const V1_ENDPOINT_RE = /^\/(chat\/completions|responses|messages|models)(?:$|[/?])/
 
-let localServerPromise = null
-let localServerPort = null
-let lastSyncedKey = ""
+let localServer = null
+let lifecycle = Promise.resolve()
 
 export function parseAuthConfig(rawKey) {
   if (rawKey && typeof rawKey === "object") {
@@ -105,116 +102,88 @@ export async function unpackFetchArgs(reqInput, init = {}) {
   return { url, method, headers, body, signal }
 }
 
-export async function probeExistingGateway(port) {
-  try {
-    const res = await fetch(`http://${DEFAULT_LOCAL_HOST}:${port}/health`, {
-      signal: AbortSignal.timeout(1200),
-    })
-    if (!res.ok) return false
-    const data = await res.json().catch(() => null)
-    return Boolean(data?.ok && data?.service === PROVIDER_ID)
-  } catch {
-    return false
+export async function probeExistingGateway(port, dataDir, { allowRetire = true } = {}) {
+  const base = `http://${DEFAULT_LOCAL_HOST}:${port}`
+  const nonce = crypto.randomBytes(16).toString("hex")
+  const unavailable = {
+    listening: false, port,
+    error: `Cannot verify or replace the gateway on port ${port}. Restart Magpie to load v${PACKAGE_VERSION}.`,
   }
-}
-
-export async function stopLocalService() {
-  const pending = localServerPromise
-  localServerPromise = null
-  localServerPort = null
-  lastSyncedKey = ""
-  const svc = await pending?.catch(() => null)
+  let data
   try {
-    await svc?.stop?.()
+    const res = await fetch(base + "/health", {
+      headers: { "X-GWM-Challenge": nonce }, redirect: "error", signal: AbortSignal.timeout(1200),
+    })
+    if (!res.ok) return unavailable
+    data = await res.json()
+  } catch (err) {
+    return err?.cause?.code === "ECONNREFUSED" || err?.code === "ECONNREFUSED" ? null : unavailable
+  }
+  if (data?.ok !== true || data.service !== PROVIDER_ID || typeof data.version !== "string" || !/^\d+\.\d+\.\d+$/.test(data.version)) return unavailable
+  if (typeof data.instanceId !== "string" || !/^[a-f0-9]{32}$/.test(data.instanceId)) return unavailable
+  const key = readStoredApiKey(dataDir)
+  if (!key || data.proof !== gatewayProof(key, data.version, port, data.instanceId, nonce)) return unavailable
+  if (data.version === PACKAGE_VERSION) return { port, reused: true, listening: true }
+  // A still-running older host must never retire the upgraded gateway.
+  if (!allowRetire || data.version.localeCompare(PACKAGE_VERSION, "en", { numeric: true }) >= 0) return unavailable
+  try {
+    const res = await fetch(base + "/api/internal/retire", {
+      method: "POST", headers: { "X-GWM-Retire": gatewayProof(key, data.version, port, data.instanceId) },
+      redirect: "error", signal: AbortSignal.timeout(1500),
+    })
+    if (res.status === 409) return { listening: false, port, error: "Gateway busy. Retry after active requests finish." }
+    if (res.ok && (await res.json()).ok === true) return null
   } catch {}
+  return unavailable
 }
 
-export async function ensureLocalService(port, serviceOpts = {}) {
-  if (localServerPromise && localServerPort !== null && localServerPort !== port) {
-    await stopLocalService()
-  }
-  if (localServerPromise) {
-    const existing = await localServerPromise
-    if (!existing) {
-      localServerPromise = null
-      localServerPort = null
-    } else if (existing.reused) {
-      if (!(await probeExistingGateway(port))) {
-        localServerPromise = null
-        localServerPort = null
-      } else {
-        return existing
-      }
-    } else {
-      if (existing.store) {
-        const nextKey = JSON.stringify({
-          cdpPort: serviceOpts.cdpPort ?? null,
-          slots: serviceOpts.slots ?? null,
-          paceSec: serviceOpts.paceSec ?? null,
-          defaultMode: serviceOpts.defaultMode ?? null,
-          toolBridge: serviceOpts.toolBridge ?? null,
-        })
-        if (nextKey !== lastSyncedKey) {
-          lastSyncedKey = nextKey
-          const cur = existing.store.get()
-          const patch = {}
-          const desiredCdp = serviceOpts.cdpPort ? `http://127.0.0.1:${Number(serviceOpts.cdpPort)}` : null
-          if (desiredCdp && cur.cdpUrl !== desiredCdp) patch.cdpUrl = desiredCdp
-          if (serviceOpts.slots !== undefined && cur.slots !== Number(serviceOpts.slots)) patch.slots = Number(serviceOpts.slots)
-          if (serviceOpts.paceSec !== undefined && cur.paceSec !== Number(serviceOpts.paceSec)) patch.paceSec = Number(serviceOpts.paceSec)
-          if ((serviceOpts.defaultMode === "chat" || serviceOpts.defaultMode === "task") && cur.defaultMode !== serviceOpts.defaultMode) {
-            patch.defaultMode = serviceOpts.defaultMode
-          }
-          if (typeof serviceOpts.toolBridge === "boolean" && cur.toolBridge !== serviceOpts.toolBridge) {
-            patch.toolBridge = serviceOpts.toolBridge
-          }
-          if (Object.keys(patch).length > 0) existing.store.update(patch)
-        }
-      }
-      return existing
+// Serialize changes to the single owned listener, including shutdown during an in-flight bind.
+function transition(fn) {
+  const result = lifecycle.then(fn)
+  lifecycle = result.then(() => {}, () => {})
+  return result
+}
+
+async function stopOwned() {
+  await localServer?.stop()
+  localServer = null
+}
+
+export function stopLocalService() {
+  return transition(stopOwned)
+}
+
+export function ensureLocalService(port, options = {}) {
+  return transition(async () => {
+    if (localServer && localServer.port !== port) await stopOwned()
+    if (localServer && !localServer.listening) {
+      return { port, listening: false, error: "This gateway has retired. Restart Magpie to use the updated plugin." }
     }
-  }
-  if (!localServerPromise) {
-    localServerPort = port
-    localServerPromise = (async () => {
-      if (await probeExistingGateway(port)) {
-        return { port, reused: true, listening: true, stop: async () => {} }
+    const { cdpPort, slots, paceSec, defaultMode, toolBridge } = options
+    const settings = { cdpUrl: cdpPort ? `http://127.0.0.1:${Number(cdpPort)}` : undefined, slots, paceSec, defaultMode, toolBridge }
+    const signature = JSON.stringify(settings)
+    if (localServer) {
+      if (signature !== localServer.lastSyncedKey) {
+        const current = localServer.store.get()
+        const patch = Object.entries(settings).filter(([k, v]) => v !== undefined && current[k] !== v)
+        if (patch.length) localServer.store.update(Object.fromEntries(patch))
+        localServer.lastSyncedKey = signature
       }
-      const m = await import(pathToFileURL(SERVER_PATH).href)
-      lastSyncedKey = JSON.stringify({
-        cdpPort: serviceOpts.cdpPort ?? null,
-        slots: serviceOpts.slots ?? null,
-        paceSec: serviceOpts.paceSec ?? null,
-        defaultMode: serviceOpts.defaultMode ?? null,
-        toolBridge: serviceOpts.toolBridge ?? null,
-      })
-      const svc = await m.startServer({
-        port,
-        slots: serviceOpts.slots,
-        cdpPort: serviceOpts.cdpPort,
-        defaultMode: serviceOpts.defaultMode,
-        paceSec: serviceOpts.paceSec,
-        toolBridge: serviceOpts.toolBridge,
-        runtimeDir: serviceOpts.runtimeDir,
-        paceFile: serviceOpts.paceFile,
-        loginLeasePath: serviceOpts.loginLeasePath,
-        dataDir: serviceOpts.dataDir,
-        gwmBin: serviceOpts.gwmBin,
-        upstreamUrl: serviceOpts.upstreamUrl,
-        silentOnBusy: true,
-        releaseOnStdinEnd: Boolean(process.versions?.bun || process.env.MAGPIE_PLUGIN_HOST),
-      })
-      if (svc && svc.listening === false) {
-        localServerPromise = null
-        localServerPort = null
-      }
-      return svc
-    })().catch((err) => {
-      localServerPromise = null
-      localServerPort = null
-      console.error(`[${PROVIDER_ID}] failed to start local gateway:`, err?.message || err)
-      return null
+      return localServer
+    }
+
+    const existing = await probeExistingGateway(port, options.dataDir)
+    if (existing) return existing
+    const { startServer } = await import("../server.mjs")
+    const svc = await startServer({
+      ...options, port, host: DEFAULT_LOCAL_HOST, silentOnBusy: true,
+      releaseOnStdinEnd: Boolean(process.versions?.bun || process.env.MAGPIE_PLUGIN_HOST),
     })
-  }
-  return localServerPromise
+    if (!svc.listening) {
+      return (await probeExistingGateway(port, options.dataDir, { allowRetire: false })) ?? svc
+    }
+    localServer = svc
+    localServer.lastSyncedKey = signature
+    return svc
+  })
 }

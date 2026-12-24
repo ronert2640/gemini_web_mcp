@@ -203,7 +203,12 @@ pub fn admit_pace_jittered<F: Fn() -> u64>(
             consec_ok = 0;
             cooldown_seconds(tag).unwrap_or(2).saturating_mul(1000)
         }
-        None => 2000u64.saturating_add(random_jitter_ms(jitter_max_ms)),
+        None => std::env::var("GWM_PACE_MS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|ms| (2_000..=120_000).contains(ms))
+            .unwrap_or(2_000)
+            .saturating_add(random_jitter_ms(jitter_max_ms)),
     };
     let next_stamp = after.max(current.saturating_add(delay_ms));
     let stamp_str = if consec_limits == 0 && consec_ok == 0 {
@@ -1101,7 +1106,17 @@ fn open_flock_file(path: &Path, shared: bool) -> Result<Option<FlockFdGuard>, Gw
     Ok(Some(guard))
 }
 
-struct FlockFdGuard(RawFd);
+pub(crate) struct FlockFdGuard(RawFd);
+
+/// A saved conversation is an exclusive writer across slots and native worker processes.
+/// Keep the lock file for the lifetime of the runtime directory; unlinking a held flock
+/// would permit another process to lock a different inode for the same conversation.
+pub(crate) fn lock_session(canonical_path: &str) -> Result<FlockFdGuard, GwError> {
+    let dir = default_runtime_lock_dir().join("gwm-sessions");
+    ensure_private_dir(&dir).map_err(|_| GwError::bad_gateway(BROWSER_UNAVAILABLE))?;
+    let name = crate::protocol::sha256_hex(canonical_path.as_bytes());
+    open_flock_file(&dir.join(name), false)?.ok_or_else(|| GwError::rate_limited(BUSY))
+}
 
 impl Drop for FlockFdGuard {
     fn drop(&mut self) {
@@ -1160,8 +1175,64 @@ pub struct LocalCdpPool {
     ui_op_lock: Arc<Mutex<()>>,
     rpm_window: Arc<Mutex<VecDeque<Instant>>>,
     heavy_sem: Option<Arc<Semaphore>>,
+    carbon_upgrade_until_ms: Arc<std::sync::atomic::AtomicU64>,
     busy: Arc<AtomicUsize>,
     cursor: Arc<AtomicUsize>,
+}
+
+pub(crate) fn lease_active(path: &Path) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::io::Read;
+    let Ok(mut file) = std::fs::OpenOptions::new().read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path) else { return false; };
+    let mut buf = [0; 256];
+    let n = file.read(&mut buf).unwrap_or(0);
+    let text = String::from_utf8_lossy(&buf[..n]);
+    let expiry = text.split_once("expires_at=").and_then(|(_, tail)| {
+        tail.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u64>().ok()
+    });
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default().as_secs();
+    expiry.is_none_or(|exp| now <= exp)
+}
+
+// Size once from total memory, independent of transient free memory.
+#[cfg(target_os = "linux")]
+fn local_slots(configured: usize, read: impl Fn(&Path) -> Option<String>) -> usize {
+    let mut bytes = read(Path::new("/proc/meminfo"))
+        .and_then(|text| {
+            let total = text.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
+            let kib = total.trim().strip_suffix("kB")?.trim().parse::<u64>().ok()?;
+            kib.checked_mul(1024)
+        })
+        .unwrap_or(u64::MAX);
+
+    // Parent slices can impose tighter limits than the process's own cgroup.
+    let groups = read(Path::new("/proc/self/cgroup")).unwrap_or_default();
+    for (controller, root, file) in [
+        ("", "/sys/fs/cgroup", "memory.max"),
+        ("memory", "/sys/fs/cgroup/memory", "memory.limit_in_bytes"),
+    ] {
+        let group = groups.lines().find_map(|line| {
+            let (_, rest) = line.split_once(':')?;
+            let (controllers, path) = rest.split_once(':')?;
+            controllers.split(',').any(|c| c == controller).then_some(path)
+        });
+        let relative = group.and_then(|p| p.strip_prefix('/')).unwrap_or("");
+        for dir in Path::new(relative).ancestors() {
+            if dir.components().any(|c| !matches!(c, std::path::Component::Normal(_))) {
+                continue;
+            }
+            let limit = Path::new(root).join(dir).join(file);
+            if let Some(n) = read(&limit).and_then(|s| s.trim().parse::<u64>().ok()) {
+                bytes = bytes.min(n);
+            }
+        }
+    }
+
+    // One tab per 2 GiB, allowing 256 MiB for reserved RAM on nominal 4 GiB hosts.
+    let tabs = bytes.saturating_add(256 << 20) / (2 << 30);
+    tabs.clamp(1, configured as u64) as usize
 }
 
 impl LocalCdpPool {
@@ -1199,6 +1270,8 @@ impl LocalCdpPool {
         if !(1..=MAX_WORKERS).contains(&slots) {
             return Err(GwError::bad_request());
         }
+        #[cfg(target_os = "linux")]
+        let slots = local_slots(slots, |path| std::fs::read_to_string(path).ok());
         let runtime_dir = default_runtime_lock_dir();
         let _ = ensure_private_dir(&runtime_dir);
         let selectors = load_selectors(selectors_path)?;
@@ -1226,6 +1299,7 @@ impl LocalCdpPool {
             ui_op_lock: Arc::new(Mutex::new(())),
             rpm_window: Arc::new(Mutex::new(VecDeque::new())),
             heavy_sem,
+            carbon_upgrade_until_ms: Arc::default(),
             busy: Arc::new(AtomicUsize::new(0)),
             cursor: Arc::new(AtomicUsize::new(0)),
         })
@@ -1249,42 +1323,7 @@ impl LocalCdpPool {
     }
 
     pub fn is_login_lease_active(&self) -> bool {
-        let Ok(c_path) = CString::new(self.login_lease_path.as_os_str().as_bytes()) else {
-            return false;
-        };
-        let fd = unsafe {
-            libc::open(
-                c_path.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return false;
-        }
-        let mut buf = [0u8; 256];
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-        unsafe {
-            libc::close(fd);
-        }
-        if n > 0 {
-            let text = String::from_utf8_lossy(&buf[..n as usize]);
-            if let Some(pos) = text.find("expires_at=") {
-                let num: String = text[pos + "expires_at=".len()..]
-                    .chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect();
-                if let Ok(exp) = num.parse::<u64>() {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(0);
-                    if now > exp {
-                        return false;
-                    }
-                }
-            }
-        }
-        true
+        lease_active(&self.login_lease_path)
     }
 
     async fn admit_rpm_budget(&self, deadline: Instant) -> Result<(), GwError> {
@@ -1366,7 +1405,7 @@ impl LocalCdpPool {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
             };
-            // Jittered 2.0s..3.5s CSPRNG pace admission (avoids mechanical fixed-interval fingerprints).
+            // Add up to 1.5s of jitter on top of the configured interval (minimum 2s).
             if admit_pace_jittered(self.pace_file.as_deref(), None, 1500, monotonic_ms)? {
                 if self.is_login_lease_active() {
                     drop(slot_fd);
@@ -1435,6 +1474,15 @@ impl LocalCdpPool {
         })))
     }
 
+    const UPGRADE_REQUIRED: &'static str = "GW_MODEL_UPGRADE_REQUIRED";
+
+    fn record_model_error(&self, model: &str, err: &GwError) {
+        if model == "gemini-4-carbon" && err.code == Self::UPGRADE_REQUIRED {
+            self.carbon_upgrade_until_ms
+                .fetch_max(monotonic_ms() + 60_000, Ordering::Relaxed);
+        }
+    }
+
     pub async fn run_call(
         &self,
         req: &WorkerRequest,
@@ -1442,12 +1490,23 @@ impl LocalCdpPool {
         stream_tx: Option<mpsc::UnboundedSender<CdpStreamEvent>>,
     ) -> Result<WorkerEnvelope, GwError> {
         let start = std::time::Instant::now();
+        let carbon = req.model == "gemini-4-carbon";
+        let check_upgrade = || {
+            if carbon && monotonic_ms() < self.carbon_upgrade_until_ms.load(Ordering::Relaxed) {
+                return Err(GwError::from_worker_tag(Self::UPGRADE_REQUIRED));
+            }
+            Ok(())
+        };
+        check_upgrade()?;
         let is_heavy = req.effort == "high"
-            && (req.model == "gemini-4-carbon" || crate::framing::utf16_len(&req.prompt) > 50_000);
+            && (carbon || crate::framing::utf16_len(&req.prompt) > 50_000);
         let _heavy_permit = if is_heavy {
             if let Some(ref sem) = self.heavy_sem {
                 match tokio::time::timeout(timeout, sem.clone().acquire_owned()).await {
-                    Ok(Ok(p)) => Some(p),
+                    Ok(Ok(p)) => {
+                        check_upgrade()?;
+                        Some(p)
+                    }
                     _ => return Err(GwError::timeout()),
                 }
             } else {
@@ -1461,6 +1520,7 @@ impl LocalCdpPool {
             return Err(GwError::timeout());
         }
         let lease = self.acquire_slot(remaining_after_heavy).await?;
+        check_upgrade()?;
         let remaining = timeout.saturating_sub(start.elapsed());
         if remaining.is_zero() {
             return Err(GwError::timeout());
@@ -1485,6 +1545,7 @@ impl LocalCdpPool {
         match &res {
             Ok(_) => record_pace_success(self.pace_file.as_deref()),
             Err(err) => {
+                self.record_model_error(&req.model, err);
                 // Skip duplicate cooldown write if on_rate_limit already wrote it for this request.
                 if !rate_limit_recorded.load(Ordering::SeqCst) {
                     self.record_failure(err.code).await;
@@ -1642,6 +1703,61 @@ impl LocalCdpPool {
     }
 }
 
+#[cfg(test)]
+#[tokio::test]
+async fn carbon_negative_cache() {
+    use crate::protocol::validate_worker_request;
+    let make_pool = || {
+        LocalCdpPool::new("http://127.0.0.1:9222".into(), 1, None, None, false).unwrap()
+    };
+    let mut pool = make_pool();
+    let dir = tempfile::tempdir().unwrap();
+    pool.runtime_dir = dir.path().into();
+    pool.login_lease_path = dir.path().join("login");
+    pool.cdp_url.clear();
+    let request = |model| {
+        validate_worker_request("test".into(), model, "high", "chat", 30, false).unwrap()
+    };
+    let carbon = request("gemini-4-carbon");
+    let neon = request("gemini-4-neon");
+    let upgrade = GwError::from_worker_tag(lookup_worker_tag("model_upgrade_required").unwrap());
+    let probe = async |p: &LocalCdpPool, req: &WorkerRequest| {
+        p.run_call(req, Duration::ZERO, None).await.unwrap_err()
+    };
+    pool.record_model_error(&neon.model, &upgrade);
+    pool.record_model_error(&carbon.model, &GwError::bad_gateway("GW_SELECTION_UNAVAILABLE"));
+    assert_eq!(probe(&pool, &carbon).await, GwError::timeout());
+
+    let budget = Duration::from_secs(2);
+    let lease = pool.acquire_slot(budget).await.unwrap();
+    let mut queued = Box::pin(pool.run_call(&carbon, budget, None));
+    assert!(futures_util::poll!(&mut queued).is_pending());
+    assert_eq!(pool.cursor.load(Ordering::Relaxed), 2);
+    pool.record_model_error(&carbon.model, &upgrade);
+    assert_eq!(probe(&pool.clone(), &carbon).await, upgrade);
+    assert_eq!(probe(&pool, &neon).await, GwError::timeout());
+    assert_eq!(probe(&make_pool(), &carbon).await, GwError::timeout());
+    drop(lease);
+    assert_eq!(queued.await.unwrap_err(), upgrade);
+    assert_eq!(pool.busy_count(), 0);
+    assert!(pool.carbon_upgrade_until_ms.load(Ordering::Relaxed) <= monotonic_ms() + 60_000);
+    pool.carbon_upgrade_until_ms.store(monotonic_ms(), Ordering::Relaxed);
+    assert_eq!(probe(&pool, &carbon).await, GwError::timeout());
+
+    // While a heavy request waits for capacity another tab can discover the paywall.
+    let heavy = Arc::new(Semaphore::new(1));
+    let held = heavy.clone().acquire_owned().await.unwrap();
+    pool.heavy_sem = Some(heavy.clone());
+    let cursor = pool.cursor.load(Ordering::Relaxed);
+    let mut pending = Box::pin(pool.run_call(&carbon, budget, None));
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    pool.record_model_error(&carbon.model, &upgrade);
+    drop(held);
+    assert_eq!(pending.await.unwrap_err(), upgrade);
+    assert_eq!(pool.cursor.load(Ordering::Relaxed), cursor);
+    assert_eq!(heavy.available_permits(), 1);
+}
+
 /// Unified worker backend: either native in-process Rust CDP or external/SSH worker executables.
 #[derive(Clone)]
 pub enum WorkerBackend {
@@ -1710,5 +1826,40 @@ impl WorkerBackend {
             Self::LocalCdp(p) => Some(p.probe_health().await),
             Self::ExternalWorkers(_) => None,
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn local_memory_ceiling() {
+    for (mib, expected) in [(3919, 2), (1024, 1), (4096, 2), (6144, 3), (8192, 4), (16384, 8)] {
+        for configured in 1..=MAX_WORKERS {
+            let actual = local_slots(configured, |path| {
+                (path == Path::new("/proc/meminfo"))
+                    .then(|| format!("MemTotal: {} kB\nMemFree: 62464 kB", mib * 1024))
+            });
+            assert_eq!(actual, configured.min(expected), "{mib} MiB");
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn local_memory_cgroup_limits() {
+    assert_eq!(local_slots(5, |_| None), 5);
+    assert_eq!(local_slots(5, |_| Some("max".into())), 5);
+    for (group, limit) in [
+        ("0::/a/b", "/sys/fs/cgroup/a/memory.max"),
+        ("3:memory:/a/b", "/sys/fs/cgroup/memory/a/b/memory.limit_in_bytes"),
+        ("0::/", "/sys/fs/cgroup/memory.max"),
+    ] {
+        let actual = local_slots(5, |path| match path.to_str()? {
+            "/proc/meminfo" => Some("MemTotal: 33554432 kB".into()),
+            "/proc/self/cgroup" => Some(group.into()),
+            p if p == limit => Some("4294967296\n".into()),
+            "/sys/fs/cgroup/a/b/memory.max" => Some("8589934592".into()),
+            _ => Some("max".into()),
+        });
+        assert_eq!(actual, 2, "{group}");
     }
 }

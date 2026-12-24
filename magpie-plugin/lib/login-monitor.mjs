@@ -1,3 +1,4 @@
+import { browserStateDir } from "./store.mjs"
 import { spawn } from "node:child_process"
 import { findGwmBinary } from "./constants.mjs"
 
@@ -29,6 +30,7 @@ export class AuthLoginManager {
   constructor({
     gwmBin = null,
     getState,
+    dataDir,
     runtimeDir = null,
     loginLeasePath = null,
     isBusy = () => false,
@@ -36,6 +38,7 @@ export class AuthLoginManager {
     disableBackgroundWatch = false,
   }) {
     this.gwmBin = findGwmBinary(gwmBin)
+    this.stateDir = browserStateDir(dataDir)
     this.getState = getState
     this.runtimeDir = runtimeDir
     this.loginLeasePath = loginLeasePath
@@ -70,7 +73,7 @@ export class AuthLoginManager {
 
   _buildEnv() {
     const st = this.getState?.() || {}
-    const env = { ...process.env }
+    const env = { ...process.env, GWM_STATE_DIR: this.stateDir }
     if (st.cdpUrl) env.GWM_CDP_URL = st.cdpUrl
     if (this.runtimeDir) {
       env.GWM_LOCK_DIR = this.runtimeDir
@@ -175,18 +178,17 @@ export class AuthLoginManager {
                 try { ws.close() } catch {}
                 resolve(false)
               }, 3500)
-              let pending = cmds.length
-              let ok = false
+              const pending = new Set(cmds.map((_, i) => i + 1))
+              let ok = true
               ws.addEventListener("open", () => {
                 cmds.forEach((c, idx) => ws.send(JSON.stringify({ id: idx + 1, method: c.method, params: c.params || {} })))
               })
               ws.addEventListener("message", (ev) => {
                 try {
                   const msg = JSON.parse(String(ev.data || ""))
-                  if (msg?.id >= 1 && msg?.id <= cmds.length) {
-                    if (msg.id === 2 && !msg.error) ok = true
-                    pending -= 1
-                    if (pending <= 0) {
+                  if (pending.delete(msg?.id)) {
+                    if (msg.error || !msg.result || msg.result.errorText) ok = false
+                    if (!pending.size) {
                       clearTimeout(timer)
                       try { ws.close() } catch {}
                       resolve(ok)
@@ -215,12 +217,14 @@ export class AuthLoginManager {
               t !== primary &&
               /gemini\.google\.com|accounts\.google\.com/i.test(String(t?.url || "")),
           )
-          await Promise.all(
+          const resets = await Promise.all(
             extraTabs.map((t) => sendCdpBatch(t.webSocketDebuggerUrl, [{ method: "Page.navigate", params: { url: "about:blank" } }])),
           )
+          cdpCleared = cdpCleared && resets.every(Boolean)
         }
-      } catch {}
+      } catch { cdpCleared = false }
     }
+    if (!cdpCleared) return { ok: false, cdpCleared, auth: this.getSnapshot() }
     this.markAuthExpired("Google Web sign-in cleared; please sign in again")
     return { ok: true, cdpCleared, auth: this.getSnapshot() }
   }
@@ -316,6 +320,21 @@ export class AuthLoginManager {
         return this.getSnapshot()
       }
 
+      if (uiCheck?.detail === "GW_WEB_BLOCKED" || uiCheck?.detail === "GW_WEB_LIMIT") {
+        const blocked = uiCheck.detail === "GW_WEB_BLOCKED"
+        this._state = {
+          status: blocked ? "web_blocked" : "web_limited",
+          authenticated: false,
+          availableModels: [],
+          lastCheckedAt: now,
+          reason: blocked
+            ? "Gemini Web access denied (403); check browser network and account access"
+            : "Gemini Web rate limit; wait for the cooldown before retrying",
+        }
+        this._emit()
+        return this.getSnapshot()
+      }
+
       const detailObj = parseJsonLoose(uiCheck?.detail)
       const authed = Boolean(detailObj ? detailObj.authenticated === true : uiCheck?.ok)
       const models = Array.isArray(detailObj?.available_models)
@@ -361,21 +380,26 @@ export class AuthLoginManager {
    */
   async startWebLogin({
     force = false,
-    tunnel = false,
+    tunnel = true,
+    pagePort,
     timeoutSec = 900,
     webHost = process.env.GWM_LOGIN_WEB_HOST || "127.0.0.1",
   } = {}) {
     if (this._stopped) {
       return { ok: false, error: "AuthLoginManager stopped", auth: this.getSnapshot() }
     }
+    // Magpie can take over a pending legacy login. Recheck after waiting because
+    // two simultaneous clicks may both have observed the same old process.
+    if (pagePort && this._loginChild && !this._loginMeta?.pagePort) {
+      await this.cancelWebLogin()
+      if (this._stopped) return { ok: false, error: "AuthLoginManager stopped", auth: this.getSnapshot() }
+    }
     if (this._loginChild && this._loginChild.exitCode === null) {
-      return {
-        ok: true,
-        alreadyRunning: true,
-        alreadyAuthenticated: false,
-        url: this._loginMeta?.url || null,
-        auth: this.getSnapshot(),
+      if (pagePort !== this._loginMeta?.pagePort) {
+        return { ok: false, error: "Another login method is active", auth: this.getSnapshot() }
       }
+      const ready = await this._loginMeta.ready
+      return { ...ready, alreadyRunning: true }
     }
 
     const st = this.getState?.() || {}
@@ -391,6 +415,10 @@ export class AuthLoginManager {
     if (tunnel) args.push("--tunnel")
 
     const env = this._buildEnv()
+    if (pagePort) {
+      args.push("--web-port", String(pagePort))
+      env.GWM_MAGPIE_LOGIN_PORT = String(pagePort)
+    }
     let child
     try {
       child = spawn(this.gwmBin, args, {
@@ -408,19 +436,19 @@ export class AuthLoginManager {
     this._cancelRequested = false
     this._loginChild = child
     this._loginMeta = {
+      pagePort,
       url: null,
       tunnel: Boolean(tunnel),
       startedAt: new Date().toISOString(),
       expiresInSec: Number(timeoutSec) || 900,
     }
-    this._emit()
-
     let stdoutBuf = ""
     let stderrBuf = ""
     let resolveReady
     const readyPromise = new Promise((r) => {
       resolveReady = r
     })
+    this._loginMeta.ready = readyPromise
     let readySettled = false
     const finishReady = (payload) => {
       if (readySettled) return
@@ -429,7 +457,8 @@ export class AuthLoginManager {
       resolveReady(payload)
     }
 
-    const bootTimeoutMs = tunnel ? 90_000 : 60_000
+    // First use may download cloudflared and retry public endpoint registration.
+    const bootTimeoutMs = tunnel ? 360_000 : 60_000
     const bootTimer = setTimeout(() => {
       if (this._loginChild === child) {
         this._loginChild = null
@@ -453,9 +482,9 @@ export class AuthLoginManager {
     child.stderr?.on("data", (chunk) => {
       stderrBuf += chunk.toString("utf8")
       if (stderrBuf.length > 32_768) stderrBuf = stderrBuf.slice(-32_768)
-      if (!this._loginMeta?.url) {
+      if (this._loginChild === child && !this._cancelRequested && !this._loginMeta.url) {
         const m = LOGIN_URL_RE.exec(stderrBuf)
-        if (m) {
+        if (m && (!tunnel || m[1].startsWith("https://"))) {
           this._loginMeta.url = m[1]
           this._emit()
           finishReady({
@@ -547,6 +576,7 @@ export class AuthLoginManager {
       child.once("exit", (code) => handleExit(code ?? -1, null))
     })
 
+    this._emit()
     return readyPromise
   }
 
@@ -566,15 +596,16 @@ export class AuthLoginManager {
     try {
       child.kill("SIGTERM")
     } catch {}
-    if (this._loginDonePromise) {
+    const done = this._loginDonePromise
+    if (done) {
       await Promise.race([
-        this._loginDonePromise,
+        done,
         new Promise((r) => setTimeout(r, 2500)),
       ])
     }
-    if (child.exitCode === null) {
+    if (this._loginChild === child && child.exitCode === null) {
       try {
-        child.kill("SIGKILL")
+        if (child.kill("SIGKILL")) await done
       } catch {}
     }
     return this.getSnapshot()

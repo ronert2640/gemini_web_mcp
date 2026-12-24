@@ -31,7 +31,7 @@ jobs:
           ./target/release/gwm mcp --help >/dev/null
           ./target/release/gwm worker --help >/dev/null
       - name: Validate shell templates & installer syntax
-        run: bash -n install.sh templates/*.sh.example
+        run: for script in install.sh templates/*.sh.example; do bash -n "$script" || exit 1; done
 
   magpie-plugin:
     name: Magpie Thin Plugin (Node 22)

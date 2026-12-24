@@ -16,17 +16,18 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
+use crate::slots::lease_active;
 use crate::cdp::{
     default_gemini_app_url, list_targets, probe_account_capabilities, probe_cdp_version,
 };
 use crate::config::{
     default_config_dir, default_login_lease_path, default_runtime_lock_dir, default_state_dir,
     discover_chrome_binary, ensure_private_dir, generate_gateway_token, home_dir, is_loopback_host,
-    load_merged_env, parse_cdp_url, parse_env_file, resolve_token_with_fallback,
+    load_merged_env, parse_cdp_url, parse_env_contents, parse_env_file, resolve_token_with_fallback,
     validate_proxy_url, which_in_path, write_private_file, GwmConfig, DEFAULT_CDP_URL,
-    DEFAULT_GATEWAY_HOST, DEFAULT_GATEWAY_PORT, DEFAULT_SLOTS, DEFAULT_TIMEOUT_SEC, CDP_TIMEOUT_ENV_KEYS,
+    DEFAULT_GATEWAY_HOST, DEFAULT_GATEWAY_PORT, DEFAULT_SLOTS, CDP_TIMEOUT_ENV_KEYS,
 };
-use crate::protocol::{validate_token, GwError, MAX_WORKERS};
+use crate::protocol::{validate_token, GwError, BROWSER_UNAVAILABLE};
 use crate::selectors::load_selectors;
 use crate::web_login::{
     ensure_cloudflared_binary, navigate_login_tab_to_account_chooser, navigate_login_tab_to_url,
@@ -53,36 +54,100 @@ pub fn init_workspace(
     proxy_url: &str,
     force: bool,
 ) -> Result<Value, GwError> {
-    if !(1..=MAX_WORKERS).contains(&slots) || port == 0 {
+    init_workspace_options(
+        Some(state_dir),
+        config_dir,
+        Some(slots),
+        Some(port),
+        Some(cdp_url),
+        Some(proxy_url),
+        force,
+    )
+}
+
+pub(crate) fn init_workspace_options(
+    state_dir: Option<PathBuf>,
+    config_dir: PathBuf,
+    slots: Option<usize>,
+    port: Option<u16>,
+    cdp_url: Option<&str>,
+    proxy_url: Option<&str>,
+    force: bool,
+) -> Result<Value, GwError> {
+    let io_error = |_| GwError::bad_request();
+    ensure_private_dir(&config_dir).map_err(io_error)?;
+    let config_abs = fs::canonicalize(config_dir).map_err(io_error)?;
+    let env_file = config_abs.join("gateway.env");
+    let original = match fs::symlink_metadata(&env_file) {
+        Ok(meta) if meta.is_file() => Some(fs::read_to_string(&env_file).map_err(io_error)?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        _ => return Err(GwError::bad_request()),
+    };
+    let mut env = parse_env_contents(original.as_deref().unwrap_or_default());
+    let token_created = original.is_none() || force;
+    let token = if token_created {
+        generate_gateway_token()
+    } else {
+        env.get("GWM_GATEWAY_TOKEN")
+            .or_else(|| env.get("GEMINI_WEB_GATEWAY_TOKEN"))
+            .filter(|t| validate_token(t))
+            .cloned()
+            .ok_or_else(GwError::bad_request)?
+    };
+    let mut changes = BTreeMap::new();
+    if token_created {
+        changes.insert("GWM_GATEWAY_TOKEN", token.clone());
+        changes.insert("GEMINI_WEB_GATEWAY_TOKEN", token.clone());
+    }
+    if let Some(n) = slots {
+        changes.insert("GWM_SLOTS", n.to_string());
+    }
+    if let Some(n) = port {
+        changes.insert("GWM_GATEWAY_PORT", n.to_string());
+    }
+    if let Some(url) = cdp_url {
+        changes.insert("GWM_CDP_URL", parse_cdp_url(url)?.http_base);
+    }
+    if let Some(url) = proxy_url {
+        changes.insert("GWM_PROXY_URL", validate_proxy_url(url)?);
+    }
+    env.extend(
+        changes
+            .iter()
+            .map(|(&key, val)| (key.to_owned(), val.clone())),
+    );
+    let cfg = GwmConfig::from_env_map(&env)?;
+    let slots = cfg.slots;
+    let port = cfg.gateway_port;
+    let proxy = cfg.proxy_url;
+    let cdp = cfg.cdp_url;
+    let update_state = state_dir.is_some();
+    let state_dir = state_dir.unwrap_or_else(|| cfg.state_dir.clone());
+    if state_dir.to_string_lossy().contains(['\r', '\n'])
+        || config_abs.to_string_lossy().contains(['\r', '\n'])
+    {
         return Err(GwError::bad_request());
     }
-    let cdp = parse_cdp_url(cdp_url)?;
-    let proxy = validate_proxy_url(proxy_url)?;
-
-    ensure_private_dir(&state_dir).map_err(|_| GwError::bad_request())?;
-    ensure_private_dir(&config_dir).map_err(|_| GwError::bad_request())?;
-    let state_abs = fs::canonicalize(&state_dir).unwrap_or(state_dir);
-    let config_abs = fs::canonicalize(&config_dir).unwrap_or(config_dir);
-
-    for sub in ["workers", "inbox", "outbox", "tasks", "prompt-ref", "locks"] {
-        ensure_private_dir(&state_abs.join(sub)).map_err(|_| GwError::bad_request())?;
-    }
-
-    let env_file = config_abs.join("gateway.env");
-    let (token, token_created) = if env_file.is_file() && !force {
-        let existing = parse_env_file(&env_file)?;
-        let tok = existing
-            .get("GWM_GATEWAY_TOKEN")
-            .or_else(|| existing.get("GEMINI_WEB_GATEWAY_TOKEN"))
-            .cloned()
-            .unwrap_or_default();
-        if !validate_token(&tok) {
-            return Err(GwError::bad_request());
+    ensure_private_dir(&state_dir).map_err(io_error)?;
+    let state_abs = fs::canonicalize(state_dir).map_err(io_error)?;
+    if update_state {
+        changes.insert("GWM_STATE_DIR", state_abs.display().to_string());
+        for (key, sub) in [
+            ("GWM_PACE_FILE", "pace"),
+            ("GW_PACE_FILE", "pace"),
+            ("GWM_PROMPT_REF_DIR", "prompt-ref"),
+        ] {
+            if env
+                .get(key)
+                .is_some_and(|v| Path::new(v) == cfg.state_dir.join(sub))
+            {
+                changes.insert(key, state_abs.join(sub).display().to_string());
+            }
         }
-        (tok, false)
-    } else {
-        (generate_gateway_token(), true)
-    };
+    }
+    for sub in ["workers", "inbox", "outbox", "tasks", "prompt-ref", "locks"] {
+        ensure_private_dir(&state_abs.join(sub)).map_err(io_error)?;
+    }
 
     let pace_file = state_abs.join("pace");
     if !pace_file.exists() {
@@ -92,29 +157,40 @@ pub fn init_workspace(
     }
 
     let prompt_ref_dir = state_abs.join("prompt-ref");
-    let env_content = format!(
-        "# Generated by `gwm init` (mode 0600, loopback-only)\n\
-         GWM_GATEWAY_TOKEN={token}\n\
-         GEMINI_WEB_GATEWAY_TOKEN={token}\n\
-         GWM_GATEWAY_HOST={DEFAULT_GATEWAY_HOST}\n\
-         GWM_GATEWAY_PORT={port}\n\
-         GWM_CDP_URL={}\n\
-         GWM_STATE_DIR={}\n\
-         GWM_CONFIG_DIR={}\n\
-         GWM_SLOTS={slots}\n\
-         GWM_PACE_FILE={}\n\
-         GW_PACE_FILE={}\n\
-         GWM_PROXY_URL={proxy}\n\
-         GWM_PROMPT_REF_DIR={}\n",
-        cdp.http_base,
-        state_abs.display(),
-        config_abs.display(),
-        pace_file.display(),
-        pace_file.display(),
-        prompt_ref_dir.display(),
-    );
-    write_private_file(&env_file, env_content.as_bytes(), 0o600)
-        .map_err(|_| GwError::bad_request())?;
+    let env_content = if let Some(raw) = &original {
+        patch_init_env(raw, changes)
+    } else {
+        format!(
+            "# Generated by `gwm init` (mode 0600, loopback-only)\n\
+             GWM_GATEWAY_TOKEN={token}\n\
+             GEMINI_WEB_GATEWAY_TOKEN={token}\n\
+             GWM_GATEWAY_HOST={DEFAULT_GATEWAY_HOST}\n\
+             GWM_GATEWAY_PORT={port}\n\
+             GWM_CDP_URL={}\n\
+             GWM_STATE_DIR={}\n\
+             GWM_CONFIG_DIR={}\n\
+             GWM_SLOTS={slots}\n\
+             GWM_PACE_FILE={}\n\
+             GW_PACE_FILE={}\n\
+             GWM_PROXY_URL={proxy}\n\
+             GWM_PROMPT_REF_DIR={}\n",
+            cdp,
+            state_abs.display(),
+            config_abs.display(),
+            pace_file.display(),
+            pace_file.display(),
+            prompt_ref_dir.display(),
+        )
+    };
+    if original.as_ref() != Some(&env_content) {
+        if let Some(raw) = original {
+            write_private_file(&env_file.with_extension("env.bak"), raw.as_bytes(), 0o600)
+                .map_err(io_error)?;
+        }
+        write_private_file(&env_file, env_content.as_bytes(), 0o600).map_err(io_error)?;
+    } else {
+        fs::set_permissions(&env_file, fs::Permissions::from_mode(0o600)).map_err(io_error)?;
+    }
     write_private_file(
         &state_abs.join("slots"),
         format!("{slots}\n").as_bytes(),
@@ -122,6 +198,11 @@ pub fn init_workspace(
     )
     .map_err(|_| GwError::bad_request())?;
 
+    let pace_file = if cfg.pace_file == cfg.state_dir.join("pace") {
+        pace_file
+    } else {
+        cfg.pace_file
+    };
     let preview = format!("{}...{}", &token[..4], &token[token.len() - 4..]);
     Ok(json!({
         "status": "initialized",
@@ -132,9 +213,33 @@ pub fn init_workspace(
         "token_preview": preview,
         "slots": slots,
         "pace_file": pace_file,
-        "cdp_url": cdp.http_base,
+        "cdp_url": cdp,
         "port": port,
     }))
+}
+
+// Keep comments, unknown keys, line endings and duplicate-key precedence intact.
+fn patch_init_env(raw: &str, mut changes: BTreeMap<&str, String>) -> String {
+    if changes.is_empty() {
+        return raw.to_owned();
+    }
+    let mut lines: Vec<_> = raw.split_inclusive('\n').map(str::to_owned).collect();
+    for line in lines.iter_mut().rev() {
+        if let Some((key, _)) = line.split_once('=') {
+            if let Some(value) = changes.remove(key.trim()) {
+                let ending = &line[line.trim_end_matches(['\r', '\n']).len()..];
+                *line = format!("{}={value}{ending}", key.trim());
+            }
+        }
+    }
+    let mut out = lines.concat();
+    for (key, value) in changes {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("{key}={value}\n"));
+    }
+    out
 }
 
 /// Run comprehensive pre-flight diagnostics (`gwm doctor`).
@@ -331,40 +436,237 @@ pub async fn run_doctor(
     })
 }
 
-fn pid_alive(pid: i32) -> bool {
-    if pid <= 0 {
-        return false;
+// Keep numeric .pid files compatible with existing tooling. A PID alone never
+// authorizes a signal. Bind the private launch nonce to the state path and role.
+fn instance_tag(path: &Path, nonce: &str) -> Option<String> {
+    let mut key = path.parent()?.canonicalize().ok()?.into_os_string();
+    key.push("/");
+    key.push(path.file_name()?);
+    key.push(nonce);
+    Some(format!(
+        "GWM_INSTANCE={}",
+        crate::protocol::sha256_hex(key.as_bytes())
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn process_start(pid: i32, tag: &str) -> Option<String> {
+    let env = fs::read(format!("/proc/{pid}/environ")).ok()?;
+    if !env.split(|&b| b == 0).any(|v| v == tag.as_bytes()) {
+        return None;
     }
-    unsafe { libc::kill(pid, 0) == 0 }
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // comm can contain spaces and parentheses. Field 3 follows its last ')'.
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+    if fields.next()? == "Z"
+        || fields.nth(1)?.parse::<i32>().ok()? != pid
+        || fields.next()?.parse::<i32>().ok()? != pid
+    {
+        return None;
+    }
+    Some(fields.nth(15)?.to_owned()) // field 22, start time in ticks
 }
 
-fn read_pid(path: &Path) -> Option<i32> {
-    fs::read_to_string(path).ok()?.trim().parse::<i32>().ok()
+#[cfg(not(target_os = "linux"))]
+fn process_start(pid: i32, tag: &str) -> Option<String> {
+    if unsafe { libc::getsid(pid) } != pid || unsafe { libc::getpgid(pid) } != pid {
+        return None;
+    }
+    let out = Command::new("/bin/ps")
+        .env("LC_ALL", "C")
+        .args(["-Eww", "-p", &pid.to_string(), "-o", "lstart=,command="])
+        .output()
+        .ok()?;
+    let line = String::from_utf8_lossy(&out.stdout);
+    let mut fields = line.split_whitespace();
+    let start = fields.by_ref().take(5).collect::<Vec<_>>().join(" ");
+    fields.any(|v| v == tag).then_some(start)
 }
 
-fn stop_pid_file(path: &Path) -> bool {
-    let Some(pid) = read_pid(path) else {
-        let _ = fs::remove_file(path);
-        return false;
+fn gone(pid: i32) -> bool {
+    unsafe { libc::kill(pid, 0) != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) }
+}
+
+fn managed_pid(path: &Path) -> Result<Option<i32>, &'static str> {
+    let unknown = "unverified_identity";
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(unknown),
     };
-    if pid_alive(pid) {
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
+    let pid = raw.trim().parse::<i32>().ok().filter(|&p| p > 1).ok_or(unknown)?;
+    if gone(pid) {
+        return Ok(None);
+    }
+    let record = fs::read_to_string(path.with_extension("identity")).map_err(|_| unknown)?;
+    let (nonce, start) = record.split_once(' ').ok_or(unknown)?;
+    let tag = instance_tag(path, nonce).ok_or(unknown)?;
+    if process_start(pid, &tag).as_deref() != Some(start) {
+        return Err(unknown);
+    }
+    Ok(Some(pid))
+}
+
+fn clear_pid(path: &Path) {
+    let _ = fs::remove_file(path);
+    let _ = fs::remove_file(path.with_extension("identity"));
+}
+
+fn stop_pid_file(path: &Path) -> Result<bool, &'static str> {
+    let Some(pid) = managed_pid(path)? else {
+        clear_pid(path);
+        return Ok(false);
+    };
+    for signal in [libc::SIGTERM, libc::SIGKILL] {
+        if managed_pid(path)? != Some(pid) || unsafe { libc::kill(-pid, signal) } != 0 {
+            return Err("stop_failed");
         }
         for _ in 0..30 {
-            if !pid_alive(pid) {
-                break;
-            }
             std::thread::sleep(Duration::from_millis(100));
-        }
-        if pid_alive(pid) {
-            unsafe {
-                libc::kill(pid, libc::SIGKILL);
+            if gone(-pid) {
+                clear_pid(path);
+                return Ok(true);
             }
         }
     }
-    let _ = fs::remove_file(path);
-    true
+    Err("stop_failed")
+}
+
+// Until both services are ready, retain the unreaped child. Its PID cannot
+// be recycled, even if the wrapper exits before its children.
+struct PendingChild<'a> {
+    child: std::process::Child,
+    path: &'a Path,
+    committed: bool,
+}
+
+impl<'a> PendingChild<'a> {
+    fn spawn(cmd: &mut Command, path: &'a Path, code: &'static str) -> Result<Self, GwError> {
+        let failed = || GwError::bad_gateway(code);
+        let nonce = crate::protocol::random_hex_16();
+        let tag = instance_tag(path, &nonce).ok_or_else(failed)?;
+        cmd.env("GWM_INSTANCE", &tag["GWM_INSTANCE=".len()..]);
+        // A private session keeps xvfb-run and its browser in our process group.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn().map_err(|_| failed())?;
+        let guard = Self {
+            child,
+            path,
+            committed: false,
+        };
+        let pid = guard.child.id() as i32;
+        let start = process_start(pid, &tag).ok_or_else(failed)?;
+        write_private_file(
+            &path.with_extension("identity"),
+            format!("{nonce} {start}").as_bytes(),
+            0o600,
+        )
+        .and_then(|_| write_private_file(path, format!("{pid}\n").as_bytes(), 0o600))
+        .map_err(|_| failed())?;
+        Ok(guard)
+    }
+}
+
+impl Drop for PendingChild<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let group = -(self.child.id() as i32);
+            unsafe {
+                libc::kill(group, libc::SIGTERM);
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            unsafe {
+                libc::kill(group, libc::SIGKILL);
+            }
+            let _ = self.child.wait();
+            clear_pid(self.path);
+        }
+    }
+}
+
+fn lifecycle_lock(dir: &Path) -> std::io::Result<fs::File> {
+    use std::os::fd::AsRawFd;
+    let file = fs::File::open(dir)?;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+// gateway::serve flushes this line only after binding and building its backend.
+// Read this child's pipe so an unrelated listener cannot satisfy readiness.
+async fn wait_bound(child: &mut std::process::Child, base: &str) -> Result<(), GwError> {
+    use tokio::io::AsyncReadExt;
+    let failed = || GwError::bad_gateway(crate::protocol::WORKER_FAILED);
+    let mut stdout = tokio::process::ChildStdout::from_std(child.stdout.take().ok_or_else(failed)?)
+        .map_err(|_| failed())?;
+    let expected = format!("{base}\n");
+    let mut line = vec![0; expected.len()];
+    tokio::time::timeout(Duration::from_secs(8), stdout.read_exact(&mut line))
+        .await
+        .map_err(|_| failed())?
+        .map_err(|_| failed())?;
+    if line != expected.as_bytes() {
+        return Err(failed());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+
+    #[test]
+    fn b03_only_matching_start_and_nonce_authorize_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("browser.pid");
+        let identity = path.with_extension("identity");
+        let mut guard = PendingChild::spawn(
+            Command::new("sleep").env_clear().arg("20"),
+            &path,
+            crate::protocol::WORKER_FAILED,
+        )
+        .unwrap();
+        let original = fs::read_to_string(&identity).unwrap();
+        let (nonce, start) = original.split_once(' ').unwrap();
+        for changed in [format!("{nonce} {start}0"), format!("0{nonce} {start}")] {
+            fs::write(&identity, changed).unwrap();
+            assert_eq!(stop_pid_file(&path), Err("unverified_identity"));
+            assert!(guard.child.try_wait().unwrap().is_none());
+        }
+        fs::write(&identity, original).unwrap();
+        std::thread::scope(|s| {
+            let reaper = s.spawn(|| guard.child.wait().unwrap());
+            assert_eq!(stop_pid_file(&path), Ok(true));
+            assert!(!reaper.join().unwrap().success());
+        });
+        guard.committed = true;
+        assert!(!path.exists() && !identity.exists());
+    }
+
+    #[tokio::test]
+    async fn b04_require_exact_listener_and_clean_failed_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gateway.pid");
+        for line in ["", "http://127.0.0.1:9876", "http://127.0.0.1:8765"] {
+            let mut cmd = Command::new("sh");
+            cmd.env_clear()
+                .args(["-c", r#"echo "$1"; exec 1>&-; exec sleep 10"#, "sh", line])
+                .stdout(Stdio::piped());
+            let mut guard = PendingChild::spawn(&mut cmd, &path, crate::protocol::WORKER_FAILED).unwrap();
+            let base = "http://127.0.0.1:8765";
+            assert_eq!(wait_bound(&mut guard.child, base).await.is_ok(), line == base);
+            drop(guard);
+            assert!(!path.exists() && !path.with_extension("identity").exists());
+        }
+    }
 }
 
 /// Start dedicated loopback Chromium + `gwm gateway` daemon (`gwm up`).
@@ -403,13 +705,19 @@ pub async fn run_up(
     }
 
     let cdp_ep = parse_cdp_url(&cfg.cdp_url)?;
-    let mut chrome_started = false;
+    let failed = || GwError::bad_gateway(crate::protocol::WORKER_FAILED);
+    let unavailable = || GwError::bad_gateway(crate::protocol::BROWSER_UNAVAILABLE);
+    let _lock = lifecycle_lock(&cfg.state_dir).map_err(|_| failed())?;
     let browser_pid_file = cfg.state_dir.join("browser.pid");
-
-    if probe_cdp_version(&cfg.cdp_url, Duration::from_millis(800))
-        .await
-        .is_err()
-    {
+    let gw_pid_file = cfg.state_dir.join("gateway.pid");
+    let browser_pid = managed_pid(&browser_pid_file).map_err(|_| unavailable())?;
+    let gw_pid = managed_pid(&gw_pid_file).map_err(|_| failed())?;
+    let mut browser = None;
+    let mut gateway = None;
+    if probe_cdp_version(&cfg.cdp_url, Duration::from_millis(800)).await.is_err() {
+        if browser_pid.is_some() {
+            return Err(unavailable());
+        }
         let chrome = discover_chrome_binary().ok_or_else(GwError::bad_request)?;
         let profile_dir = cfg.state_dir.join("chrome-profile");
         ensure_private_dir(&profile_dir).map_err(|_| GwError::bad_request())?;
@@ -471,35 +779,27 @@ pub async fn run_up(
             .stdout(Stdio::from(log_file))
             .stderr(Stdio::from(log_err));
 
-        let child = cmd
-            .spawn()
-            .map_err(|_| GwError::bad_gateway(crate::protocol::BROWSER_UNAVAILABLE))?;
-        let _ = write_private_file(&browser_pid_file, format!("{}\n", child.id()).as_bytes(), 0o600);
-        chrome_started = true;
-
-        // Wait up to 8s for CDP /json/version.
+        browser = Some(PendingChild::spawn(&mut cmd, &browser_pid_file, crate::protocol::BROWSER_UNAVAILABLE)?);
         let deadline = Instant::now() + Duration::from_secs(8);
-        while Instant::now() < deadline {
-            if probe_cdp_version(&cfg.cdp_url, Duration::from_millis(500))
-                .await
-                .is_ok()
-            {
+        loop {
+            if managed_pid(&browser_pid_file).ok().flatten().is_none() || Instant::now() >= deadline {
+                return Err(unavailable());
+            }
+            if probe_cdp_version(&cfg.cdp_url, Duration::from_millis(500)).await.is_ok() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
     }
 
-    // Start `gwm gateway` background daemon if not already running.
-    let gw_pid_file = cfg.state_dir.join("gateway.pid");
-    let mut gateway_started = false;
-    let gw_running = read_pid(&gw_pid_file).map(pid_alive).unwrap_or(false);
-    if !gw_running {
+    let ip = crate::gateway::validate_loopback_host(&cfg.gateway_host)?;
+    let endpoint = parse_cdp_url(&format_http_base(&ip.to_string(), cfg.gateway_port))?;
+    if gw_pid.is_none() {
         let exe = std::env::current_exe()
             .map_err(|_| GwError::bad_gateway(crate::protocol::WORKER_FAILED))?;
         let token = resolve_token_with_fallback(Some(&cfg.config_dir))
             .ok_or_else(GwError::bad_request)?;
-        let gw_log = fs::OpenOptions::new()
+        let mut gw_log = fs::OpenOptions::new()
             .create(true)
             .append(true)
             .mode(0o600)
@@ -536,30 +836,43 @@ pub async fn run_up(
             .env("GWM_PACE_FILE", &cfg.pace_file)
             .env("GWM_STATE_DIR", &cfg.state_dir)
             .stdin(Stdio::null())
-            .stdout(Stdio::from(gw_log))
+            .stdout(Stdio::piped())
             .stderr(Stdio::from(gw_err));
         if let Some(ref sel) = cfg.selectors_file {
             cmd.env("GWM_SELECTORS_FILE", sel);
         }
-        for key in CDP_TIMEOUT_ENV_KEYS {
-            if let Some(value) = env.get(*key) { cmd.env(key, value); }
+        for key in CDP_TIMEOUT_ENV_KEYS.iter().copied().chain(["GWM_DEFAULT_MODE", "GWM_PACE_MS"]) {
+            if let Some(value) = env.get(key) { cmd.env(key, value); }
         }
 
-        let child = cmd
-            .spawn()
-            .map_err(|_| GwError::bad_gateway(crate::protocol::WORKER_FAILED))?;
-        let _ = write_private_file(&gw_pid_file, format!("{}\n", child.id()).as_bytes(), 0o600);
-        gateway_started = true;
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut guard = PendingChild::spawn(&mut cmd, &gw_pid_file, crate::protocol::WORKER_FAILED)?;
+        wait_bound(&mut guard.child, &endpoint.http_base).await?;
+        use std::io::Write;
+        let _ = writeln!(gw_log, "{}", endpoint.http_base);
+        gateway = Some(guard);
     }
 
+    let (status, body) = crate::cdp::cdp_http_get(&endpoint, "/healthz", Duration::from_secs(3))
+        .await.map_err(|_| failed())?;
+    let health: Value = serde_json::from_slice(&body).map_err(|_| failed())?;
+    if status != 200 || health["service"] != "gwm" || health["ok"] != true
+        || health["workers"] != cfg.slots || health["cdpUrl"] != cfg.cdp_url
+        || health["cdpReachable"] != true || managed_pid(&gw_pid_file).ok().flatten().is_none() {
+        return Err(failed());
+    }
+    if (browser.is_some() || browser_pid.is_some()) && managed_pid(&browser_pid_file).ok().flatten().is_none() {
+        return Err(unavailable());
+    }
+    for child in browser.iter_mut().chain(gateway.iter_mut()) {
+        child.committed = true;
+    }
     Ok(json!({
         "status": "up",
         "gateway_url": format_http_base(&cfg.gateway_host, cfg.gateway_port),
         "cdp_url": cfg.cdp_url,
         "slots": cfg.slots,
-        "chrome_started": chrome_started,
-        "gateway_started": gateway_started,
+        "chrome_started": browser.is_some(),
+        "gateway_started": gateway.is_some(),
         "warm_pool": warm_pool,
     }))
 }
@@ -569,12 +882,19 @@ pub fn run_down() -> Value {
     let state_dir = GwmConfig::from_env_map(&env)
         .map(|c| c.state_dir)
         .unwrap_or_else(|_| default_state_dir());
+    let _lock = match lifecycle_lock(&state_dir) {
+        Ok(lock) => Some(lock),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return json!({"status":"busy", "gateway_stopped":false, "browser_stopped":false}),
+    };
     let gw_stopped = stop_pid_file(&state_dir.join("gateway.pid"));
     let br_stopped = stop_pid_file(&state_dir.join("browser.pid"));
     json!({
-        "status": "down",
-        "gateway_stopped": gw_stopped,
-        "browser_stopped": br_stopped,
+        "status": if gw_stopped.is_err() || br_stopped.is_err() { "incomplete" } else { "down" },
+        "gateway_stopped": gw_stopped.unwrap_or(false),
+        "browser_stopped": br_stopped.unwrap_or(false),
+        "gateway_error": gw_stopped.err(),
+        "browser_error": br_stopped.err(),
     })
 }
 
@@ -585,8 +905,8 @@ pub async fn run_status() -> Value {
         .as_ref()
         .map(|c| c.state_dir.clone())
         .unwrap_or_else(default_state_dir);
-    let gw_pid = read_pid(&state_dir.join("gateway.pid")).filter(|&p| pid_alive(p));
-    let br_pid = read_pid(&state_dir.join("browser.pid")).filter(|&p| pid_alive(p));
+    let gw_pid = managed_pid(&state_dir.join("gateway.pid"));
+    let br_pid = managed_pid(&state_dir.join("browser.pid"));
     let cdp_url = cfg
         .as_ref()
         .map(|c| c.cdp_url.clone())
@@ -595,13 +915,15 @@ pub async fn run_status() -> Value {
         .await
         .is_ok();
     json!({
-        "gateway_pid": gw_pid,
-        "gateway_running": gw_pid.is_some(),
-        "browser_pid": br_pid,
-        "browser_running": br_pid.is_some(),
+        "gateway_pid": gw_pid.ok().flatten(),
+        "gateway_running": matches!(gw_pid, Ok(Some(_))),
+        "gateway_error": gw_pid.err(),
+        "browser_pid": br_pid.ok().flatten(),
+        "browser_running": matches!(br_pid, Ok(Some(_))),
+        "browser_error": br_pid.err(),
         "cdp_url": cdp_url,
         "cdp_reachable": cdp_ok,
-        "login_lease_active": default_login_lease_path().exists(),
+        "login_lease_active": lease_active(&default_login_lease_path()),
     })
 }
 
@@ -689,6 +1011,31 @@ impl Drop for LoginSessionGuard {
     }
 }
 
+// The probe owns and closes its own tab. A desktop guest needs a separate foreground target.
+fn desktop_login_target(cdp_up: bool, add_account: bool, force: bool, web: bool) -> Option<Value> {
+    (cdp_up && !add_account && !force && !web).then(|| {
+        let app = default_gemini_app_url();
+        json!({"url": format!("https://accounts.google.com/AccountChooser?continue={app}"), "background": false})
+    })
+}
+
+#[test]
+fn b01_existing_desktop_after_guest_probe_needs_login_page() {
+    let page = desktop_login_target(true, false, false, false).expect("persistent desktop target");
+    assert_eq!(page["background"], false);
+    assert!(page["url"].as_str().unwrap().starts_with(
+        "https://accounts.google.com/AccountChooser?continue=https://gemini.google.com/"
+    ));
+    for (up, add, force, web) in [
+        (false, false, false, false),
+        (true, true, false, false),
+        (true, false, true, false),
+        (true, false, false, true),
+    ] {
+        assert!(desktop_login_target(up, add, force, web).is_none());
+    }
+}
+
 /// Interactive login flow (`gwm login`): zero device-code friction, 15-minute default auto-expiry,
 /// RAII lock/lease cleanup on Ctrl-C/SIGTERM/timeout, focus-safe detection, and optional 1-click `--web` / `--tunnel` link.
 #[allow(clippy::too_many_arguments)]
@@ -760,21 +1107,19 @@ async fn run_login_full(
 ) -> Result<Value, GwError> {
     let effective_timeout = timeout_sec.clamp(1, 3600);
     let env = load_merged_env(None);
-    let mut cfg = GwmConfig::from_env_map(&env).unwrap_or_else(|_| GwmConfig {
-        cdp_url: DEFAULT_CDP_URL.into(),
-        state_dir: default_state_dir(),
-        config_dir: default_config_dir(),
-        gateway_host: DEFAULT_GATEWAY_HOST.into(),
-        gateway_port: DEFAULT_GATEWAY_PORT,
-        slots: DEFAULT_SLOTS,
-        pace_file: default_state_dir().join("pace"),
-        proxy_url: String::new(),
-        timeout_sec: DEFAULT_TIMEOUT_SEC,
-        prompt_ref_dir: None,
-        selectors_file: None,
-    });
+    let mut cfg = GwmConfig::from_env_map(&env).map_err(|e| {
+        if let Some(detail) = &e.detail {
+            eprintln!("gwm login: {detail}");
+        }
+        e
+    })?;
     if let Some(u) = cdp_override {
-        cfg.cdp_url = parse_cdp_url(&u)?.http_base;
+        cfg.cdp_url = parse_cdp_url(&u)
+            .map_err(|e| {
+                eprintln!("gwm login: invalid --cdp-url");
+                e
+            })?
+            .http_base;
     }
 
     let lock_dir = lock_dir_override.unwrap_or_else(default_runtime_lock_dir);
@@ -806,7 +1151,7 @@ async fn run_login_full(
     let expires_at = now_unix.saturating_add(effective_timeout);
 
     let lease_path = lease_path_override.unwrap_or_else(default_login_lease_path);
-    let created_lease_path = if !lease_path.exists() {
+    let created_lease_path = if !lease_active(&lease_path) && !lease_path.is_symlink() {
         let body = format!("gwm-login expires_at={expires_at}\n");
         if write_private_file(&lease_path, body.as_bytes(), 0o600).is_ok() {
             Some(lease_path.clone())
@@ -825,9 +1170,10 @@ async fn run_login_full(
     };
 
     let cdp_ep = parse_cdp_url(&cfg.cdp_url)?;
-    let cdp_already_up = probe_cdp_version(&cfg.cdp_url, Duration::from_millis(800))
+    let version = probe_cdp_version(&cfg.cdp_url, Duration::from_millis(800))
         .await
-        .is_ok();
+        .ok();
+    let cdp_already_up = version.is_some();
 
     // Fast path: if Chrome is already running and already authenticated (and --force not set), finish immediately.
     if cdp_already_up && !force {
@@ -968,9 +1314,25 @@ async fn run_login_full(
         }
     }
 
-    // Proactively navigate the login tab to AddSession (`--add-account`) or Google Account Chooser
-    // (`--force` / Web bridge), so the user can add or switch Google accounts without clearing existing ones.
-    if cdp_already_up && (add_account || force || use_web_bridge) {
+    if let Some(params) = desktop_login_target(cdp_already_up, add_account, force, use_web_bridge) {
+        let unavailable = || GwError::bad_gateway(BROWSER_UNAVAILABLE);
+        let prefix = format!("ws://{}/devtools/browser/", cdp_ep.ws_host);
+        let ws = version
+            .as_ref()
+            .and_then(|v| v["webSocketDebuggerUrl"].as_str())
+            .filter(|url| {
+                url.strip_prefix(&prefix)
+                    .is_some_and(crate::cdp::is_valid_target_id)
+            })
+            .ok_or_else(unavailable)?;
+        let timeout = Duration::from_secs(4);
+        let browser = crate::cdp::CdpSession::connect(ws, timeout).await?;
+        let created = browser.send("Target.createTarget", params, timeout).await?;
+        created["targetId"]
+            .as_str()
+            .filter(|id| crate::cdp::is_valid_target_id(id))
+            .ok_or_else(unavailable)?;
+    } else if cdp_already_up {
         if add_account {
             navigate_login_tab_to_url(&cfg.cdp_url, GOOGLE_ADD_SESSION_URL).await;
         } else {
@@ -980,6 +1342,15 @@ async fn run_login_full(
 
     let mut tunnel_url_out: Option<String> = None;
     let mut web_server = if use_web_bridge {
+        let public_origin = env.get("GWM_LOGIN_PUBLIC_ORIGIN").filter(|v| !v.is_empty());
+        let web_port = if tunnel && public_origin.is_some() && web_port == 0 {
+            env.get("GWM_LOGIN_WEB_PORT")
+                .map(|v| v.parse::<u16>().ok().filter(|p| *p != 0).ok_or_else(GwError::bad_request))
+                .transpose()?
+                .unwrap_or(14331)
+        } else {
+            web_port
+        };
         let effective_host = if tunnel { "127.0.0.1" } else { web_host.as_str() };
         let srv = start_web_login_server(
             cfg.cdp_url.clone(),
@@ -989,29 +1360,40 @@ async fn run_login_full(
         )
         .await?;
         if tunnel {
-            let cf_bin = ensure_cloudflared_binary(&cfg.state_dir, &cfg.proxy_url)?;
-            eprintln!("gwm login --tunnel: 正在建立一次性 Cloudflare Quick Tunnel（无需开放端口）...");
-            let cf_tunnel = RunningCloudflareTunnel::start(
-                &cf_bin,
-                srv.bind_addr.port(),
-                &srv.token,
-                &cfg.proxy_url,
-            )
-            .await?;
-            srv.set_tunnel_host(&cf_tunnel.public_host)?;
-            let pub_url = cf_tunnel.public_url.clone();
+            let pub_url = if let Some(origin) = public_origin {
+                let url = srv.set_public_origin(origin)?;
+                srv.wait_public_ready(&url, &cfg.proxy_url).await?;
+                url
+            } else {
+                let cf_bin = ensure_cloudflared_binary(&cfg.state_dir, &cfg.proxy_url)?;
+                eprintln!("gwm login --tunnel: 正在建立一次性 Cloudflare Quick Tunnel（无需开放端口）...");
+                let mut ready = None;
+                for _ in 0..2 {
+                    let Ok(cf_tunnel) = RunningCloudflareTunnel::start(
+                        &cf_bin, srv.bind_addr.port(), &srv.token, &cfg.proxy_url,
+                    ).await else { continue };
+                    srv.set_tunnel_host(&cf_tunnel.public_host)?;
+                    if srv.wait_public_ready(&cf_tunnel.public_url, &cfg.proxy_url).await.is_ok() {
+                        ready = Some(cf_tunnel);
+                        break;
+                    }
+                }
+                let cf_tunnel = ready.ok_or_else(|| GwError::bad_gateway(crate::protocol::WORKER_FAILED))?;
+                let url = cf_tunnel.public_url.clone();
+                guard.tunnel = Some(cf_tunnel);
+                url
+            };
             let qr = render_terminal_qr(&pub_url);
-            guard.tunnel = Some(cf_tunnel);
             tunnel_url_out = Some(pub_url.clone());
 
             eprintln!("================================================================");
-            eprintln!("gwm login --tunnel (手机扫码或直接打开链接，{effective_timeout}s 后自动失效，登录完成立即销毁进程):");
+            eprintln!("gwm login (手机扫码或直接打开公网 HTTPS 链接，{effective_timeout}s 后自动失效):");
             eprintln!("  {pub_url}");
             if !qr.is_empty() {
                 eprintln!();
                 eprintln!("{qr}");
             }
-            eprintln!("安全提示: 192 位随机路径 + 仅允许本次单一域名访问，登录后立即 kill cloudflared 进程。");
+            eprintln!("安全提示: 192 位随机路径 + 精确 Host/Origin 校验，登录完成后立即关闭入口。");
             eprintln!("================================================================");
         } else {
             let qr = if !srv.bind_addr.ip().is_loopback() {
@@ -1201,27 +1583,24 @@ pub fn run_connect(
     model: &str,
 ) -> Result<Value, GwError> {
     let env = load_merged_env(None);
-    let cfg = GwmConfig::from_env_map(&env).unwrap_or_else(|_| GwmConfig {
-        cdp_url: DEFAULT_CDP_URL.into(),
-        state_dir: default_state_dir(),
-        config_dir: default_config_dir(),
-        gateway_host: DEFAULT_GATEWAY_HOST.into(),
-        gateway_port: DEFAULT_GATEWAY_PORT,
-        slots: DEFAULT_SLOTS,
-        pace_file: default_state_dir().join("pace"),
-        proxy_url: String::new(),
-        timeout_sec: DEFAULT_TIMEOUT_SEC,
-        prompt_ref_dir: None,
-        selectors_file: None,
-    });
-    let real_token = resolve_token_with_fallback(Some(&cfg.config_dir))
-        .unwrap_or_else(|| "REPLACE_WITH_GWM_GATEWAY_TOKEN".into());
-    let display_token = if show_secrets {
-        real_token.clone()
-    } else if real_token.len() > 10 {
-        format!("{}...{}", &real_token[..4], &real_token[real_token.len() - 4..])
+    let cfg = GwmConfig::from_env_map(&env)?;
+    if write && remove {
+        return Err(GwError::bad_request());
+    }
+    let token = resolve_token_with_fallback(Some(&cfg.config_dir));
+    if token.is_none() && !remove {
+        eprintln!("gwm connect: run gwm init or set GWM_GATEWAY_TOKEN");
+        if write {
+            return Err(GwError::bad_request());
+        }
+    }
+    let real_token = token.as_deref().unwrap_or_default();
+    let display_token = if real_token.is_empty() {
+        "<run gwm init>".into()
+    } else if show_secrets {
+        real_token.to_owned()
     } else {
-        "***".into()
+        format!("{}...{}", &real_token[..4], &real_token[real_token.len() - 4..])
     };
     let base = format_http_base(&cfg.gateway_host, cfg.gateway_port);
     let home = home_dir();
@@ -1241,7 +1620,7 @@ pub fn run_connect(
                  # <<< gwm-managed <<<\n"
             );
             if write || remove {
-                apply_marked_block(&path, "# >>> gwm-managed >>>", "# <<< gwm-managed <<<", if remove { None } else { Some(&block) })?;
+                edit_client(&path, None, json!(block), remove)?;
             }
             Ok(json!({
                 "client": "codex",
@@ -1260,21 +1639,9 @@ pub fn run_connect(
                 "ANTHROPIC_MODEL": model,
             });
             if write || remove {
-                patch_json_map(
-                    &path,
-                    &["env", "ANTHROPIC_BASE_URL"],
-                    if remove { None } else { Some(json!(format!("{base}/raw"))) },
-                )?;
-                patch_json_map(
-                    &path,
-                    &["env", "ANTHROPIC_API_KEY"],
-                    if remove { None } else { Some(json!(&real_token)) },
-                )?;
-                patch_json_map(
-                    &path,
-                    &["env", "ANTHROPIC_MODEL"],
-                    if remove { None } else { Some(json!(model)) },
-                )?;
+                let mut patch = snippet.clone();
+                patch["ANTHROPIC_API_KEY"] = json!(real_token);
+                edit_client(&path, Some("env"), patch, remove)?;
             }
             Ok(json!({
                 "client": "claude",
@@ -1287,7 +1654,7 @@ pub fn run_connect(
             }))
         }
         "pi" => {
-            let path = home.join(".pi").join("agent").join("models.json");
+            let path = pi_models_path();
             let make_provider = |tok: &str| {
                 json!({
                     "api": "openai-completions",
@@ -1304,11 +1671,7 @@ pub fn run_connect(
                 })
             };
             if write || remove {
-                patch_json_map(
-                    &path,
-                    &["providers", "gwm"],
-                    if remove { None } else { Some(make_provider(&real_token)) },
-                )?;
+                edit_client(&path, Some("providers"), json!({"gwm": make_provider(real_token)}), remove)?;
             }
             Ok(json!({
                 "client": "pi",
@@ -1338,11 +1701,7 @@ pub fn run_connect(
                 })
             };
             if write || remove {
-                patch_json_map(
-                    &path,
-                    &["provider", "gwm"],
-                    if remove { None } else { Some(make_provider(&real_token)) },
-                )?;
+                edit_client(&path, Some("provider"), json!({"gwm": make_provider(real_token)}), remove)?;
             }
             Ok(json!({
                 "client": "opencode",
@@ -1391,7 +1750,7 @@ pub fn run_connect(
                 }
             });
             if write || remove {
-                patch_json_map(&path, &["mcpServers", "gwm"], if remove { None } else { Some(entry.clone()) })?;
+                edit_client(&path, Some("mcpServers"), json!({"gwm": entry}), remove)?;
             }
             Ok(json!({
                 "client": "mcp",
@@ -1405,70 +1764,186 @@ pub fn run_connect(
     }
 }
 
-fn apply_marked_block(
-    path: &Path,
-    begin: &str,
-    end: &str,
-    replacement: Option<&str>,
-) -> Result<(), GwError> {
-    if !path.exists() && replacement.is_none() {
-        return Ok(());
-    }
-    let existing = if path.exists() {
-        let bak = path.with_extension("toml.gwm.bak");
-        let _ = fs::copy(path, bak);
-        fs::read_to_string(path).map_err(|_| GwError::bad_request())?
-    } else {
-        String::new()
-    };
-    let cleaned = if let Some(s) = existing.find(begin) {
-        if let Some(rel_e) = existing[s + begin.len()..].find(end) {
-            let e = s + begin.len() + rel_e;
-            format!("{}{}", existing[..s].trim_end(), &existing[e + end.len()..])
-        } else {
-            existing
-        }
-    } else {
-        existing
-    };
-    let next = match replacement {
-        Some(block) => format!("{}\n{}", cleaned.trim_end(), block),
-        None => format!("{}\n", cleaned.trim_end()),
-    };
-    write_private_file(path, next.as_bytes(), 0o600).map_err(|_| GwError::bad_request())
+fn pi_models_path() -> PathBuf {
+    std::env::var_os("PI_CODING_AGENT_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".pi/agent"))
+        .join("models.json")
 }
 
-fn patch_json_map(path: &Path, keys: &[&str], value: Option<Value>) -> Result<(), GwError> {
-    if !path.exists() && value.is_none() {
-        return Ok(());
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientBackup {
+    original: Option<String>,
+    installed: Value,
+}
+
+fn read_client(path: &Path) -> Result<Option<String>, GwError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() => fs::read_to_string(path)
+            .map(Some)
+            .map_err(|_| GwError::bad_request()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        _ => Err(GwError::bad_request()),
     }
-    let mut doc: Value = if path.exists() {
-        let raw = fs::read_to_string(path).map_err(|_| GwError::bad_request())?;
-        let parsed: Value = serde_json::from_str(&raw).map_err(|_| GwError::bad_request())?;
-        if !parsed.is_object() {
-            return Err(GwError::bad_request());
+}
+
+fn edit_json(
+    current: Option<&str>,
+    key: &str,
+    patch: &Value,
+    saved: Option<&ClientBackup>,
+    remove: bool,
+) -> Result<Option<String>, GwError> {
+    let bad = GwError::bad_request;
+    let parse = |text: Option<&str>| -> Result<Value, GwError> {
+        let doc: Value = serde_json::from_str(text.unwrap_or("{}")).map_err(|_| bad())?;
+        if !doc.is_object() || doc.get(key).is_some_and(|v| !v.is_object()) {
+            return Err(bad());
         }
-        let bak = path.with_extension("json.gwm.bak");
-        let _ = fs::copy(path, bak);
-        parsed
-    } else {
-        json!({})
+        Ok(doc)
     };
-    let mut cur = &mut doc;
-    for &k in &keys[..keys.len() - 1] {
-        if !cur.get(k).map(Value::is_object).unwrap_or(false) {
-            cur.as_object_mut().unwrap().insert(k.to_string(), json!({}));
+    let mut doc = parse(current)?;
+    let fields = patch.as_object().ok_or_else(bad)?;
+    if let Some(state) = saved {
+        let installed = state.installed.as_object().ok_or_else(bad)?;
+        if installed.len() != fields.len()
+            || fields
+                .keys()
+                .any(|k| !installed.contains_key(k) || doc[key].get(k) != installed.get(k))
+        {
+            return Err(bad());
         }
-        cur = cur.get_mut(k).unwrap();
+        if remove {
+            let before = parse(state.original.as_deref())?;
+            let target = doc[key].as_object_mut().ok_or_else(bad)?;
+            for k in fields.keys() {
+                if let Some(old) = before[key].get(k) {
+                    target.insert(k.clone(), old.clone());
+                } else {
+                    target.remove(k);
+                }
+            }
+            if target.is_empty() && before.get(key).is_none() {
+                doc.as_object_mut().ok_or_else(bad)?.remove(key);
+            }
+            if doc == before {
+                return Ok(state.original.clone());
+            }
+        }
+    } else if !remove {
+        doc.as_object_mut()
+            .ok_or_else(bad)?
+            .entry(key)
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .ok_or_else(bad)?
+            .extend(fields.clone());
     }
-    let leaf = keys[keys.len() - 1];
-    if let Some(v) = value {
-        cur.as_object_mut().unwrap().insert(leaf.to_string(), v);
+    serde_json::to_string_pretty(&doc)
+        .map(Some)
+        .map_err(|_| bad())
+}
+
+fn edit_codex(
+    raw: &str,
+    block: &str,
+    saved: Option<&ClientBackup>,
+    remove: bool,
+) -> Result<Option<String>, GwError> {
+    let bad = GwError::bad_request;
+    let parse = |text: &str| text.parse::<toml_edit::DocumentMut>().map_err(|_| bad());
+    let clean = if let Some(state) = saved {
+        parse(raw)?;
+        let old = state.installed.as_str().ok_or_else(bad)?;
+        if !old.starts_with("\n# >>> gwm-managed >>>\n")
+            || !old.ends_with("# <<< gwm-managed <<<\n")
+        {
+            return Err(bad());
+        }
+        raw.strip_suffix(old).ok_or_else(bad)?
     } else {
-        cur.as_object_mut().unwrap().remove(leaf);
+        raw
+    };
+    if clean
+        .lines()
+        .any(|line| line.trim_start().starts_with('#') && line.contains("gwm-managed"))
+        || parse(clean)?
+            .get("model_providers")
+            .is_some_and(|t| !t.is_table() || t.get("gwm").is_some())
+    {
+        return Err(bad());
     }
-    let out = serde_json::to_vec_pretty(&doc).map_err(|_| GwError::bad_request())?;
-    write_private_file(path, &out, 0o600).map_err(|_| GwError::bad_request())
+    if remove {
+        return Ok(
+            (!clean.is_empty() || saved.is_some_and(|s| s.original.is_some()))
+                .then(|| clean.to_owned()),
+        );
+    }
+    let next = format!("{clean}{block}");
+    parse(&next)?;
+    Ok(Some(next))
+}
+
+// Serialize GWM edits across atomic renames. Never replace the first snapshot on retries.
+fn edit_client(
+    path: &Path,
+    parent: Option<&str>,
+    patch: Value,
+    remove: bool,
+) -> Result<(), GwError> {
+    let bad = GwError::bad_request;
+    let dir = path.parent().ok_or_else(bad)?;
+    if !dir.try_exists().map_err(|_| bad())? {
+        if remove {
+            return Ok(());
+        }
+        ensure_private_dir(dir).map_err(|_| bad())?;
+    }
+    let lock = fs::File::open(dir).map_err(|_| bad())?;
+    lock.try_lock().map_err(|_| bad())?;
+    let backup = path.with_added_extension("gwm-v1.json");
+    let current = read_client(path)?;
+    let saved = read_client(&backup)?
+        .map(|raw| serde_json::from_str::<ClientBackup>(&raw).map_err(|_| bad()))
+        .transpose()?;
+    let next = match parent {
+        Some(key) => edit_json(current.as_deref(), key, &patch, saved.as_ref(), remove)?,
+        None => edit_codex(
+            current.as_deref().unwrap_or_default(),
+            patch.as_str().ok_or_else(bad)?,
+            saved.as_ref(),
+            remove,
+        )?,
+    };
+    match (&saved, remove) {
+        (None, true) => return Ok(()),
+        (Some(state), false) => {
+            if state.installed != patch {
+                eprintln!("gwm connect: use --remove before changing managed settings");
+                return Err(bad());
+            }
+            return Ok(());
+        }
+        (None, false) => {
+            let state = ClientBackup {
+                original: current,
+                installed: patch,
+            };
+            let bytes = serde_json::to_vec(&state).map_err(|_| bad())?;
+            write_private_file(&backup, &bytes, 0o600).map_err(|_| bad())?;
+        }
+        (Some(_), true) => {}
+    }
+    let result = match next {
+        Some(text) => write_private_file(path, text.as_bytes(), 0o600),
+        None => fs::remove_file(path),
+    };
+    if (remove && result.is_ok()) || (!remove && result.is_err()) {
+        fs::remove_file(backup).map_err(|_| bad())?;
+    }
+    result.map_err(|_| bad())
 }
 
 /// Launch an isolated, zero-pollution client session routed to the local `gwm` gateway (`gwm launch`).
@@ -1518,6 +1993,21 @@ pub fn run_launch(client: &str, model: &str, extra_args: &[String]) -> Result<i3
             c
         }
         "pi" => {
+            let registered = read_client(&pi_models_path())?
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+            let matches = registered.as_ref().is_some_and(|doc| {
+                let provider = &doc["providers"]["gwm"];
+                provider["api"] == "openai-completions"
+                    && provider["baseUrl"] == format!("{base}/raw/v1")
+                    && (provider["apiKey"] == token || provider["apiKey"] == "GWM_GATEWAY_TOKEN")
+                    && provider["models"]
+                        .as_array()
+                        .is_some_and(|models| models.iter().any(|m| m["id"] == model))
+            });
+            if !matches {
+                eprintln!("gwm launch pi: run gwm connect pi --write with the requested model");
+                return Err(GwError::bad_request());
+            }
             let mut c = Command::new("pi");
             c.env("GWM_GATEWAY_TOKEN", &token)
                 .env("NO_PROXY", "127.0.0.1,localhost,::1")
@@ -1554,7 +2044,7 @@ description: Lightweight quota-saving Subagent relay that dispatches and polls G
 ---\n\
 You are a minimal relay subagent for `gwm` (Gemini Web MCP).\n\
 1. Forward the user's request verbatim via `gemini_task_start` (or `gemini_ask` for short chat turns).\n\
-2. Poll `gemini_task_status` until terminal state (`completed` / `failed` / `cancelled`).\n\
+2. Poll `gemini_task_status` only until the job deadline or a terminal state (`completed` / `failed` / `cancelled` / `cancelled_local`). On `cancelled_local`, report that the remote outcome is unknown. Never resubmit automatically.\n\
 3. Return the verified response verbatim without altering code or JSON. Never fabricate token counts.\n";
             let rule_md = "\
 # GWM Lightweight Subagent Relay Rule\n\

@@ -1,3 +1,6 @@
+import fs from "node:fs"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
 import http from "node:http"
 import https from "node:https"
 import { Readable } from "node:stream"
@@ -5,7 +8,7 @@ import {
   DEFAULT_CDP_PORT,
   DEFAULT_LOCAL_HOST,
   DEFAULT_LOCAL_PORT,
-  DEFAULT_MODE,
+  MODES,
   DEFAULT_MODELS,
   DEFAULT_PACE_SEC,
   DEFAULT_SLOTS,
@@ -58,6 +61,36 @@ function getNumberOption(magpie, pluginOptions, key, fallback, { min = 0, max = 
   return n
 }
 
+function magpieLoginUrl(options) {
+  const view = "?view=plugin-gemini-web-mcp"
+  const base = options.web_url || process.env.MAGPIE_WEB_URL
+  if (typeof base !== "string" || !URL.canParse(base)) return view
+  const url = new URL(base)
+  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return view
+  return new URL(view, url).href
+}
+
+// Magpie's static page and the login process share a short-lived capability.
+// A fixed service port alone never grants access to the browser.
+function publishLoginPage(monitor, url, pageDir = fileURLToPath(new URL("./page", import.meta.url))) {
+  const match = /^http:\/\/127\.0\.0\.1:14332\/login\/([0-9a-f]{48})$/.exec(url || "")
+  if (!match) throw new Error("Magpie login page unavailable")
+  const session = path.join(pageDir, "session.js")
+  const temp = session + "." + process.pid + ".tmp"
+  const script = `if (document.currentScript && new URL(document.currentScript.src).origin === location.origin) window.openGwmLogin?.("${match[1]}")`
+  fs.writeFileSync(temp, script, { mode: 0o600, flag: "wx" })
+  try {
+    fs.renameSync(temp, session)
+  } finally {
+    fs.rmSync(temp, { force: true })
+  }
+  monitor.waitForLoginCompletion().finally(() => {
+    try {
+      if (fs.readFileSync(session, "utf8") === script) fs.unlinkSync(session)
+    } catch {}
+  })
+}
+
 function isLocalProxyEnabled(magpie, pluginOptions) {
   const fallback = pluginOptions?.localProxy ?? pluginOptions?.local_proxy ?? true
   return getBoolOption(magpie, pluginOptions, "local_proxy", Boolean(fallback))
@@ -76,45 +109,39 @@ function envDefaultCdpPort() {
   return DEFAULT_CDP_PORT
 }
 
+function serviceOptions(magpie, options) {
+  const mode = getOption(magpie, options, "default_mode", undefined)
+  const explicit = key => getOption(magpie, options, key, undefined) !== undefined
+  return {
+    cdpPort: explicit("cdp_port")
+      ? getNumberOption(magpie, options, "cdp_port", envDefaultCdpPort(), { min: 1, max: 65535, integer: true })
+      : undefined,
+    slots: explicit("slots")
+      ? getNumberOption(magpie, options, "slots", DEFAULT_SLOTS, { min: 1, max: MAX_SLOTS, integer: true })
+      : undefined,
+    paceSec: explicit("pace_sec")
+      ? getNumberOption(magpie, options, "pace_sec", DEFAULT_PACE_SEC, { min: DEFAULT_PACE_SEC, max: 120 })
+      : undefined,
+    defaultMode: mode === undefined ? undefined : MODES.includes(mode) ? mode : "chat",
+    toolBridge: explicit("tool_bridge") ? getBoolOption(magpie, options, "tool_bridge", DEFAULT_TOOL_BRIDGE) : undefined,
+    runtimeDir: options.runtimeDir,
+    paceFile: options.paceFile,
+    loginLeasePath: options.loginLeasePath,
+    dataDir: options.dataDir,
+    gwmBin: options.gwmBin,
+    upstreamUrl: options.upstreamUrl,
+  }
+}
+
 function watchLocalService(magpie, pluginOptions) {
   if (pluginOptions?.disableWatch) return
   let seenOn = false
   const tick = async () => {
     const wanted = isLocalProxyEnabled(magpie, pluginOptions)
     const port = getNumberOption(magpie, pluginOptions, "port", DEFAULT_LOCAL_PORT, { min: 1, max: 65535, integer: true })
-    const hasExplicitCdp = getOption(magpie, pluginOptions, "cdp_port", undefined) !== undefined
-    const cdpPort = hasExplicitCdp
-      ? getNumberOption(magpie, pluginOptions, "cdp_port", envDefaultCdpPort(), { min: 1, max: 65535, integer: true })
-      : undefined
-    const hasExplicitSlots = getOption(magpie, pluginOptions, "slots", undefined) !== undefined
-    const slots = hasExplicitSlots
-      ? getNumberOption(magpie, pluginOptions, "slots", DEFAULT_SLOTS, { min: 1, max: MAX_SLOTS, integer: true })
-      : undefined
-    const hasExplicitPace = getOption(magpie, pluginOptions, "pace_sec", undefined) !== undefined
-    const paceSec = hasExplicitPace
-      ? getNumberOption(magpie, pluginOptions, "pace_sec", DEFAULT_PACE_SEC, { min: 0, max: 120 })
-      : undefined
-    const rawMode = getOption(magpie, pluginOptions, "default_mode", undefined)
-    const defaultMode = rawMode !== undefined ? (String(rawMode) === "chat" ? "chat" : "task") : undefined
-    const hasExplicitBridge = getOption(magpie, pluginOptions, "tool_bridge", undefined) !== undefined
-    const toolBridge = hasExplicitBridge
-      ? getBoolOption(magpie, pluginOptions, "tool_bridge", DEFAULT_TOOL_BRIDGE)
-      : undefined
     if (wanted) {
       seenOn = true
-      await ensureLocalService(port, {
-        slots,
-        cdpPort,
-        paceSec,
-        defaultMode,
-        toolBridge,
-        runtimeDir: pluginOptions?.runtimeDir,
-        paceFile: pluginOptions?.paceFile,
-        loginLeasePath: pluginOptions?.loginLeasePath,
-        dataDir: pluginOptions?.dataDir,
-        gwmBin: pluginOptions?.gwmBin,
-        upstreamUrl: pluginOptions?.upstreamUrl,
-      })
+      await ensureLocalService(port, serviceOptions(magpie, pluginOptions))
     } else if (seenOn) {
       await stopLocalService()
     }
@@ -223,6 +250,41 @@ function longTimeoutFetch(url, init = {}) {
   })
 }
 
+// Magpie retries 5xx and in-band stream errors. Codex also replays 422.
+// Only promote a terminal GWM failure before any assistant output.
+const selectionErrors = new Set(["GW_SELECTION_MISMATCH", "GW_MODEL_UPGRADE_REQUIRED"])
+
+async function magpieResponse(res) {
+  if (res.status === 502 && selectionErrors.has(res.headers.get("x-gw-error-tag"))) {
+    return new Response(res.body, { status: 400, headers: res.headers })
+  }
+  if (res.status !== 200 || !res.body || !res.headers.get("content-type")?.startsWith("text/event-stream")) return res
+
+  const reader = res.clone().body.getReader()
+  const decoder = new TextDecoder()
+  let prefix = ""
+  try {
+    // GWM emits single-line data frames, optionally preceded by heartbeat comments.
+    for (let remaining = 8192; remaining > 0;) {
+      const { done, value } = await reader.read()
+      if (done) return res
+      prefix += decoder.decode(value.subarray(0, remaining), { stream: true })
+      remaining -= value.length
+      const data = prefix.match(/^data: *([^\r\n]*)[\r\n]/m)
+      if (!data) continue
+      let event
+      try { event = JSON.parse(data[1]) } catch { return res }
+      const code = event?.error?.code
+      if (!selectionErrors.has(code)) return res
+      void res.body.cancel().catch(() => {})
+      return Response.json(event, { status: 400, headers: { "x-gw-error-tag": code } })
+    }
+    return res
+  } finally {
+    void reader.cancel().catch(() => {})
+  }
+}
+
 export const GwmPlugin = async (input = {}, options = {}) => {
   const magpie = input?.magpie
   const fetchImpl = options.fetchImpl || options.fetch || longTimeoutFetch
@@ -262,61 +324,52 @@ export const GwmPlugin = async (input = {}, options = {}) => {
       methods: [
         {
           type: "oauth",
-          label: "Sign in with Google via Web Login (Recommended)",
-          labels: { zh: "弹出网页登录 Google 账号（推荐）" },
+          label: "Sign in inside Magpie Web",
+          labels: { zh: "在 Magpie 网页内登录" },
           async authorize(_inputs, ctx) {
             const port = getNumberOption(magpie, options, "port", DEFAULT_LOCAL_PORT, { min: 1, max: 65535, integer: true })
             const cdpPort = getNumberOption(magpie, options, "cdp_port", envDefaultCdpPort(), { min: 1, max: 65535, integer: true })
-            const slots = getNumberOption(magpie, options, "slots", DEFAULT_SLOTS, { min: 1, max: MAX_SLOTS, integer: true })
-            const paceSec = getNumberOption(magpie, options, "pace_sec", DEFAULT_PACE_SEC, { min: 0, max: 120 })
-            const defaultMode = String(getOption(magpie, options, "default_mode", DEFAULT_MODE)) === "chat" ? "chat" : "task"
-            const toolBridge = getBoolOption(magpie, options, "tool_bridge", DEFAULT_TOOL_BRIDGE)
-            const svc = await ensureLocalService(port, {
-              slots,
-              cdpPort,
-              paceSec,
-              defaultMode,
-              toolBridge,
-              runtimeDir: options.runtimeDir,
-              paceFile: options.paceFile,
-              loginLeasePath: options.loginLeasePath,
-              dataDir: options.dataDir,
-              gwmBin: options.gwmBin,
-              upstreamUrl: options.upstreamUrl,
-            })
+            const svc = await ensureLocalService(port, serviceOptions(magpie, options))
+            if (svc?.error) throw new Error(svc.error)
             const monitor =
               svc?.authMonitor ||
               new AuthLoginManager({
+                dataDir: options.dataDir,
                 gwmBin: options.gwmBin,
                 getState: () => ({ cdpUrl: `http://127.0.0.1:${cdpPort}` }),
                 runtimeDir: options.runtimeDir,
                 loginLeasePath: options.loginLeasePath,
                 disableBackgroundWatch: true,
               })
-            const onAbort = () => {
-              monitor.cancelWebLogin().catch(() => {})
-            }
-            if (ctx?.signal?.aborted) {
-              await monitor.cancelWebLogin().catch(() => {})
-              return { type: "failed", error: "Sign-in cancelled" }
-            }
+            const cancelled = { type: "failed", error: "Sign-in cancelled" }
+            if (ctx?.signal?.aborted) return cancelled
+            const onAbort = () => monitor.cancelWebLogin().catch(() => {})
             ctx?.signal?.addEventListener?.("abort", onAbort, { once: true })
-            // Always pass `force: true` when the user explicitly clicks Web Login:
-            // opens the interactive browser login window immediately (<1s) for both first-time sign-in
-            // and re-login / account switching. (Users who want to bind without a popup have method #2.)
-            const started = await monitor.startWebLogin({ force: true, timeoutSec: 900 })
-            if (ctx?.signal?.aborted) {
-              await monitor.cancelWebLogin().catch(() => {})
-              return { type: "failed", error: "Sign-in cancelled" }
-            }
+            const started = await monitor.startWebLogin({
+              force: true, timeoutSec: 900, tunnel: false, webHost: "127.0.0.1", pagePort: 14332,
+            })
+            const detach = () => ctx?.signal?.removeEventListener?.("abort", onAbort)
             if (!started.ok) {
-              throw new Error(started.error || "Failed to start Web Login; verify Chrome is installed")
+              detach()
+              if (ctx?.signal?.aborted) return cancelled
+              throw new Error(started.error || "Failed to start Web Login. Verify Chrome is installed.")
+            }
+            const completion = monitor.waitForLoginCompletion()
+            completion.finally(detach)
+            if (ctx?.signal?.aborted) {
+              await onAbort()
+              return cancelled
+            }
+            try {
+              publishLoginPage(monitor, started.url, options.pageDir)
+            } catch {
+              await monitor.cancelWebLogin()
+              throw new Error("Cannot start the Magpie login page. Check plugin folder permissions.")
             }
             return {
-              url: started.url || "",
+              url: magpieLoginUrl(options),
               method: "auto",
-              instructions:
-                "Sign in to your Google account in the opened page; after login completes, close the page to finish binding.",
+              instructions: "Open GWM Login in the Magpie sidebar if the browser blocks the new tab.",
               async callback(_code, cbCtx) {
                 const onCbAbort = () => {
                   monitor.cancelWebLogin().catch(() => {})
@@ -327,7 +380,7 @@ export const GwmPlugin = async (input = {}, options = {}) => {
                 }
                 cbCtx?.signal?.addEventListener?.("abort", onCbAbort, { once: true })
                 try {
-                  const done = await monitor.waitForLoginCompletion()
+                  const done = await completion
                   if (cbCtx?.signal?.aborted) {
                     return { type: "failed", error: "Sign-in cancelled" }
                   }
@@ -419,7 +472,7 @@ export const GwmPlugin = async (input = {}, options = {}) => {
               } catch {}
               const forwardInit = { ...init, method, headers, signal }
               if (rawReqBody !== undefined && method !== "GET" && method !== "HEAD") forwardInit.body = rawReqBody
-              return fetchImpl(target, forwardInit)
+              return magpieResponse(await fetchImpl(target, forwardInit))
             }
 
             // Local mode: delegate straight to the local sidecar (backed by single-binary Rust `gwm gateway`)
@@ -435,12 +488,6 @@ export const GwmPlugin = async (input = {}, options = {}) => {
               )
             }
             const port = getNumberOption(magpie, options, "port", DEFAULT_LOCAL_PORT, { min: 1, max: 65535, integer: true })
-            const cdpPort = getNumberOption(magpie, options, "cdp_port", envDefaultCdpPort(), { min: 1, max: 65535, integer: true })
-            const slots = getNumberOption(magpie, options, "slots", DEFAULT_SLOTS, { min: 1, max: MAX_SLOTS, integer: true })
-            const paceSec = getNumberOption(magpie, options, "pace_sec", DEFAULT_PACE_SEC, { min: 0, max: 120 })
-            const defaultMode = String(getOption(magpie, options, "default_mode", DEFAULT_MODE)) === "chat" ? "chat" : "task"
-            const toolBridge = getBoolOption(magpie, options, "tool_bridge", DEFAULT_TOOL_BRIDGE)
-
             const parsedUrl = new URL(url, `http://${DEFAULT_LOCAL_HOST}:${port}`)
             if (method === "GET" && parsedUrl.pathname.endsWith("/models")) {
               return new Response(JSON.stringify(buildModelsListResponse()), {
@@ -450,24 +497,12 @@ export const GwmPlugin = async (input = {}, options = {}) => {
             }
 
             activateLocalWatch()
-            const svc = await ensureLocalService(port, {
-              slots,
-              cdpPort,
-              paceSec,
-              defaultMode,
-              toolBridge,
-              runtimeDir: options.runtimeDir,
-              paceFile: options.paceFile,
-              loginLeasePath: options.loginLeasePath,
-              dataDir: options.dataDir,
-              gwmBin: options.gwmBin,
-              upstreamUrl: options.upstreamUrl,
-            })
+            const svc = await ensureLocalService(port, serviceOptions(magpie, options))
             if (!svc || (svc.listening === false && !svc.reused)) {
               return new Response(
                 JSON.stringify({
                   error: {
-                    message: "Local GWM sidecar gateway is unavailable or port is occupied",
+                    message: svc?.error || "Local GWM sidecar gateway is unavailable or port is occupied",
                     code: "GW_BROWSER_UNAVAILABLE",
                   },
                 }),
@@ -499,7 +534,7 @@ export const GwmPlugin = async (input = {}, options = {}) => {
               outHeaders.delete("content-length")
               return new Response(errBody, { status: 401, headers: outHeaders })
             }
-            return upstreamRes
+            return magpieResponse(upstreamRes)
           },
         }
       },
@@ -522,18 +557,12 @@ export const GwmPlugin = async (input = {}, options = {}) => {
         activateLocalWatch()
         const port = getNumberOption(magpie, options, "port", DEFAULT_LOCAL_PORT, { min: 1, max: 65535, integer: true })
         const cdpPort = getNumberOption(magpie, options, "cdp_port", envDefaultCdpPort(), { min: 1, max: 65535, integer: true })
-        const svc = await ensureLocalService(port, {
-          cdpPort,
-          runtimeDir: options.runtimeDir,
-          paceFile: options.paceFile,
-          loginLeasePath: options.loginLeasePath,
-          dataDir: options.dataDir,
-          gwmBin: options.gwmBin,
-          upstreamUrl: options.upstreamUrl,
-        })
+        const svc = await ensureLocalService(port, serviceOptions(magpie, options))
+        if (svc?.error) throw new Error(svc.error)
         const monitor =
           svc?.authMonitor ||
           new AuthLoginManager({
+            dataDir: options.dataDir,
             gwmBin: options.gwmBin,
             getState: () => ({ cdpUrl: `http://127.0.0.1:${cdpPort}` }),
             runtimeDir: options.runtimeDir,
@@ -560,10 +589,11 @@ export const GwmPlugin = async (input = {}, options = {}) => {
             ],
           }
         }
+        const webUnavailable = snap.status === "web_blocked" || snap.status === "web_limited"
         return {
           plan: "Gemini Web",
-          signIn: "expired",
-          error: "Google Web sign-in has expired; sign in again",
+          signIn: webUnavailable ? "kept" : "expired",
+          error: webUnavailable ? snap.reason : "Google Web sign-in has expired; sign in again",
           windows: [],
           actions: [],
         }
@@ -580,27 +610,27 @@ export const GwmPlugin = async (input = {}, options = {}) => {
             messages: { zh: "当前尚未绑定本机 Google 登录态。" },
           }
         }
+        if (parseAuthConfig(stored.key || stored.access || stored).mode === "remote") {
+          throw new Error("Remote gateway accounts cannot clear the local Chrome login.")
+        }
         const port = getNumberOption(magpie, options, "port", DEFAULT_LOCAL_PORT, { min: 1, max: 65535, integer: true })
         const cdpPort = getNumberOption(magpie, options, "cdp_port", envDefaultCdpPort(), { min: 1, max: 65535, integer: true })
-        const svc = await ensureLocalService(port, {
-          cdpPort,
-          runtimeDir: options.runtimeDir,
-          paceFile: options.paceFile,
-          loginLeasePath: options.loginLeasePath,
-          dataDir: options.dataDir,
-          gwmBin: options.gwmBin,
-          upstreamUrl: options.upstreamUrl,
-        })
+        const svc = await ensureLocalService(port, serviceOptions(magpie, options))
+        if (svc?.error) throw new Error(svc.error)
         const monitor =
           svc?.authMonitor ||
           new AuthLoginManager({
+            dataDir: options.dataDir,
             gwmBin: options.gwmBin,
             getState: () => ({ cdpUrl: `http://127.0.0.1:${cdpPort}` }),
             runtimeDir: options.runtimeDir,
             loginLeasePath: options.loginLeasePath,
             disableBackgroundWatch: true,
           })
-        await monitor.clearChromeLogin()
+        const result = await monitor.clearChromeLogin()
+        if (!result.ok || !result.cdpCleared) {
+          throw new Error("无法确认登录已清除，请检查专用 Chrome 后重试。Could not verify Google sign-out in Chrome.")
+        }
         return {
           message: "Cleared Google Web sign-in. Click Sign in again to authorize.",
           messages: { zh: "已清除专用 Chrome 中的 Google 登录状态，请点击「重新登录」弹出网页重新授权。" },

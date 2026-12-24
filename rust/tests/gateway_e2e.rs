@@ -79,10 +79,14 @@ if "timeout-budget-fixture" in prompt:
     env["response"] = str(req["timeout_sec"])
 if "watchdog-budget-fixture" in prompt:
     env["response"] = str(req.get("first_signal_timeout_sec", req["timeout_sec"])) + "/" + str(req.get("stalled_progress_timeout_sec", req["timeout_sec"]))
+if prompt == "plugin-settings-fixture":
+    env["response"] = os.environ.get("GWM_PACE_MS", "missing")
 if req.get("mode") == "regular":
     env["session_id"] = "/app/regularthread1234"
 elif req.get("mode") == "session":
     env["session_id"] = req["session_id"]
+elif prompt == "session-metadata-unexpected-fixture":
+    env["session_id"] = "/app/unexpected1234"
 sys.stdout.write(json.dumps(env, ensure_ascii=False, separators=(",", ":")) + "\n")
 sys.stdout.flush()
 "#,
@@ -112,6 +116,8 @@ impl RunningGateway {
             .env_remove("GW_PACE_FILE")
             .env_remove("GWM_PACE_FILE")
             .env_remove("GWM_TIMEOUT_SEC")
+            .env_remove("GWM_PACE_MS")
+            .env_remove("GWM_DEFAULT_MODE")
             .env_remove("GWM_FIRST_SIGNAL_TIMEOUT_SEC")
             .env_remove("GWM_STALLED_PROGRESS_TIMEOUT_SEC")
             .env("GWM_CONFIG_DIR", worker.parent().unwrap())
@@ -290,6 +296,23 @@ fn gateway_inference_and_mcp_default_to_3600_with_explicit_larger_cap() {
         let inner: Value = serde_json::from_str(result["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(inner["response"], expected);
     }
+}
+
+#[test]
+fn gateway_loads_mode_and_pace_from_private_config() {
+    let tmp = TempDir::new().unwrap();
+    let worker = create_mock_worker(tmp.path(), "worker-1");
+    let config = tmp.path().join("gateway.env");
+    fs::write(&config, "GWM_DEFAULT_MODE=task\nGWM_PACE_MS=3500\n").unwrap();
+    fs::set_permissions(&config, fs::Permissions::from_mode(0o600)).unwrap();
+    let gw = RunningGateway::start(&worker, &["--dedup-window-sec", "0"]);
+    let auth = format!("Bearer {TOKEN}");
+    let body = serde_json::to_vec(&json!({"model":"gemini-4-carbon", "messages":[{"role":"user","content":"plugin-settings-fixture"}]})).unwrap();
+    let response = raw_http(gw.port, "POST", "/v1/chat/completions", &[("Authorization", &auth), ("Content-Type", "application/json")], Some(&body));
+    assert_eq!(response.status, 200);
+    assert_eq!(response.header("X-GW-Mode"), Some("task"));
+    assert_eq!(response.header("X-GW-Effort"), Some("default"));
+    assert_eq!(response.json()["choices"][0]["message"]["content"], "3500");
 }
 
 #[test]
@@ -631,6 +654,125 @@ fn gateway_e2e_routes_headers_auth_raw_prompt_ref_dedup_and_errors() {
         let call = serde_json::to_vec(&json!({"jsonrpc": "2.0", "id": 6, "method": "tools/call", "params": {"name": "gemini_ask", "arguments": {"prompt": "must reject", "model": "gemini-4-carbon", "effort": "high", "mode": mode, "session_id": sid, "timeout_sec": 30}}})).unwrap();
         let r = raw_http(gw.port, "POST", "/mcp", &[("Authorization", &auth), ("Content-Type", "application/json")], Some(&call));
         assert_eq!(r.json()["error"]["code"], -32602);
+    }
+}
+
+#[test]
+fn gateway_verified_session_metadata_allows_explicit_http_continuation() {
+    let tmp = TempDir::new().unwrap();
+    let worker = create_mock_worker(tmp.path(), "worker-1");
+    let gw = RunningGateway::start(&worker, &["--dedup-window-sec", "0"]);
+    let auth = format!("Bearer {TOKEN}");
+    let headers = [("Authorization", auth.as_str()), ("Content-Type", "application/json")];
+    let invoke = |request: &Value, extras: &[(&str, &str)]| {
+        let mut request_headers = headers.to_vec();
+        request_headers.extend_from_slice(extras);
+        let body = serde_json::to_vec(request).unwrap();
+        raw_http(gw.port, "POST", "/raw/v1/chat/completions", &request_headers, Some(&body))
+    };
+    let mut request = json!({"model":"gemini-4-neon-regular", "reasoning_effort":"medium",
+        "messages":[{"role":"user","content":"first turn fixture"}]});
+    let response = invoke(&request, &[]);
+    assert_eq!(response.status, 200);
+    assert_eq!(response.header("X-GW-Session-Id"), Some("/app/regularthread1234"));
+    let session = response.header("X-GW-Session-Id").unwrap();
+    assert_eq!(response.json()["choices"][0]["message"]["content"], "first turn fixture");
+
+    // The client supplies the exact receipt and only its newly added turn.
+    request["model"] = json!("gemini-4-neon");
+    request["messages"][0]["content"] = json!("new turn only");
+    let response = invoke(&request, &[("X-GW-Session-Id", session)]);
+    assert_eq!(response.status, 200);
+    assert_eq!(response.header("X-GW-Mode"), Some("session"));
+    assert_eq!(response.header("X-GW-Session-Id"), Some(session));
+    assert_eq!(response.json()["choices"][0]["message"]["content"], "new turn only");
+
+    // An SSE receipt appears only after the verified worker outcome; standard data frames still work.
+    request["stream"] = json!(true);
+    let response = invoke(&request, &[("X-GW-Session-Id", "/u/1/app/regularthread1234")]);
+    assert_eq!(response.status, 200);
+    assert_eq!(response.header("X-GW-Mode"), Some("session"));
+    assert!(response.header("X-GW-Session-Id").is_none());
+    assert_eq!(response.body.matches(": gwm-session-id /app/regularthread1234\n\n").count(), 1);
+    assert!(response.body.contains("data: [DONE]"));
+    assert!(response.body.find(": gwm-session-id").unwrap() < response.body.find("data: [DONE]").unwrap());
+
+    request["messages"][0]["content"] = json!("known:injected-failure");
+    let error = invoke(&request, &[("X-GW-Session-Id", session)]);
+    assert!(error.body.contains("GW_SELECTION_MISMATCH"), "{}", error.body);
+    assert!(!error.body.contains("gwm-session-id"));
+    request["stream"] = json!(false);
+    let error = invoke(&request, &[("X-GW-Session-Id", session)]);
+    assert!(error.header("X-GW-Session-Id").is_none());
+
+    request["messages"][0]["content"] = json!("session-metadata-unexpected-fixture");
+    let temporary = invoke(&request, &[]);
+    assert_eq!(temporary.header("X-GW-Mode"), Some("chat"));
+    assert!(temporary.header("X-GW-Session-Id").is_none());
+    request["stream"] = json!(true);
+    assert!(!invoke(&request, &[]).body.contains("gwm-session-id"));
+    request["stream"] = json!(false);
+    for invalid in ["", "/app/short", "https://example.invalid/app/12345678", "/app/../../private"] {
+        assert_eq!(invoke(&request, &[("X-GW-Session-Id", invalid)]).status, 400);
+    }
+    assert_eq!(invoke(&request, &[("X-GW-Session-Id", session), ("X-GW-Session-Id", session)]).status, 400);
+    for field in ["session_id", "conversation_id"] {
+        request[field] = json!(session);
+        assert_eq!(invoke(&request, &[("X-GW-Session-Id", session)]).status, 400);
+        request.as_object_mut().unwrap().remove(field);
+    }
+    request["mode"] = json!("chat");
+    assert_eq!(invoke(&request, &[("X-GW-Session-Id", session)]).status, 400);
+    request.as_object_mut().unwrap().remove("mode");
+    request["model"] = json!("gemini-auto");
+    assert_eq!(invoke(&request, &[("X-GW-Session-Id", session)]).status, 400);
+}
+
+#[test]
+fn gateway_session_receipts_preserve_wire_protocol_contracts() {
+    let tmp = TempDir::new().unwrap();
+    let worker = create_mock_worker(tmp.path(), "worker-1");
+    let gw = RunningGateway::start(&worker, &["--dedup-window-sec", "0"]);
+    let auth = format!("Bearer {TOKEN}");
+    let headers = [("Authorization", auth.as_str()), ("Content-Type", "application/json")];
+    let gemini = "/text/v1beta/models/gemini-4-carbon:streamGenerateContent?alt=sse";
+    let vertex = "/v1/projects/p/locations/global/publishers/google/models/gemini-4-carbon:generateContent";
+    let input = json!({"mode":"regular", "contents":[{"role":"user","parts":[{"text":"receipt fixture"}]}]});
+    let invoke = |route: &str, request: &Value, extras: &[(&str, &str)]| {
+        let mut request_headers = headers.to_vec();
+        request_headers.extend_from_slice(extras);
+        raw_http(gw.port, "POST", route, &request_headers, Some(&serde_json::to_vec(request).unwrap()))
+    };
+    let expected = ": gwm-session-id /app/regularthread1234\n\n";
+    let response = invoke(gemini, &input, &[]);
+    assert_eq!(response.status, 200);
+    assert!(response.body.lines().filter(|line| !line.is_empty()).all(|line| line.starts_with("data: ")));
+    assert!(!response.body.contains(expected));
+    let response = invoke(gemini, &input, &[("X-GW-Session-Receipt", "1")]);
+    assert_eq!(response.status, 200);
+    assert_eq!(response.body.matches(expected).count(), 1);
+    assert!(response.body.lines().filter(|line| !line.is_empty() && !line.starts_with(": ")).all(|line| line.starts_with("data: ")));
+    let response = invoke(vertex, &input, &[]);
+    assert_eq!(response.status, 200);
+    assert_eq!(response.header("X-GW-Session-Id"), Some("/app/regularthread1234"));
+
+    for (route, mut request) in [
+        ("/raw/v1/responses", json!({"model":"gemini-4-carbon-regular","input":"receipt fixture"})),
+        ("/v1/messages", json!({"model":"gemini-4-carbon-regular","messages":[{"role":"user","content":"receipt fixture"}],"max_tokens":100})),
+    ] {
+        let response = invoke(route, &request, &[]);
+        assert_eq!(response.status, 200, "{route}: {}", response.body);
+        assert_eq!(response.header("X-GW-Session-Id"), Some("/app/regularthread1234"));
+        request["stream"] = json!(true);
+        let response = invoke(route, &request, &[]);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body.matches(expected).count(), 1, "{route}");
+        let response = invoke(route, &request, &[("X-GW-Session-Receipt", "0")]);
+        assert_eq!(response.status, 200);
+        assert!(!response.body.contains(expected));
+    }
+    for extras in [vec![("X-GW-Session-Receipt", "invalid")], vec![("X-GW-Session-Receipt", "1"), ("X-GW-Session-Receipt", "0")]] {
+        assert_eq!(invoke(gemini, &input, &extras).status, 400);
     }
 }
 

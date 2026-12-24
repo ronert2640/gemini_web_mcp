@@ -6,6 +6,7 @@ import {
   DEFAULT_CDP_PORT,
   DEFAULT_LOCAL_PORT,
   DEFAULT_MODE,
+  MODES,
   DEFAULT_PACE_SEC,
   DEFAULT_SLOTS,
   DEFAULT_TIMEOUT_SEC,
@@ -24,6 +25,10 @@ export function defaultDataDir() {
   return path.join(base, PROVIDER_ID)
 }
 
+export function browserStateDir(dataDir = defaultDataDir()) {
+  return path.resolve(dataDir, "browser")
+}
+
 export function readStoredApiKey(dataDir = defaultDataDir()) {
   try {
     const stateFile = path.join(path.resolve(dataDir), "state.json")
@@ -32,6 +37,14 @@ export function readStoredApiKey(dataDir = defaultDataDir()) {
   } catch {
     return ""
   }
+}
+
+// Separate the public health challenge from the private, instance-bound retirement command.
+export function gatewayProof(key, version, port, instanceId, nonce) {
+  const payload = nonce === undefined
+    ? [PROVIDER_ID, "retire", version, port, instanceId]
+    : [PROVIDER_ID, "identity", version, port, instanceId, nonce]
+  return crypto.createHmac("sha256", key).update(JSON.stringify(payload)).digest("hex")
 }
 
 export function generateApiKey() {
@@ -89,13 +102,13 @@ export class StateStore {
     const port = Number(merged.port)
     merged.port = Number.isInteger(port) && port >= 1 && port <= 65535 ? port : DEFAULT_LOCAL_PORT
     const paceSec = Number(merged.paceSec)
-    merged.paceSec = Number.isFinite(paceSec) && paceSec >= 0 && paceSec <= 120 ? paceSec : DEFAULT_PACE_SEC
+    merged.paceSec = Number.isFinite(paceSec) && paceSec >= DEFAULT_PACE_SEC && paceSec <= 120 ? paceSec : DEFAULT_PACE_SEC
     const timeoutSec = Number(merged.timeoutSec)
     merged.timeoutSec =
       Number.isInteger(timeoutSec) && timeoutSec >= 1 && timeoutSec <= MAX_TIMEOUT_SEC
         ? timeoutSec
         : DEFAULT_TIMEOUT_SEC
-    merged.defaultMode = merged.defaultMode === "chat" ? "chat" : "task"
+    merged.defaultMode = MODES.includes(merged.defaultMode) ? merged.defaultMode : "chat"
     merged.toolBridge = Boolean(merged.toolBridge)
     merged.requireApiKey = merged.requireApiKey !== false
     return merged
@@ -103,24 +116,35 @@ export class StateStore {
 
   _load() {
     this._ensureDirs()
-    let existing = {}
-    try {
-      if (fs.existsSync(this.stateFile)) {
-        existing = JSON.parse(fs.readFileSync(this.stateFile, "utf8")) || {}
+    if (!fs.existsSync(this.stateFile)) {
+      const initial = this._sanitize({})
+      try {
+        this._save(initial, true)
+        return initial
+      } catch (err) {
+        if (err.code !== "EEXIST") throw err
+        // A concurrent initializer won. Read its complete key and settings.
       }
-    } catch {
-      existing = {}
     }
-    const sanitized = this._sanitize(existing)
-    this._save(sanitized)
-    return sanitized
+    const text = fs.readFileSync(this.stateFile, "utf8")
+    try {
+      return this._sanitize(JSON.parse(text))
+    } catch {
+      // Native parser errors can quote the file, including a partial credential.
+      throw new Error("Invalid gateway state.json. Repair the file before restarting Magpie.")
+    }
   }
 
-  _save(next) {
+  _save(next, createOnly = false) {
     this._ensureDirs()
     const tmp = `${this.stateFile}.${process.pid}.${crypto.randomBytes(4).toString("hex")}.tmp`
-    fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
-    fs.renameSync(tmp, this.stateFile)
+    try {
+      fs.writeFileSync(tmp, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 })
+      if (createOnly) fs.linkSync(tmp, this.stateFile)
+      else fs.renameSync(tmp, this.stateFile)
+    } finally {
+      fs.rmSync(tmp, { force: true })
+    }
   }
 
   get() {
@@ -129,8 +153,8 @@ export class StateStore {
 
   update(patch) {
     const next = this._sanitize({ ...this._state, ...patch })
-    this._state = next
     this._save(next)
+    this._state = next
     return this.get()
   }
 

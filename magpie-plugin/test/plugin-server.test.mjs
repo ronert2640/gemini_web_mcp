@@ -9,6 +9,7 @@ import { GwmPlugin } from "../index.mjs"
 import { GwmPlugin as OpencodeGwmPlugin } from "../opencode.mjs"
 import { DEFAULT_CDP_PORT, DEFAULT_LOCAL_PORT, DEFAULT_MODE, DEFAULT_MODELS, DEFAULT_TIMEOUT_SEC, PACKAGE_VERSION, PROVIDER_ID, PROVIDER_NAME, VIRTUAL_BASE_URL, bundledBinaryName, findGwmBinary } from "../lib/constants.mjs"
 import { buildRemoteTargetUrl, parseAuthConfig, stopLocalService } from "../lib/auth.mjs"
+import { AuthLoginManager } from "../lib/login-monitor.mjs"
 import { startServer } from "../server.mjs"
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "gwm-thin-plugin-test-"))
@@ -61,6 +62,7 @@ test("ESM entrypoints export ONLY GwmPlugin and package.json/UI manifest matches
   )
   assert.equal(DEFAULT_MODELS.find((m) => m.id === "gemini-auto").reasoning, false)
   for (const base of ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]) {
+    assert.match(DEFAULT_MODELS.find(m => m.id === base).name, /Configured mode/)
     const regular = DEFAULT_MODELS.find((m) => m.id === `${base}-regular`)
     assert.equal(regular.baseModel, base)
     assert.equal(regular.reasoning, true)
@@ -76,15 +78,17 @@ test("ESM entrypoints export ONLY GwmPlugin and package.json/UI manifest matches
   assert.equal(pkg.magpie.name, "gemini-web-mcp")
   assert.equal(PROVIDER_ID, "gemini-web-mcp")
   assert.equal(PROVIDER_NAME, "gemini-web-mcp")
-  assert.equal(pkg.magpie.page, undefined, "must not register a separate sidebar Console page")
+  assert.equal(pkg.magpie.page.service.port, 14332)
+  assert.ok(pkg.files.includes("page/index.html") && pkg.files.includes("page/boot.js"))
+  assert.equal(pkg.magpie.page.file, "page/index.html")
   assert.equal(pkg.magpie.panels, undefined, "must not register a dead CSP-blocked provider panel")
   assert.equal(pkg.magpie.permissions, undefined, "must not request unnecessary providers:list permission")
   assert.equal(pkg.magpie.options.port, 14330)
   assert.equal(DEFAULT_LOCAL_PORT, 14330)
   assert.equal(pkg.magpie.options.cdp_port, 29329)
   assert.equal(DEFAULT_CDP_PORT, 29329)
-  assert.equal(pkg.magpie.options.default_mode, "chat")
-  assert.equal(DEFAULT_MODE, "chat")
+  assert.equal(pkg.magpie.options.default_mode, "regular")
+  assert.equal(DEFAULT_MODE, "regular")
   assert.ok(pkg.magpie.summary.en.startsWith("Unofficial"), "EN summary must start with Unofficial")
   assert.ok(pkg.magpie.summary.zh.startsWith("非官方"), "ZH summary must start with 非官方")
   assert.ok(/windows/i.test(pkg.magpie.summary.en) && /windows/i.test(pkg.magpie.summary.zh), "summaries must note Windows unsupported")
@@ -122,6 +126,11 @@ test("Unsigned-in GwmPlugin load is strictly lazy: no state.json write, no port 
     const hooks = await GwmPlugin({}, { dataDir: freshDataDir, port: freePort })
     const cfg = {}
     await hooks.config(cfg)
+    for (const m of Object.values(cfg.provider[PROVIDER_ID].models)) {
+      const efforts = m.id === "gemini-auto" ? [] : ["low", "medium", "high"]
+      assert.deepEqual(Object.keys(m.variants ?? {}), efforts)
+      for (const effort of efforts) assert.equal(m.variants[effort].reasoningEffort, effort)
+    }
     assert.deepEqual(
       Object.keys(cfg.provider[PROVIDER_ID].models),
       ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen", "gemini-auto", "gemini-4-carbon-regular", "gemini-4-neon-regular", "gemini-4-hydrogen-regular"],
@@ -387,7 +396,7 @@ test("Mode 3 bundled binary discovery prefers bin/gwm-<platform>-<arch> and rest
   }
 })
 
-test("Web Login button, Magpie OAuth auto-binding, and live auth expiry monitoring", async () => {
+test("Web Login button, Magpie OAuth auto-binding, and live auth expiry monitoring", async t => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "gwm-login-e2e-"))
   const dataDir = path.join(tmp, "data")
   const stateFile = path.join(tmp, "auth_state.txt")
@@ -429,7 +438,9 @@ if (args[0] === "doctor") {
 if (args[0] === "login") {
   fs.writeFileSync(${JSON.stringify(path.join(tmp, "login.pid"))}, String(process.pid));
   const token = "a".repeat(48);
-  process.stderr.write("gwm login:\\n  http://127.0.0.1:41234/login/" + token + "\\n");
+  const port = args.includes("--web-port") ? args[args.indexOf("--web-port")+1] : "41234";
+  const base = args.includes("--tunnel") ? "https://test-login.trycloudflare.com" : "http://127.0.0.1:" + port;
+  process.stderr.write("gwm login:\\n  " + base + "/login/" + token + "\\n");
   const timer = setInterval(() => {
     if (fs.existsSync(finishFile)) {
       clearInterval(timer);
@@ -508,13 +519,16 @@ if (args[0] === "login") {
       await fetch(`${base}/api/ui/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-UI-Token": uiToken },
-        body: JSON.stringify({ force: false }),
+        body: JSON.stringify({ force: false, tunnel: true }),
       })
     ).json()
     assert.equal(loginRes.ok, true)
-    assert.match(loginRes.url, /^http:\/\/127\.0\.0\.1:41234\/login\/a{48}$/)
+    assert.match(loginRes.url, /^https:\/\/test-login\.trycloudflare\.com\/login\/a{48}$/)
     assert.equal(loginRes.auth.status, "logging_in")
     assert.equal(loginRes.auth.login.active, true)
+    const publicHealth = await (await fetch(`${base}/health`)).json()
+    assert.equal(publicHealth.auth.login.active, true)
+    assert.equal(publicHealth.auth.login.url, null)
 
     // 4. User finishes Google sign-in and closes popup -> auth transitions to authenticated
     fs.writeFileSync(finishFile, "done")
@@ -522,6 +536,17 @@ if (args[0] === "login") {
     assert.equal(doneSnap.status, "authenticated")
     assert.equal(doneSnap.authenticated, true)
     assert.deepEqual(doneSnap.availableModels, ["gemini-4-carbon", "gemini-4-hydrogen"])
+
+    // The console defaults to local login.
+    fs.rmSync(finishFile, { force: true })
+    const localLogin = await (await fetch(`${base}/api/ui/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-UI-Token": uiToken },
+      body: JSON.stringify({ force: true }),
+    })).json()
+    assert.match(localLogin.url, /^http:\/\/127\.0\.0\.1:41234\/login\/a{48}$/)
+    fs.writeFileSync(finishFile, "done")
+    assert.equal((await svc.authMonitor.waitForLoginCompletion()).authenticated, true)
 
     const healthAuthed = await (await fetch(`${base}/health`)).json()
     assert.equal(healthAuthed.auth.status, "authenticated")
@@ -549,18 +574,40 @@ if (args[0] === "login") {
     assert.equal(healthExpired.auth.authenticated, false)
     assert.equal(healthExpired.auth.needsLogin, true)
 
+    // Switching to Magpie must retire the tunnel, including when the user double-clicks.
+    fs.rmSync(finishFile, { force: true })
+    const monitor = svc.authMonitor
+    const legacy = await monitor.startWebLogin({ force: true, tunnel: true })
+    assert.match(legacy.url, /trycloudflare/)
+    const oldPid = Number(fs.readFileSync(path.join(tmp, "login.pid"), "utf8"))
+    const startPage = () => monitor.startWebLogin({ force: true, tunnel: false, pagePort: 14332 })
+    const [first, repeat] = await Promise.all([startPage(), startPage()])
+    assert.ok(first.ok && repeat.ok, first.error || repeat.error)
+    assert.match(first.url, /^http:\/\/127\.0\.0\.1:14332\/login\/a{48}$/)
+    assert.equal(repeat.url, first.url)
+    assert.notEqual(first.alreadyRunning, repeat.alreadyRunning)
+    assert.throws(() => process.kill(oldPid, 0), { code: "ESRCH" })
+    fs.writeFileSync(finishFile, "done")
+    await monitor.waitForLoginCompletion()
+
+    const pageDir = path.join(tmp, "page")
+    fs.mkdirSync(pageDir)
     // 6. Magpie native OAuth method[0] opens web login URL and resolves { type: "success", key: "local" }
     fs.rmSync(finishFile, { force: true })
     fs.writeFileSync(stateFile, "unauthenticated")
     const plugin = await GwmPlugin(
       {},
-      { disableWatch: true, dataDir, gwmBin: fakeGwm, upstreamUrl: mockUrl, port: svc.port },
+      { pageDir, disableWatch: true, dataDir, gwmBin: fakeGwm, upstreamUrl: mockUrl, port: svc.port },
     )
+    assert.equal(plugin.auth.methods.filter(m => m.type === "oauth").length, 1)
+    assert.doesNotMatch(JSON.stringify(plugin.auth.methods), /cloudflare/i)
+    assert.doesNotMatch(fs.readFileSync(new URL("../ui/index.html", import.meta.url), "utf8"), /tunnelOpt|cloudflare/i)
     const oauthMethod = plugin.auth.methods[0]
     assert.equal(oauthMethod.type, "oauth")
     const authFlow = await oauthMethod.authorize()
     assert.equal(authFlow.method, "auto")
-    assert.match(authFlow.url, /^http:\/\/127\.0\.0\.1:41234\/login\/a{48}$/)
+    assert.equal(authFlow.url, "?view=plugin-gemini-web-mcp")
+    assert.equal((await oauthMethod.authorize()).url, authFlow.url)
     fs.writeFileSync(finishFile, "done")
     const cbRes = await authFlow.callback()
     assert.deepEqual(cbRes, { type: "success", key: "local" })
@@ -571,9 +618,28 @@ if (args[0] === "login") {
     fs.rmSync(finishFile, { force: true })
     const reAuthFlow = await oauthMethod.authorize()
     assert.equal(reAuthFlow.method, "auto")
-    assert.match(reAuthFlow.url, /^http:\/\/127\.0\.0\.1:41234\/login\/a{48}$/)
+    assert.equal(reAuthFlow.url, "?view=plugin-gemini-web-mcp")
     fs.writeFileSync(finishFile, "done")
     assert.deepEqual(await reAuthFlow.callback(), { type: "success", key: "local" })
+
+    // Magpie Web reuses the parent address and binds only after the browser confirms login.
+    const session = path.join(pageDir, "session.js")
+    const embedded = await GwmPlugin({ magpie: { option: () => false } }, {
+      disableWatch: true, dataDir, gwmBin: fakeGwm, upstreamUrl: mockUrl, port: svc.port,
+      pageDir, web_url: "https://magpie.example:8443/?k=secret",
+    })
+    fs.rmSync(finishFile, { force: true })
+    fs.writeFileSync(session, "stale")
+    const pageFlow = await embedded.auth.methods[0].authorize()
+    assert.equal(pageFlow.url, "https://magpie.example:8443/?view=plugin-gemini-web-mcp")
+    assert.equal(fs.statSync(session).mode & 0o777, 0o600)
+    assert.match(fs.readFileSync(session, "utf8"), /a{48}/)
+    const args = fs.readFileSync(argvLog, "utf8").trim().split("\n").map(JSON.parse).filter(a => a[0] === "login").at(-1)
+    assert.equal(args.includes("--tunnel"), false)
+    assert.equal(args[args.indexOf("--web-port") + 1], "14332")
+    fs.writeFileSync(finishFile, "done")
+    assert.deepEqual(await pageFlow.callback(), { type: "success", key: "local" })
+    assert.equal(fs.existsSync(session), false)
 
     // 7. Native Magpie `auth.usage()` & `auth.action("clear-login")`:
     //    - When signed in: reports `signIn: "kept"` and exposes native "清除登录状态" card action.
@@ -584,6 +650,10 @@ if (args[0] === "login") {
     assert.equal(usageSignedIn.signIn, "kept")
     assert.ok(usageSignedIn.actions.some((a) => a.id === "clear-login" && a.labels?.zh === "清除登录状态"))
 
+    const clear = t.mock.method(AuthLoginManager.prototype, "clearChromeLogin", async () => ({ ok: true, cdpCleared: false }))
+    await assert.rejects(plugin.auth.action(() => ({ key: "local" }), {}, { id: "clear-login" }), /无法确认/)
+    clear.mock.mockImplementation(async () => ({ ok: true, cdpCleared: true }))
+    await assert.rejects(plugin.auth.action(() => ({ key: "https://example.invalid/v1 dummy" }), {}, { id: "clear-login" }), /remote/i)
     const clearRes = await plugin.auth.action(() => ({ key: "local" }), {}, { id: "clear-login" })
     assert.ok(clearRes.messages?.zh?.includes("清除"))
     fs.writeFileSync(stateFile, "unauthenticated")
@@ -606,7 +676,7 @@ if (args[0] === "login") {
     const pidFile = path.join(tmp, "login.pid")
     fs.rmSync(pidFile, { force: true })
     const cancelFlow = await oauthMethod.authorize()
-    assert.match(cancelFlow.url, /^http:\/\/127\.0\.0\.1:41234\/login\/a{48}$/)
+    assert.equal(cancelFlow.url, "?view=plugin-gemini-web-mcp")
     const loginPid = Number(fs.readFileSync(pidFile, "utf8").trim())
     assert.ok(Number.isInteger(loginPid) && loginPid > 0)
     const ac = new AbortController()

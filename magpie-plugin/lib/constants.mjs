@@ -8,7 +8,7 @@ const HERE = path.dirname(fileURLToPath(import.meta.url))
 export const PROVIDER_ID = "gemini-web-mcp"
 export const PROVIDER_NAME = "gemini-web-mcp"
 export const PACKAGE_NAME = "@arnoldluo/gemini-web-mcp"
-export const PACKAGE_VERSION = "2.0.8"
+export const PACKAGE_VERSION = "2.1.0"
 
 export const VIRTUAL_HOST = "gemini-web-mcp.local"
 export const VIRTUAL_BASE_URL = `https://${VIRTUAL_HOST}/v1`
@@ -18,7 +18,9 @@ export const DEFAULT_LOCAL_PORT = 14330
 export const DEFAULT_CDP_PORT = 29329
 export const DEFAULT_SLOTS = 5
 export const MAX_SLOTS = 12
-export const DEFAULT_MODE = "chat"
+export const DEFAULT_MODE = "regular"
+export const MODES = Object.freeze(["chat", "regular", "task"])
+export const EFFORTS = Object.freeze(["low", "medium", "high"])
 export const DEFAULT_PACE_SEC = 2
 export const DEFAULT_TOOL_BRIDGE = false
 export const DEFAULT_TIMEOUT_SEC = 3600
@@ -31,17 +33,17 @@ export const BASE_MODELS = Object.freeze([
   {
     id: "gemini-4-carbon",
     label: "Gemini 4 Carbon",
-    description: "Deep reasoning & complex coding (Temporary Chat, default high effort; follows client reasoning_effort)",
+    description: "Deep reasoning & complex coding (configured mode, default high effort; follows client reasoning_effort)",
   },
   {
     id: "gemini-4-neon",
     label: "Gemini 4 Neon",
-    description: "Balanced deep thinking & long-context analysis (Temporary Chat, default high effort; follows client reasoning_effort)",
+    description: "Balanced deep thinking & long-context analysis (configured mode, default high effort; follows client reasoning_effort)",
   },
   {
     id: "gemini-4-hydrogen",
     label: "Gemini 4 Hydrogen",
-    description: "Fast everyday responses (Temporary Chat, default low effort; follows client reasoning_effort)",
+    description: "Fast everyday responses (configured mode, default low effort; follows client reasoning_effort)",
   },
   {
     id: "gemini-auto",
@@ -60,7 +62,7 @@ export const DEFAULT_MODELS = Object.freeze(
   }))].map((base) => ({
     id: base.id,
     baseModel: base.baseModel ?? base.id,
-    name: base.label,
+    name: base.baseModel || base.reasoning === false ? base.label : `${base.label} (Configured mode · may save history)`,
     description: base.description,
     context: 1_000_000,
     output: 65_536,
@@ -76,6 +78,7 @@ export function toConfigModel(m) {
     name: m.name,
     attachment: Boolean(m.attachment),
     reasoning: Boolean(m.reasoning),
+    ...(m.reasoning && { variants: Object.fromEntries(EFFORTS.map(reasoningEffort => [reasoningEffort, { reasoningEffort }])) }),
     temperature: true,
     tool_call: Boolean(m.tool_call),
     limit: { context: m.context || 1_000_000, output: m.output || 65_536 },
@@ -91,6 +94,7 @@ export function buildModelsListResponse() {
       object: "model",
       created: 0,
       owned_by: "gemini-web-mcp",
+      supported_reasoning_efforts: m.reasoning ? EFFORTS : [],
     })),
   }
 }

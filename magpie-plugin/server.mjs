@@ -2,7 +2,6 @@ import { spawn } from "node:child_process"
 import crypto from "node:crypto"
 import fs from "node:fs"
 import http from "node:http"
-import os from "node:os"
 import path from "node:path"
 import readline from "node:readline"
 import { fileURLToPath } from "node:url"
@@ -10,6 +9,8 @@ import {
   DEFAULT_LOCAL_HOST,
   DEFAULT_LOCAL_PORT,
   DEFAULT_MODELS,
+  MODES,
+  EFFORTS,
   MAX_SLOTS,
   MAX_TIMEOUT_SEC,
   PACKAGE_VERSION,
@@ -18,7 +19,7 @@ import {
   buildModelsListResponse,
   findGwmBinary,
 } from "./lib/constants.mjs"
-import { StateStore, maskSecret } from "./lib/store.mjs"
+import { browserStateDir, StateStore, gatewayProof, maskSecret } from "./lib/store.mjs"
 import { AuthLoginManager } from "./lib/login-monitor.mjs"
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -52,7 +53,8 @@ function corsHeaders(req, { port, allowNullOrigin = false, allowOrigin = false }
   if (ownOrigins(port).has(lower) || allowOrigin || (origin === "null" && allowNullOrigin)) {
     headers["Access-Control-Allow-Origin"] = origin
     headers["Access-Control-Allow-Headers"] =
-      "Authorization, Content-Type, X-Api-Key, X-Goog-Api-Key, X-UI-Token, Anthropic-Version, X-GW-Expect-Json, X-GW-Timeout-Sec, X-GW-Include-Thoughts, X-GW-Verified-Stream"
+      "Authorization, Content-Type, X-Api-Key, X-Goog-Api-Key, X-UI-Token, Anthropic-Version, X-GW-Expect-Json, X-GW-Timeout-Sec, X-GW-Include-Thoughts, X-GW-Verified-Stream, X-GW-Session-Id, X-GW-Session-Receipt"
+    headers["Access-Control-Expose-Headers"] = "X-GW-Session-Id"
     headers["Access-Control-Allow-Methods"] = "GET, POST, OPTIONS"
   }
   return headers
@@ -101,8 +103,9 @@ function readReqBody(req, maxBytes = 16 * 1024 * 1024) {
 
 /** Supervise the single-binary Rust `gwm gateway` on an internal ephemeral loopback port. */
 class RustGatewaySupervisor {
-  constructor({ gwmBin, runtimeDir, paceFile, loginLeasePath }) {
+  constructor({ gwmBin, dataDir, runtimeDir, paceFile, loginLeasePath }) {
     this.gwmBin = findGwmBinary(gwmBin)
+    this.stateDir = browserStateDir(dataDir)
     this.runtimeDir = runtimeDir
     this.paceFile = paceFile
     this.loginLeasePath = loginLeasePath
@@ -110,11 +113,12 @@ class RustGatewaySupervisor {
     this.baseUrl = null
     this.sig = ""
     this.starting = null
+    this.users = 0
     this.stopped = false
   }
 
   _signature(state) {
-    return JSON.stringify([state.cdpUrl, state.slots, state.toolBridge, state.timeoutSec, state.apiKey])
+    return JSON.stringify([state.cdpUrl, state.slots, state.toolBridge, state.timeoutSec, state.apiKey, state.defaultMode, state.paceSec])
   }
 
   async _ensureChrome(state) {
@@ -126,11 +130,8 @@ class RustGatewaySupervisor {
     } catch {}
 
     // Only auto-relaunch Chrome when a saved profile already exists (after reboot / restart).
-    const stateRoot =
-      process.env.GWM_STATE_DIR ||
-      (process.env.XDG_STATE_HOME ? path.join(process.env.XDG_STATE_HOME, "gwm") : path.join(os.homedir(), ".local", "state", "gwm"))
-    const profileDir = path.join(stateRoot, "chrome-profile")
-    if (!fs.existsSync(profileDir)) return
+    const profileDir = path.join(this.stateDir, "chrome-profile")
+    if (this.stopped || !fs.existsSync(profileDir)) return
 
     let port = 29329
     try {
@@ -182,7 +183,7 @@ class RustGatewaySupervisor {
     }
 
     const deadline = Date.now() + 8000
-    while (Date.now() < deadline) {
+    while (!this.stopped && Date.now() < deadline) {
       try {
         const probe = await fetch(`${cdpUrl}/json/version`, { signal: AbortSignal.timeout(400) })
         if (probe.ok) return
@@ -191,17 +192,24 @@ class RustGatewaySupervisor {
     }
   }
 
-  async ensureRunning(state) {
-    while (this.starting) {
-      await this.starting.catch(() => {})
-    }
-    await this._ensureChrome(state).catch(() => {})
+  async ensureRunning(state, res) {
+    if (this.stopped || res.destroyed) throw new Error("supervisor stopped")
     const sig = this._signature(state)
-    if (this.child && this.child.exitCode === null && this.baseUrl && this.sig === sig) {
-      return this.baseUrl
+    // Hold the configuration until the last response closes, including long-running SSE.
+    if ((this.users || this.starting) && this.activeSig !== sig) {
+      throw Object.assign(new Error("Gateway busy applying new settings. Retry after active requests finish."), { code: "GW_BUSY" })
     }
-    this.stopped = false
-    this.starting = this._startFresh(state, sig).finally(() => {
+    this.activeSig = sig
+    this.users++
+    res.once("close", () => { this.users-- })
+    if (this.starting) return this.starting
+    this.starting = this._ensureChrome(state).catch(() => {}).then(() => {
+      if (this.stopped) throw new Error("supervisor stopped")
+      if (this.child && this.child.exitCode === null && this.child.signalCode === null && this.baseUrl && this.sig === sig) {
+        return this.baseUrl
+      }
+      return this._startFresh(state, sig)
+    }).finally(() => {
       this.starting = null
     })
     return this.starting
@@ -227,6 +235,9 @@ class RustGatewaySupervisor {
 
     const env = {
       ...process.env,
+      GWM_STATE_DIR: this.stateDir,
+      GWM_DEFAULT_MODE: state.defaultMode,
+      GWM_PACE_MS: String(Math.ceil(state.paceSec * 1000)),
       GWM_GATEWAY_TOKEN: state.apiKey,
       GEMINI_WEB_GATEWAY_TOKEN: state.apiKey,
     }
@@ -294,7 +305,7 @@ class RustGatewaySupervisor {
     this.child = null
     this.baseUrl = null
     this.sig = ""
-    if (!child || child.exitCode !== null) return
+    if (!child?.pid || child.exitCode !== null || child.signalCode !== null) return
     await new Promise((resolve) => {
       const timer = setTimeout(() => {
         try {
@@ -512,7 +523,7 @@ export async function startServer({
   cdpPort = null,
   cdpUrl = null,
   slots = null,
-  defaultMode = null,
+  defaultMode,
   paceSec = null,
   toolBridge = null,
   runtimeDir = null,
@@ -530,10 +541,10 @@ export async function startServer({
   if (cdpUrl) patch.cdpUrl = cdpUrl
   else if (cdpPort) patch.cdpUrl = `http://127.0.0.1:${Number(cdpPort)}`
   if (slots !== null && slots !== undefined) patch.slots = Number(slots)
-  if (defaultMode === "task" || defaultMode === "chat") patch.defaultMode = defaultMode
+  if (defaultMode !== undefined) patch.defaultMode = defaultMode
   if (paceSec !== null && paceSec !== undefined) patch.paceSec = Number(paceSec)
   if (typeof toolBridge === "boolean") patch.toolBridge = toolBridge
-  if (Object.keys(patch).length > 0) store.update(patch)
+  const instanceId = crypto.randomBytes(16).toString("hex")
 
   const cfg = store.get()
   const listenPort = port !== null && port !== undefined ? Number(port) : Number(cfg.port ?? DEFAULT_LOCAL_PORT)
@@ -558,13 +569,14 @@ export async function startServer({
     ? null
     : new RustGatewaySupervisor({
         gwmBin,
+        dataDir: store.dataDir,
         runtimeDir: effectiveRuntimeDir,
         paceFile: effectivePaceFile,
         loginLeasePath: effectiveLoginLeasePath,
       })
-  const resolveUpstream = async () => {
+  const resolveUpstream = async (state, res) => {
     if (upstreamUrl) return upstreamUrl
-    return supervisor.ensureRunning(store.get())
+    return supervisor.ensureRunning(state, res)
   }
 
   const recentLogs = []
@@ -576,20 +588,22 @@ export async function startServer({
   let lastBusyCount = 0
   const authMonitor = new AuthLoginManager({
     gwmBin,
+    dataDir: store.dataDir,
     getState: () => store.get(),
     runtimeDir: effectiveRuntimeDir,
     loginLeasePath: effectiveLoginLeasePath,
     isBusy: () => lastBusyCount > 0,
     disableBackgroundWatch: Boolean(disableAuthWatch || upstreamUrl),
     onChange: (snap) => {
-      if (snap.status === "expired" || snap.status === "authenticated") {
+      if (["expired", "authenticated", "web_blocked", "web_limited"].includes(snap.status)) {
         pushLog({ type: "auth", status: snap.status, reason: snap.reason })
       }
     },
   })
-  authMonitor.startWatching()
 
   let actualPort = listenPort
+  let activeRequests = 0
+  let stopping = null
 
   const checkApiAuth = (req) => {
     const state = store.get()
@@ -602,10 +616,10 @@ export async function startServer({
 
   const checkUiAuth = (req) => timingSafeEquals(String(req.headers["x-ui-token"] || "").trim(), store.uiToken)
 
-  const probeHealthSafe = async () => {
+  const probeHealthSafe = async (res) => {
     const state = store.get()
     try {
-      const base = await resolveUpstream()
+      const base = await resolveUpstream(state, res)
       const r = await fetch(`${base}/health`, { signal: AbortSignal.timeout(2000) })
       if (r.ok) {
         const d = await r.json()
@@ -692,6 +706,21 @@ export async function startServer({
       return
     }
 
+    if (req.method === "POST" && pathname === "/api/internal/retire") {
+      const proof = gatewayProof(store.get().apiKey, PACKAGE_VERSION, actualPort, instanceId)
+      if (!isLoopbackHost(host) || origin !== undefined || !timingSafeEquals(req.headers["x-gwm-retire"], proof)) {
+        return sendJson(res, 403, { error: "forbidden" })
+      }
+      // The only active handler may be this one. Close admission before yielding the event loop.
+      if (activeRequests > 1 || authMonitor.getSnapshot().login.active) {
+        return sendJson(res, 409, { error: "gateway_busy" })
+      }
+      res.once("finish", () => stop().catch(() => {}))
+      res.once("close", () => stop().catch(() => {}))
+      listening = false
+      return sendJson(res, 200, { ok: true, version: PACKAGE_VERSION }, { Connection: "close" })
+    }
+
     if (req.method === "GET" && pathname === "/health.svg") {
       res.writeHead(200, { "Content-Type": "image/svg+xml; charset=utf-8", "Cache-Control": "no-store", ...cors })
       res.end('<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"/>')
@@ -699,8 +728,17 @@ export async function startServer({
     }
 
     if (req.method === "GET" && (pathname === "/health" || pathname === "/healthz")) {
-      const poolHealth = await probeHealthSafe()
+      const nonce = req.headers["x-gwm-challenge"]
+      if (/^[a-f0-9]{32}$/.test(nonce) && !origin && isLoopbackHost(host)) {
+        return sendJson(res, 200, {
+          ok: true, service: PROVIDER_ID, version: PACKAGE_VERSION,
+          instanceId, proof: gatewayProof(store.get().apiKey, PACKAGE_VERSION, actualPort, instanceId, nonce),
+        })
+      }
+      const poolHealth = await probeHealthSafe(res)
       lastBusyCount = Number(poolHealth.busySlots || 0)
+      const auth = authMonitor.getSnapshot()
+      auth.login.url = null
       return sendJson(
         res,
         200,
@@ -711,7 +749,7 @@ export async function startServer({
           version: PACKAGE_VERSION,
           port: actualPort,
           ...poolHealth,
-          auth: authMonitor.getSnapshot(),
+          auth,
         },
         cors,
       )
@@ -738,7 +776,7 @@ export async function startServer({
     if (isUiApi) {
       if (!checkUiAuth(req)) return sendJson(res, 401, { error: "unauthorized_ui" }, cors)
       if (req.method === "GET" && pathname === "/api/ui/status") {
-        const poolHealth = await probeHealthSafe()
+        const poolHealth = await probeHealthSafe(res)
         lastBusyCount = Number(poolHealth.busySlots || 0)
         const state = store.get()
         return sendJson(
@@ -781,7 +819,7 @@ export async function startServer({
           : (process.env.GWM_LOGIN_WEB_HOST || "127.0.0.1")
         const out = await authMonitor.startWebLogin({
           force: Boolean(body.force),
-          tunnel: Boolean(body.tunnel),
+          tunnel: body.tunnel === true,
           timeoutSec: Number.isInteger(Number(body.timeoutSec)) ? Number(body.timeoutSec) : 900,
           webHost,
         })
@@ -811,7 +849,12 @@ export async function startServer({
           if (Number.isInteger(Number(body.slots)) && Number(body.slots) >= 1 && Number(body.slots) <= MAX_SLOTS) {
             next.slots = Number(body.slots)
           }
-          if (body.defaultMode === "task" || body.defaultMode === "chat") next.defaultMode = body.defaultMode
+          if (body.defaultMode !== undefined) {
+            if (!MODES.includes(body.defaultMode)) {
+              return sendJson(res, 400, { ok: false, error: "defaultMode must be regular, chat or task" }, cors)
+            }
+            next.defaultMode = body.defaultMode
+          }
           if (Number.isFinite(Number(body.paceSec)) && Number(body.paceSec) >= 0 && Number(body.paceSec) <= 120) {
             next.paceSec = Number(body.paceSec)
           }
@@ -852,23 +895,55 @@ export async function startServer({
           const st = err?.status === 413 ? 413 : 400
           return sendJson(res, st, { ok: false, error: err?.message || "Invalid JSON" }, cors)
         }
+        if (!body || typeof body !== "object" || Array.isArray(body) ||
+            (body.model !== undefined && typeof body.model !== "string") ||
+            (body.prompt !== undefined && typeof body.prompt !== "string")) {
+          return sendJson(res, 400, { ok: false, error: "Invalid test request" }, cors)
+        }
+        const model = body.model
+        if (!model) return sendJson(res, 400, { ok: false, error: "Choose a model explicitly" }, cors)
+        if (body.effort !== undefined &&
+            (model === "gemini-auto" || !EFFORTS.includes(body.effort))) {
+          return sendJson(res, 400, { ok: false, error: "Select a fixed model for a manual thinking level" }, cors)
+        }
         try {
           const prompt = String(body.prompt || "Reply with exactly: OK").trim()
-          const model = String(body.model || DEFAULT_MODELS[0].id)
           const state = store.get()
-          const base = await resolveUpstream()
+          const timeoutSec = state.timeoutSec
           const started = Date.now()
+          const client = new AbortController()
+          if (res.destroyed) return
+          res.once("close", () => client.abort())
+          const signal = AbortSignal.any([client.signal, AbortSignal.timeout(timeoutSec * 1000)])
+          let onAbort
+          const aborted = new Promise((_, reject) => {
+            onAbort = () => reject(signal.reason)
+            signal.addEventListener("abort", onAbort, { once: true })
+          })
+          let base
+          try {
+            base = await Promise.race([resolveUpstream(state, res), aborted])
+          } finally {
+            signal.removeEventListener("abort", onAbort)
+          }
+          signal.throwIfAborted()
           const r = await fetch(`${base}/v1/chat/completions`, {
             method: "POST",
-            headers: { "Content-Type": "application/json", Authorization: `Bearer ${state.apiKey}` },
-            body: JSON.stringify({ model, stream: false, messages: [{ role: "user", content: prompt }] }),
+            signal,
+            headers: {
+              "Content-Type": "application/json", Authorization: `Bearer ${state.apiKey}`,
+              "X-GW-Timeout-Sec": String(timeoutSec),
+            },
+            body: JSON.stringify({ model, reasoning_effort: body.effort, stream: false, messages: [{ role: "user", content: prompt }] }),
           })
           const data = await r.json().catch(() => ({}))
+          signal.throwIfAborted()
           const elapsedMs = Date.now() - started
           pushLog({ type: "test", model, ok: r.ok, elapsedMs, usage: null })
           return sendJson(res, r.status, { ok: r.ok, elapsedMs, data }, cors)
         } catch (err) {
-          return sendJson(res, 502, { ok: false, error: err?.message || String(err) }, cors)
+          const status = err?.name === "TimeoutError" ? 504 : err?.code === "GW_BUSY" ? 503 : 502
+          return sendJson(res, status, { ok: false, error: err?.message || String(err) }, cors)
         }
       }
       return sendJson(res, 404, { error: "not_found" }, cors)
@@ -902,17 +977,14 @@ export async function startServer({
         )
       }
       try {
-        const base = await resolveUpstream()
-        await proxyToUpstream(req, res, base, `${pathname}${urlObj.search}`, store.get().apiKey, cors, null, {
+        const state = store.get()
+        const base = await resolveUpstream(state, res)
+        await proxyToUpstream(req, res, base, `${pathname}${urlObj.search}`, state.apiKey, cors, null, {
           onAuthExpired: () => authMonitor.markAuthExpired(),
         })
       } catch (err) {
-        sendJson(
-          res,
-          503,
-          { error: { message: err?.message || "GW_BROWSER_UNAVAILABLE", code: "GW_BROWSER_UNAVAILABLE" } },
-          { ...cors, "X-GW-Error-Tag": "GW_BROWSER_UNAVAILABLE" },
-        )
+        const code = err?.code === "GW_BUSY" ? "GW_BUSY" : "GW_BROWSER_UNAVAILABLE"
+        sendJson(res, 503, { error: { message: err?.message || code, code } }, { ...cors, "X-GW-Error-Tag": code })
       }
       return
     }
@@ -921,6 +993,9 @@ export async function startServer({
   }
 
   const server = http.createServer((req, res) => {
+    if (!listening) return sendJson(res, 503, { error: "gateway_stopping" })
+    activeRequests++
+    res.once("close", () => { activeRequests-- })
     handleRequest(req, res).catch((err) => {
       if (!res.headersSent && !res.destroyed && !res.writableEnded) {
         sendJson(res, 400, { error: { message: err?.message || "Invalid request", code: "GW_INVALID_REQUEST" } })
@@ -936,37 +1011,39 @@ export async function startServer({
         server.removeListener("error", reject)
         const addr = server.address()
         if (addr && typeof addr === "object") actualPort = addr.port
-        listening = true
         resolve()
       })
     })
+    // Only the owner may persist startup options or migrate an existing state.
+    store.update(patch)
+    listening = true
+    authMonitor.startWatching()
   } catch (err) {
+    if (server.listening) server.close()
     if (silentOnBusy && err?.code === "EADDRINUSE") {
       return { listening: false, port: listenPort, store, stop: async () => {} }
     }
     throw err
   }
 
-  const stop = async () => {
-    await authMonitor.stop()
-    await supervisor?.stop?.()
-    if (listening) {
-      listening = false
-      server.closeIdleConnections?.()
-      await new Promise((resolve) => {
+  const onStdinEnd = () => stop().catch(() => {})
+  const stop = () => {
+    if (stopping) return stopping
+    listening = false
+    if (releaseOnStdinEnd) process.stdin?.off("end", onStdinEnd)
+    stopping = Promise.all([
+      authMonitor.stop(),
+      supervisor?.stop(),
+      new Promise(resolve => {
         server.close(() => resolve())
         server.closeAllConnections?.()
-      })
-    }
+      }),
+    ]).then(() => {})
+    return stopping
   }
 
-  if (releaseOnStdinEnd && process.stdin) {
-    process.stdin.once("end", () => {
-      stop().catch(() => {})
-    })
-  }
-
-  return { listening, port: actualPort, store, authMonitor, stop }
+  if (releaseOnStdinEnd) process.stdin?.once("end", onStdinEnd)
+  return { get listening() { return listening }, port: actualPort, store, authMonitor, stop }
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)

@@ -46,6 +46,7 @@ pub const SELECTION_MISMATCH: &str = "GW_SELECTION_MISMATCH";
 pub const UNSAFE_UI: &str = "GW_UNSAFE_UI";
 pub const PROMPT_MISMATCH: &str = "GW_PROMPT_MISMATCH";
 pub const WEB_LIMIT: &str = "GW_WEB_LIMIT";
+pub const WEB_BLOCKED: &str = "GW_WEB_BLOCKED";
 pub const WEB_IDLE: &str = "GW_WEB_IDLE";
 pub const WEB_GENERATION: &str = "GW_WEB_GENERATION";
 pub const RESPONSE_INCOMPLETE: &str = "GW_RESPONSE_INCOMPLETE";
@@ -57,12 +58,13 @@ pub const TASK_UNAVAILABLE: &str = "GW_TASK_UNAVAILABLE";
 pub const TASK_INCOMPLETE: &str = "GW_TASK_INCOMPLETE";
 pub const TASK_REMOTE_UNKNOWN: &str = "GW_TASK_REMOTE_UNKNOWN";
 
-pub const WORKER_TAGS: [(&str, &str); 26] = [
+pub const WORKER_TAGS: [(&str, &str); 27] = [
     ("invalid_request", "GW_INVALID_REQUEST"),
     ("browser_unavailable", "GW_BROWSER_UNAVAILABLE"),
     ("unsafe_page", "GW_UNSAFE_PAGE"),
     ("not_authenticated", "GW_NOT_AUTHENTICATED"),
     ("fresh_chat_required", "GW_FRESH_CHAT_REQUIRED"),
+    ("model_upgrade_required", "GW_MODEL_UPGRADE_REQUIRED"),
     ("selection_unavailable", "GW_SELECTION_UNAVAILABLE"),
     ("selection_mismatch", "GW_SELECTION_MISMATCH"),
     ("unsafe_ui", "GW_UNSAFE_UI"),

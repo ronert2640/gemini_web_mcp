@@ -113,10 +113,83 @@ impl RunningWebLogin {
         if !is_valid_trycloudflare_host(&lower) {
             return Err(GwError::bad_request());
         }
-        if let Ok(mut g) = self.extra_host.write() {
-            *g = Some(lower);
-        }
+        self.set_public_origin(&format!("https://{lower}"))?;
         Ok(())
+    }
+
+    /// Allow exactly one operator-configured HTTPS reverse-proxy origin.
+    pub fn set_public_origin(&self, origin: &str) -> Result<String, GwError> {
+        let uri: http::Uri = origin.parse().map_err(|_| GwError::bad_request())?;
+        let authority = uri.authority().ok_or_else(GwError::bad_request)?;
+        if uri.scheme_str() != Some("https")
+            || uri.path_and_query().is_some_and(|p| p.as_str() != "/")
+            || origin.contains('#')
+            || authority.as_str().contains('@')
+            || authority.host().is_empty()
+        {
+            return Err(GwError::bad_request());
+        }
+        let hostname = authority.host();
+        let suffix = authority
+            .as_str()
+            .strip_prefix(hostname)
+            .ok_or_else(GwError::bad_request)?;
+        let port = if suffix.is_empty() {
+            443
+        } else {
+            suffix
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .filter(|p| *p != 0)
+                .ok_or_else(GwError::bad_request)?
+        };
+        let host = if port == 443 {
+            hostname.to_ascii_lowercase()
+        } else {
+            format!("{}:{port}", hostname.to_ascii_lowercase())
+        };
+        let mut allowed = self.extra_host.write().map_err(|_| GwError::bad_request())?;
+        *allowed = Some(host.clone());
+        Ok(format!("https://{host}/login/{}", self.token))
+    }
+
+    /// An allocated hostname may not resolve or route yet. Verify the exact
+    /// session's page over HTTPS before returning the link to the operator.
+    pub async fn wait_public_ready(&self, url: &str, proxy_url: &str) -> Result<(), GwError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        let marker = format!("const TOKEN = \"{}\";", self.token);
+        while tokio::time::Instant::now() < deadline {
+            let mut cmd = tokio::process::Command::new("curl");
+            cmd.args([
+                "--disable", "-fsS", "--proto", "=https", "--connect-timeout", "3",
+                "--max-time", "5", "--max-filesize", "131072", "--config", "-",
+            ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true);
+            if !proxy_url.is_empty()
+                && std::env::var_os("HTTPS_PROXY").is_none()
+                && std::env::var_os("https_proxy").is_none()
+            {
+                cmd.arg("--proxy").arg(proxy_url);
+            }
+            let mut child = cmd
+                .spawn()
+                .map_err(|_| GwError::bad_gateway(WORKER_FAILED))?;
+            if let Some(mut stdin) = child.stdin.take() {
+                // Keep the bearer URL out of the curl process arguments.
+                let _ = stdin.write_all(format!("url = \"{url}\"\n").as_bytes()).await;
+            }
+            if let Ok(out) = child.wait_with_output().await {
+                if out.status.success() && String::from_utf8_lossy(&out.stdout).contains(&marker) {
+                    return Ok(());
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        eprintln!("gwm login: public HTTPS endpoint is not reachable; retry login or check the reverse proxy");
+        Err(GwError::bad_gateway(WORKER_FAILED))
     }
 
     /// Notify connected browsers that login was verified and auto-close countdown has started.
@@ -279,12 +352,8 @@ fn is_allowed_web_login_host(
     bind_addr: SocketAddr,
     extra_host: Option<&str>,
 ) -> bool {
-    if let Some(eh) = extra_host {
-        if req_host.eq_ignore_ascii_case(eh)
-            || req_host.eq_ignore_ascii_case(&format!("{eh}:443"))
-        {
-            return true;
-        }
+    if extra_host.is_some_and(|eh| matches_public_host(req_host, eh)) {
+        return true;
     }
     let port = bind_addr.port();
     let expected_bind = match bind_addr.ip() {
@@ -305,6 +374,12 @@ fn is_allowed_web_login_host(
             .any(|h| req_host.eq_ignore_ascii_case(h));
     }
     false
+}
+
+fn matches_public_host(req_host: &str, authority: &str) -> bool {
+    req_host.eq_ignore_ascii_case(authority)
+        || (authority.parse::<http::uri::Authority>().is_ok_and(|a| a.port().is_none())
+            && req_host.eq_ignore_ascii_case(&format!("{authority}:443")))
 }
 
 /// Peek complete HTTP request headers (up to 16 KiB) without consuming bytes from the socket,
@@ -417,6 +492,12 @@ async fn handle_conn(
         return;
     }
 
+    // Magpie embeds its service in an opaque, scripts-only sandbox. This mode
+    // is enabled only for its dedicated, token-gated loopback login process.
+    let magpie_frame = bind_addr.ip().is_loopback()
+        && extra_host_val.is_none()
+        && std::env::var("GWM_MAGPIE_LOGIN_PORT").ok().as_deref()
+            == Some(bind_addr.port().to_string().as_str());
     let is_ws = has_ws_upgrade && has_conn_upgrade;
     let expected_login = format!("/login/{}", token.as_str());
     let expected_ws = format!("/ws/{}", token.as_str());
@@ -424,15 +505,19 @@ async fn handle_conn(
     if is_ws && ct_eq_str(path, &expected_ws) {
         // Strict CSWSH defense: require Origin header matching validated Host.
         let norm_host = host_val.strip_suffix(":443").unwrap_or(&host_val);
+        let is_public = extra_host_val
+            .as_deref()
+            .is_some_and(|h| matches_public_host(&host_val, h));
         let origin_ok = req_origin
             .as_deref()
+            .filter(|o| !is_public || o.starts_with("https://"))
             .and_then(|o| o.strip_prefix("http://").or_else(|| o.strip_prefix("https://")))
             .map(|oh| {
                 let norm_oh = oh.strip_suffix(":443").unwrap_or(oh);
                 oh == host_val || norm_oh == norm_host
             })
             .unwrap_or(false);
-        if !origin_ok {
+        if !(origin_ok || (magpie_frame && req_origin.as_deref() == Some("null"))) {
             drain_and_404(stream).await;
             return;
         }
@@ -448,12 +533,17 @@ async fn handle_conn(
 
     if !is_ws && ct_eq_str(path, &expected_login) {
         let html = render_login_html(&token, timeout_sec);
+        let (frame, ancestors) = if magpie_frame {
+            ("SAMEORIGIN", "'self'")
+        } else {
+            ("DENY", "'none'")
+        };
         let resp = format!(
             "HTTP/1.1 200 OK\r\n\
              Content-Type: text/html; charset=utf-8\r\n\
              Cache-Control: no-store\r\n\
-             X-Frame-Options: DENY\r\n\
-             Content-Security-Policy: frame-ancestors 'none'\r\n\
+             X-Frame-Options: {frame}\r\n\
+             Content-Security-Policy: frame-ancestors {ancestors}\r\n\
              Referrer-Policy: no-referrer\r\n\
              Content-Length: {}\r\n\
              Connection: close\r\n\r\n{}",
@@ -981,7 +1071,7 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
     let closeCountdown = null;
     let closeTimer = null;
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${{proto}}//${{location.host}}/ws/${{TOKEN}}`;
+    const wsUrl = `${{proto}}//${{location.host}}${{location.pathname.replace(/\/login\/[^/]+$/, `/ws/${{TOKEN}}`)}}`;
     let ws = null;
     let terminalState = false;
     let reconnectAttempts = 0;

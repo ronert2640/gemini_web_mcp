@@ -65,6 +65,8 @@ enum MockCdpScenario {
     },
     /// Triggers passive Network.enable HTTP 429 on first send.
     PassiveNetwork429,
+    Document403 { main_frame: bool, resource_type: &'static str, gemini_host: bool },
+    Document403AfterFill,
     /// Fails `fail_count` attempts with `web_generation`, then succeeds.
     TransientRetry { fail_count: usize, final_body: String },
     /// Echoes the submitted prompt (or acknowledges 24k context chunks with GEMINI_ACK_*).
@@ -76,6 +78,7 @@ enum MockCdpScenario {
     RegularChat { fail_after_submit: bool },
     RegularReadback { mismatch: &'static str, interruption: &'static str },
     RegularPreSubmitRetry,
+    PickerDriftBeforeClick,
     RegularSendReplyLost,
     SendBecomesReadyLate,
     HangOnNavigate,
@@ -283,6 +286,17 @@ async fn handle_mock_ws(
                 }
                 json!({"success": true})
             }
+            "Page.navigate" if matches!(st.scenario, MockCdpScenario::Document403 { .. }) => {
+                if let MockCdpScenario::Document403 { main_frame, resource_type, gemini_host } = &st.scenario {
+                    let event = json!({"method":"Network.responseReceived", "params":{
+                        "frameId":if *main_frame { "main-frame" } else { "child-frame" },
+                        "type":resource_type, "response":{"status":403,"url":if *gemini_host { "https://gemini.google.com/app" } else { "https://example.invalid/app" }}
+                    }});
+                    let _ = ws.send(WsMsg::Text(event.to_string().into())).await;
+                }
+                json!({"frameId":"main-frame"})
+            }
+            "Page.navigate" if matches!(st.scenario, MockCdpScenario::Document403AfterFill) => json!({"frameId":"main-frame"}),
             "Page.navigate" if matches!(st.scenario, MockCdpScenario::HangOnNavigate) => {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 json!({})
@@ -332,6 +346,8 @@ async fn handle_mock_ws(
                             } else {
                                 json!({"ready": true, "responses": 1, "queries": 1, "path": path})
                             }
+                        } else if let Some(path) = args.get("sessionPath").and_then(Value::as_str) {
+                            json!({"ready": true, "responses": 1, "queries": 1, "path": path})
                         } else {
                             json!({"ready": true, "responses": 0, "queries": 0, "path": "/app"})
                         }
@@ -436,7 +452,18 @@ async fn handle_mock_ws(
                         effort_menu_open = false;
                         json!({"clicked": true})
                     }
-                    "fill" => json!({}),
+                    op @ ("fill" | "send") if matches!(st.scenario, MockCdpScenario::PickerDriftBeforeClick) && attempt_index == 1 && op == if regular_active { "send" } else { "fill" } => {
+                        json!({"error":"selection_mismatch"})
+                    }
+                    "fill" => {
+                        if matches!(st.scenario, MockCdpScenario::Document403AfterFill) {
+                            let event = json!({"method":"Network.responseReceived", "params":{
+                                "frameId":"main-frame","type":"Document","response":{"status":403,"url":"https://gemini.google.com/app"}
+                            }});
+                            let _ = ws.send(WsMsg::Text(event.to_string().into())).await;
+                        }
+                        json!({})
+                    },
                     "send" if matches!(st.scenario, MockCdpScenario::SendBecomesReadyLate) && !send_polled => {
                         send_polled = true;
                         json!({"submitted":false})
@@ -635,13 +662,13 @@ async fn handle_mock_ws(
                                     })
                                 }
                             }
-                            MockCdpScenario::RegularPreSubmitRetry => {
+                            MockCdpScenario::RegularPreSubmitRetry | MockCdpScenario::PickerDriftBeforeClick if regular_active => {
                                 assert!(regular_active && sent_turns.len() == 1);
                                 json!({"path":"/app/regularthread1234","thread":"/app/regularthread1234","task":false,"queries":1,"responses":1,"complete":true,"generating":false,"body":last_prompt,"thoughts":"","queryMatches":true,"queryTexts":["retry fixture"],"temporary":false})
                             }
                             MockCdpScenario::RegularSendReplyLost => json!({"error":"internal_error"}),
                             MockCdpScenario::HangOnNavigate | MockCdpScenario::SendBecomesReadyLate => json!({"error":"internal_error"}),
-                            MockCdpScenario::EchoAndChunkAck | MockCdpScenario::ExclusiveEffortMenu { .. } => {
+                            MockCdpScenario::PickerDriftBeforeClick | MockCdpScenario::RegularPreSubmitRetry | MockCdpScenario::EchoAndChunkAck | MockCdpScenario::ExclusiveEffortMenu { .. } | MockCdpScenario::Document403 { .. } | MockCdpScenario::Document403AfterFill => {
                                 // Check if this is a chunk requesting GEMINI_ACK_<token>
                                 let body = if let Some(pos) = last_prompt.find("GEMINI_ACK_") {
                                     let tok: String = last_prompt[pos..]
@@ -652,15 +679,17 @@ async fn handle_mock_ws(
                                 } else {
                                     format!("ECHO_TURNS={}:{}", sent_turns.len(), last_prompt)
                                 };
+                                let path = args.get("sessionPath").and_then(Value::as_str).unwrap_or("/app");
+                                let held = last_prompt == "held-session-fixture" && path != "/app";
                                 json!({
-                                    "path": "/app",
-                                    "thread": if task_active { "/app/mockthread1234" } else { "/app" },
+                                    "path": path,
+                                    "thread": if task_active { "/app/mockthread1234" } else { path },
                                     "task": task_active,
                                     "queries": sent_turns.len(),
                                     "responses": sent_turns.len(),
-                                    "complete": true,
-                                    "generating": false,
-                                    "body": body,
+                                    "complete": !held,
+                                    "generating": held,
+                                    "body": if held { String::new() } else { body },
                                     "thoughts": "",
                                     "queryMatches": true,
                                     "temporary": temp_active
@@ -921,6 +950,59 @@ async fn cdp_cancel_during_tab_creation_closes_the_owned_target() {
 }
 
 #[tokio::test]
+async fn native_session_lock_prevents_overlapping_writes_and_releases_on_cancel() {
+    let mock = start_mock_cdp(MockCdpScenario::EchoAndChunkAck).await;
+    let opts = fast_cdp_opts(&mock.http_base);
+    let id = format!("session{}", gwm::protocol::random_hex_16());
+    let mut first = make_req("held-session-fixture", "session", "medium");
+    first.session_id = Some(format!("/app/{id}"));
+    let first_opts = opts.clone();
+    let running = tokio::spawn(async move { execute_cdp_request(&first, &first_opts, None, None).await });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while mock.state.submitted_prompts.lock().unwrap().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(mock.state.submitted_prompts.lock().unwrap().as_slice(), ["held-session-fixture"]);
+    let mut next = make_req("same-session-fixture", "session", "medium");
+    // The account-qualified alias must contend with the canonical thread path.
+    next.session_id = Some(format!("/u/1/app/{id}"));
+    let attempts = mock.state.next_id.load(Ordering::SeqCst);
+    let error = execute_cdp_request(&next, &opts, None, None).await.unwrap_err();
+    assert_eq!(error.code, "GW_BUSY");
+    assert_eq!(mock.state.next_id.load(Ordering::SeqCst), attempts, "busy call must not create a tab");
+    assert_eq!(mock.state.submitted_prompts.lock().unwrap().len(), 1);
+
+    let mut other = make_req("independent-session-fixture", "session", "medium");
+    other.session_id = Some(format!("/app/session{}", gwm::protocol::random_hex_16()));
+    let ok = execute_cdp_request(&other, &opts, None, None).await.unwrap();
+    assert_eq!(ok.response, "ECHO_TURNS=1:independent-session-fixture");
+    assert!(!running.is_finished(), "another session must finish while the first remains active");
+
+    running.abort();
+    assert!(running.await.unwrap_err().is_cancelled());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !mock.state.targets.lock().unwrap().is_empty() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(mock.state.targets.lock().unwrap().is_empty());
+    let ok = loop {
+        match execute_cdp_request(&next, &opts, None, None).await {
+            Ok(env) => break env,
+            Err(e) if e.code == "GW_BUSY" && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(e) => panic!("session did not become reusable: {e:?}"),
+        }
+    };
+    assert_eq!(ok.session_id.as_deref(), Some(format!("/app/{id}").as_str()));
+    assert_eq!(ok.response, "ECHO_TURNS=1:same-session-fixture");
+    assert_eq!(mock.state.submitted_prompts.lock().unwrap().as_slice(), ["held-session-fixture", "independent-session-fixture", "same-session-fixture"]);
+    // Successful completion releases the same session too.
+    let again = execute_cdp_request(&next, &opts, None, None).await.unwrap();
+    assert_eq!(again.response, ok.response);
+}
+
+#[tokio::test]
 async fn cdp_regular_retries_a_fresh_window_only_before_send() {
     let mock = start_mock_cdp(MockCdpScenario::RegularPreSubmitRetry).await;
     let mut req = make_req("retry fixture", "regular", "high");
@@ -930,6 +1012,20 @@ async fn cdp_regular_retries_a_fresh_window_only_before_send() {
     assert_eq!(mock.state.attempts.load(Ordering::SeqCst), 2);
     assert_eq!(mock.state.submitted_prompts.lock().unwrap().len(), 1);
     assert!(mock.state.targets.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn cdp_picker_drift_before_click_restarts_without_duplicate_send() {
+    for mode in ["chat", "regular"] {
+        let mock = start_mock_cdp(MockCdpScenario::PickerDriftBeforeClick).await;
+        let mut req = make_req("retry fixture", mode, "high");
+        req.max_retries = Some(1);
+        let env = execute_cdp_request(&req, &fast_cdp_opts(&mock.http_base), None, None).await.unwrap();
+        assert!(env.response.ends_with("retry fixture"));
+        assert_eq!(mock.state.attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(mock.state.submitted_prompts.lock().unwrap().len(), 1);
+        assert!(mock.state.targets.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -1005,6 +1101,38 @@ async fn cdp_live_streaming_with_reasoning_and_usage_null() {
         mock.state.targets.lock().unwrap().is_empty(),
         "tab must be closed after request"
     );
+}
+
+#[tokio::test]
+async fn cdp_top_level_gemini_403_stops_without_submitting_or_retrying() {
+    let blocked = MockCdpScenario::Document403 { main_frame:true, resource_type:"Document", gemini_host:true };
+    for mode in ["chat", "regular"] {
+        let mock = start_mock_cdp(blocked.clone()).await;
+        let opts = fast_cdp_opts(&mock.http_base);
+        let req = make_req("must not send on blocked page", mode, "high");
+        let err = execute_cdp_request(&req, &opts, None, None).await.unwrap_err();
+        assert_eq!(err.code, "GW_WEB_BLOCKED");
+        assert_eq!(mock.state.next_id.load(Ordering::SeqCst), 2, "one navigation, no retries");
+        assert!(mock.state.submitted_prompts.lock().unwrap().is_empty());
+        assert!(mock.state.targets.lock().unwrap().is_empty());
+    }
+    let late = start_mock_cdp(MockCdpScenario::Document403AfterFill).await;
+    let req = make_req("blocked after fill fixture", "chat", "high");
+    assert_eq!(execute_cdp_request(&req, &fast_cdp_opts(&late.http_base), None, None).await.unwrap_err().code, "GW_WEB_BLOCKED");
+    assert!(late.state.submitted_prompts.lock().unwrap().is_empty());
+    assert_eq!(late.state.next_id.load(Ordering::SeqCst), 2);
+    let mock = start_mock_cdp(blocked).await;
+    assert_eq!(probe_account_capabilities(&mock.http_base, 1, None).await.unwrap_err().code, "GW_WEB_BLOCKED");
+    for scenario in [
+        MockCdpScenario::Document403 { main_frame:false, resource_type:"Document", gemini_host:true },
+        MockCdpScenario::Document403 { main_frame:true, resource_type:"XHR", gemini_host:true },
+        MockCdpScenario::Document403 { main_frame:true, resource_type:"Document", gemini_host:false },
+    ] {
+        let mock = start_mock_cdp(scenario).await;
+        let req = make_req("unrelated 403 fixture", "chat", "high");
+        let env = execute_cdp_request(&req, &fast_cdp_opts(&mock.http_base), None, None).await.unwrap();
+        assert_eq!(env.response, "ECHO_TURNS=1:unrelated 403 fixture");
+    }
 }
 
 #[tokio::test]
@@ -2642,6 +2770,14 @@ async fn web_login_host_header_and_cswsh_origin_rejection_regression() {
     s2.read_to_string(&mut raw2).unwrap();
     assert!(raw2.starts_with("HTTP/1.1 404"), "raw2={raw2:?}");
 
+    // Ordinary logins must reject Magpie's opaque sandbox origin.
+    let mut opaque = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    opaque.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+    opaque.write_all(ws_req.replace("https://evil.example", "null").as_bytes()).unwrap();
+    let mut rejected = String::new();
+    opaque.read_to_string(&mut rejected).unwrap();
+    assert!(rejected.starts_with("HTTP/1.1 404"));
+
     // 3. WS upgrade with missing Origin rejected with 404
     let mut s3 = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s3.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
@@ -2883,6 +3019,7 @@ async fn web_login_tunnel_host_validation_qr_and_raii_process_cleanup() {
     let mut raw_ok = String::new();
     s_ok.read_to_string(&mut raw_ok).unwrap();
     assert!(raw_ok.starts_with("HTTP/1.1 200"), "raw_ok={raw_ok:?}");
+    assert!(raw_ok.contains("location.pathname"), "login WS must preserve Magpie prefix");
     assert!(raw_ok.contains("touchstart") && raw_ok.contains("touchend"));
     assert_eq!(
         raw_ok.matches("<button ").count(),
@@ -2912,6 +3049,22 @@ async fn web_login_tunnel_host_validation_qr_and_raii_process_cleanup() {
         raw_other.starts_with("HTTP/1.1 404"),
         "other subdomain must be 404: {raw_other:?}"
     );
+
+    // An HTTPS reverse proxy can use its own public hostname and TLS port.
+    for invalid in ["http://example.com", "https://user@example.com", "https://example.com/path", "https://example.com/?x=1", "https://example.com/#fragment", "https://example.com:abc", "https://example.com:65536"] {
+        assert!(srv.set_public_origin(invalid).is_err(), "accepted {invalid}");
+    }
+    assert_eq!(srv.set_public_origin("https://login.example.com:443").unwrap(), format!("https://login.example.com/login/{}", srv.token));
+    let public_url = srv.set_public_origin("https://login.example.com:8443").unwrap();
+    assert_eq!(public_url, format!("https://login.example.com:8443/login/{}", srv.token));
+    for (host, status) in [("login.example.com:8443", "200"), ("login.example.com", "404"), ("demo-alpha-123.trycloudflare.com", "404")] {
+        let mut socket = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        write!(socket, "GET /login/{} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n", srv.token).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with(&format!("HTTP/1.1 {status}")));
+    }
 
     // 4. RAII RunningCloudflareTunnel spawns fake cloudflared, captures URL, and destroys process on drop
     let tmp = TempDir::new().unwrap();

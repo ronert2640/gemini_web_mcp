@@ -289,6 +289,10 @@ pub async fn serve_remote_mcp(backend: WorkerBackend, cfg: RemoteMcpConfig) -> R
     } else {
         unbracketed.parse().map_err(|_| GwError::bad_request())?
     };
+    match &backend {
+        WorkerBackend::ExternalWorkers(_) => eprintln!("backend=ExternalWorkers"),
+        WorkerBackend::LocalCdp(_) => eprintln!("backend=LocalCdp"),
+    }
     let listener = TcpListener::bind(SocketAddr::new(ip, cfg.port))
         .await
         .map_err(|_| GwError::bad_gateway(crate::protocol::WORKER_FAILED))?;

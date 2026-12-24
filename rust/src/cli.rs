@@ -24,7 +24,7 @@ use clap::{Parser, Subcommand};
 
 use crate::cdp::{run_worker_stdio, CdpStreamEvent};
 use crate::cli_ops::{
-    init_workspace, run_connect, run_doctor, run_down, run_launch, run_login, run_relay,
+    init_workspace_options, run_connect, run_doctor, run_down, run_launch, run_login, run_relay,
     run_status, run_up,
 };
 use crate::config::{
@@ -39,7 +39,7 @@ use crate::protocol::{
     PROMPT_BYTES,
 };
 use crate::remote_mcp::{
-    generate_stealth_secret, mint_scoped_token, new_random_master_secret, serve_remote_mcp,
+    generate_stealth_secret, mint_scoped_token, serve_remote_mcp,
     RemoteMcpConfig,
 };
 use crate::routing::route_model;
@@ -318,9 +318,9 @@ pub enum Commands {
         /// Serve a built-in one-click temporary Web Login link (auto-enabled on headless Linux)
         #[arg(long)]
         web: bool,
-        /// Bind host for temporary Web Login link (loopback or private LAN/Tailscale IP; rejects 0.0.0.0 & public IPs)
-        #[arg(long = "web-host", default_value = "127.0.0.1")]
-        web_host: String,
+        /// Explicit local/LAN login address (default: public HTTPS on headless Linux)
+        #[arg(long = "web-host")]
+        web_host: Option<String>,
         /// Bind port for temporary Web Login link (0 = auto ephemeral port)
         #[arg(long = "web-port", default_value_t = 0)]
         web_port: u16,
@@ -340,6 +340,7 @@ pub enum Commands {
 
     /// Print or non-destructively write client config (`codex`, `claude`, `pi`, `opencode`, `agy`, `mcp`)
     Connect {
+        /// agy is preview-only. Use `gwm launch agy` to start a session.
         client: String,
         #[arg(long)]
         write: bool,
@@ -414,28 +415,79 @@ pub enum RemoteMcpCmd {
     },
 }
 
+fn workers_dir() -> Option<PathBuf> {
+    ["GWM_STATE_DIR", "XDG_STATE_HOME", "HOME"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty()))
+        .then(|| default_state_dir().join("workers"))
+}
+
+fn worker_paths(dir: &std::path::Path, slots: usize) -> Vec<PathBuf> {
+    (1..=slots).map(|i| dir.join(format!("worker-{i}"))).collect()
+}
+
 /// Resolve worker launcher paths from CLI flags or fallback to `GWM_STATE_DIR` / `GWM_SLOTS`.
 pub fn resolve_workers_from_env(workers: Vec<PathBuf>) -> Result<Vec<PathBuf>, GwError> {
     if !workers.is_empty() {
         return Ok(workers);
     }
-    let state_dir = if let Some(raw) = std::env::var_os("GWM_STATE_DIR").filter(|v| !v.is_empty())
-    {
-        PathBuf::from(raw)
-    } else if let Some(xdg) = std::env::var_os("XDG_STATE_HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(xdg).join("gwm")
-    } else if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
-        PathBuf::from(home).join(".local").join("state").join("gwm")
-    } else {
-        return Err(GwError::bad_request());
-    };
+    let dir = workers_dir().ok_or_else(GwError::bad_request)?;
+    Ok(worker_paths(&dir, resolve_slots_from_env(None)?))
+}
 
-    let slots = resolve_slots_from_env(None)?;
-    let workers_dir = state_dir.join("workers");
-    let paths: Vec<PathBuf> = (1..=slots)
-        .map(|i| workers_dir.join(format!("worker-{i}")))
-        .collect();
-    Ok(paths)
+// init creates an empty workers directory and writes a default GWM_CDP_URL.
+// Only an explicit --cdp-url bypasses discovery of a deployed worker set.
+fn discover_workers(slots: usize) -> Result<Vec<PathBuf>, GwError> {
+    let Some(dir) = workers_dir() else {
+        return Ok(Vec::new());
+    };
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !dir.is_symlink() => {
+            return Ok(Vec::new());
+        }
+        Err(_) => return Err(GwError::bad_request()),
+    };
+    let mut count = 0;
+    for entry in entries {
+        let name = entry.map_err(|_| GwError::bad_request())?.file_name();
+        if name.as_encoded_bytes().starts_with(b"worker-") {
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Ok(Vec::new());
+    }
+    if count != slots {
+        return Err(GwError::bad_request());
+    }
+    crate::slots::validate_workers(&worker_paths(&dir, slots))
+}
+
+fn select_workers(
+    workers: Vec<PathBuf>,
+    cdp_url: Option<&str>,
+    slots: usize,
+) -> Result<Vec<PathBuf>, GwError> {
+    if !workers.is_empty() || cdp_url.is_some() {
+        return Ok(workers);
+    }
+    discover_workers(slots).inspect_err(|_| {
+        eprintln!("Invalid workers: expected worker-1..{slots} as distinct executable files. Use --cdp-url for local CDP.");
+    })
+}
+
+fn require_token() -> Option<String> {
+    let token = resolve_token_with_fallback(None);
+    // Before starting Tokio, keep both aliases out of child environments.
+    unsafe {
+        std::env::remove_var("GWM_GATEWAY_TOKEN");
+        std::env::remove_var("GEMINI_WEB_GATEWAY_TOKEN");
+    }
+    if token.is_none() {
+        eprintln!("{INVALID_REQUEST}: set GWM_GATEWAY_TOKEN or run gwm init");
+    }
+    token
 }
 
 fn resolve_slots_from_env(slots: Option<usize>) -> Result<usize, GwError> {
@@ -534,45 +586,23 @@ fn resolve_cdp_url_opt(cdp_url: Option<String>) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Build either `ExternalWorkers` (if `--worker` passed OR `GWM_STATE_DIR/workers/worker-*` exist)
-/// or native in-process `LocalCdp` (if `--cdp-url` or `GWM_CDP_URL` is configured).
 fn resolve_backend(
     workers: Vec<PathBuf>,
     cdp_url: Option<String>,
     slots: Option<usize>,
     warm_pool: bool,
 ) -> Result<WorkerBackend, GwError> {
+    let slots = resolve_slots_from_env(slots)?;
+    let workers = select_workers(workers, cdp_url.as_deref(), slots)?;
     if !workers.is_empty() {
         return Ok(WorkerBackend::ExternalWorkers(SlotPool::new(
             workers,
             default_pace_file(),
         )?));
     }
-    if let Some(url) = cdp_url {
-        let s = resolve_slots_from_env(slots)?;
-        return Ok(WorkerBackend::LocalCdp(LocalCdpPool::new(
-            url,
-            s,
-            default_pace_file_for_local_cdp(),
-            None,
-            warm_pool,
-        )?));
-    }
-    // Compatibility fallback: if worker-1..N executables exist under GWM_STATE_DIR/workers, use them;
-    // otherwise use native in-process Rust CDP (zero Node/bash scripts required!).
-    if let Ok(env_workers) = resolve_workers_from_env(Vec::new()) {
-        if crate::slots::validate_workers(&env_workers).is_ok() {
-            return Ok(WorkerBackend::ExternalWorkers(SlotPool::new(
-                env_workers,
-                default_pace_file(),
-            )?));
-        }
-    }
-    let fallback_cdp = resolve_cdp_url_opt(None).unwrap_or_else(|| DEFAULT_CDP_URL.to_string());
-    let s = resolve_slots_from_env(slots)?;
     Ok(WorkerBackend::LocalCdp(LocalCdpPool::new(
-        fallback_cdp,
-        s,
+        resolve_cdp_url_opt(cdp_url).unwrap_or_else(|| DEFAULT_CDP_URL.to_string()),
+        slots,
         default_pace_file_for_local_cdp(),
         None,
         warm_pool,
@@ -597,7 +627,10 @@ pub fn run_sync() -> ExitCode {
 
     if matches!(&cli.command, Commands::Gateway { .. } | Commands::Ask { .. } | Commands::Mcp { .. } | Commands::Agents { .. } | Commands::RemoteMcp { sub: RemoteMcpCmd::Start { .. } }) {
         let merged = load_merged_env(None);
-        for key in CDP_TIMEOUT_ENV_KEYS.iter().copied().chain(std::iter::once("GWM_TIMEOUT_SEC")) {
+        for key in CDP_TIMEOUT_ENV_KEYS.iter().copied().chain([
+            "GWM_TIMEOUT_SEC", "GWM_DEFAULT_MODE", "GWM_PACE_MS",
+            "GWM_SLOTS", "GWM_STATE_DIR", "GWM_CDP_URL", "GWM_GATEWAY_PORT", "GWM_GATEWAY_HOST",
+        ]) {
             if std::env::var_os(key).is_none() {
                 if let Some(value) = merged.get(key) {
                     // The process is still single threaded, before any Tokio runtime starts.
@@ -681,20 +714,9 @@ pub fn run_sync() -> ExitCode {
             ) {
                 return code;
             }
-            // Read token and immediately scrub from process env so children never inherit it.
-            let token = std::env::var("GWM_GATEWAY_TOKEN")
-                .ok()
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    std::env::var("GEMINI_WEB_GATEWAY_TOKEN")
-                        .ok()
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or_default();
-            unsafe {
-                std::env::remove_var("GWM_GATEWAY_TOKEN");
-                std::env::remove_var("GEMINI_WEB_GATEWAY_TOKEN");
-            }
+            let Some(token) = require_token() else {
+                return ExitCode::from(1);
+            };
 
             let resolved_slots = match resolve_slots_from_env(slots) {
                 Ok(s) => s,
@@ -703,21 +725,16 @@ pub fn run_sync() -> ExitCode {
                     return ExitCode::from(1);
                 }
             };
-            let (final_workers, final_cdp) = if !workers.is_empty() {
-                (workers, None)
-            } else if let Some(u) = cdp_url {
-                (Vec::new(), Some(u))
-            } else {
-                // Keep exact backward compatibility with GWM_STATE_DIR/workers/worker-* discovery;
-                // if none exist and GWM_CDP_URL is set, fall back to native in-process CDP.
-                let env_w = resolve_workers_from_env(Vec::new()).unwrap_or_default();
-                if crate::slots::validate_workers(&env_w).is_ok() {
-                    (env_w, None)
-                } else {
-                    let u = resolve_cdp_url_opt(None).unwrap_or_else(|| DEFAULT_CDP_URL.to_string());
-                    (Vec::new(), Some(u))
+            let final_workers = match select_workers(workers, cdp_url.as_deref(), resolved_slots) {
+                Ok(paths) => paths,
+                Err(err) => {
+                    eprintln!("{}", err.code);
+                    return ExitCode::from(1);
                 }
             };
+            let final_cdp = final_workers.is_empty().then(|| {
+                resolve_cdp_url_opt(cdp_url).unwrap_or_else(|| DEFAULT_CDP_URL.to_string())
+            });
 
             let host = resolve_host_from_env(host);
             let port = match resolve_port_from_env(port) {
@@ -935,15 +952,13 @@ pub fn run_sync() -> ExitCode {
             proxy_url,
             force,
         } => {
-            let sdir = state_dir.unwrap_or_else(default_state_dir);
-            let cdir = config_dir.unwrap_or_else(default_config_dir);
-            match init_workspace(
-                sdir,
-                cdir,
-                slots.unwrap_or(DEFAULT_SLOTS),
-                port.unwrap_or(DEFAULT_GATEWAY_PORT),
-                cdp_url.as_deref().unwrap_or(DEFAULT_CDP_URL),
-                proxy_url.as_deref().unwrap_or(""),
+            match init_workspace_options(
+                state_dir,
+                config_dir.unwrap_or_else(default_config_dir),
+                slots,
+                port,
+                cdp_url.as_deref(),
+                proxy_url.as_deref(),
                 force,
             ) {
                 Ok(summary) => {
@@ -1033,8 +1048,9 @@ pub fn run_sync() -> ExitCode {
             }
         }
         Commands::Down => {
-            println!("{}", serde_json::to_string_pretty(&run_down()).unwrap_or_default());
-            ExitCode::SUCCESS
+            let out = run_down();
+            println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+            if out["status"] == "down" { ExitCode::SUCCESS } else { ExitCode::FAILURE }
         }
         Commands::Status => {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -1069,6 +1085,11 @@ pub fn run_sync() -> ExitCode {
                 .enable_all()
                 .build()
                 .expect("build login runtime");
+            let headless_linux = cfg!(target_os = "linux")
+                && std::env::var_os("DISPLAY").is_none()
+                && std::env::var_os("WAYLAND_DISPLAY").is_none();
+            let tunnel = tunnel || (headless_linux && web_host.is_none());
+            let web_host = web_host.unwrap_or_else(|| "127.0.0.1".into());
             match rt.block_on(run_login(
                 timeout_sec,
                 cdp_url,
@@ -1146,6 +1167,9 @@ pub fn run_sync() -> ExitCode {
                 allow_query_token,
                 stealth_secret,
             } => {
+                let Some(master_secret) = require_token() else {
+                    return ExitCode::from(1);
+                };
                 let backend = match resolve_backend(workers, cdp_url, slots, false) {
                     Ok(b) => b,
                     Err(e) => {
@@ -1153,8 +1177,6 @@ pub fn run_sync() -> ExitCode {
                         return ExitCode::from(1);
                     }
                 };
-                let master_secret = resolve_token_with_fallback(None)
-                    .unwrap_or_else(new_random_master_secret);
                 let max_timeout_sec = match resolve_timeout_from_env(timeout_sec) {
                     Ok(timeout) => timeout,
                     Err(e) => {
@@ -1185,9 +1207,7 @@ pub fn run_sync() -> ExitCode {
                 }
             }
             RemoteMcpCmd::Token { ttl_sec, scope, ip } => {
-                let Some(master) = resolve_token_with_fallback(None) else {
-                    let _ = load_merged_env(None);
-                    eprintln!("{INVALID_REQUEST}");
+                let Some(master) = require_token() else {
                     return ExitCode::from(1);
                 };
                 match mint_scoped_token(&master, ttl_sec, &scope, ip) {

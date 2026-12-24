@@ -14,15 +14,19 @@ case "$RAW_ARCH" in
   *) echo "Unsupported arch: $RAW_ARCH" >&2; exit 1 ;;
 esac
 
-SRC_BIN="${GWM_BIN:-${REPO_ROOT}/target/release/gwm}"
-if [ ! -x "$SRC_BIN" ] && [ -x "${REPO_ROOT}/rust/target/release/gwm" ]; then
-  SRC_BIN="${REPO_ROOT}/rust/target/release/gwm"
+SRC_BIN="${GWM_BIN:-}"
+if [[ -z "$SRC_BIN" ]]; then
+  TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+  cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --target-dir "$TARGET_DIR" --release --bin gwm
+  SRC_BIN="$TARGET_DIR/release/gwm"
+else
+  version=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$REPO_ROOT/rust/Cargo.toml")
+  if [[ -z "$version" || "$("$SRC_BIN" --version)" != "gwm $version" ]]; then
+    echo "GWM_BIN must match the local Rust package version ($version)" >&2
+    exit 1
+  fi
 fi
-if [ ! -x "$SRC_BIN" ]; then
-  echo "[pack-local] Building release Rust gwm binary..."
-  cargo build --manifest-path "${REPO_ROOT}/Cargo.toml" --release --bin gwm
-  SRC_BIN="${REPO_ROOT}/target/release/gwm"
-fi
+[[ -x "$SRC_BIN" ]] || { echo "Missing executable: $SRC_BIN" >&2; exit 1; }
 
 mkdir -p "${PLUGIN_DIR}/bin"
 DST_BIN="${PLUGIN_DIR}/bin/gwm-${OS}-${ARCH}"

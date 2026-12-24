@@ -1,7 +1,7 @@
 # `gemini-web-mcp` (`@arnoldluo/gemini-web-mcp`)
 
-> 直接复用你的 Google Gemini Web 订阅额度，在 Magpie 中获得轻量、多路并发、100% 本地化的 Gemini 4 模型体验。
-> Reuse your Google Gemini Web subscription directly in Magpie — lightweight, multi-tab concurrent, and 100% local.
+> 直接复用你的 Google Gemini Web 订阅额度，在 Magpie 中获得轻量、多路并发、本地浏览器驱动的 Gemini 4 模型体验。
+> Reuse your Google Gemini Web subscription directly in Magpie — lightweight, multi-tab concurrent, using your browser.
 
 [更新日志 / Changelog](./CHANGELOG.md)
 
@@ -43,24 +43,34 @@
 - **免导 Cookie、真浏览器一键登录 / No Cookie Export, Direct Real Chrome Login**
   - 在 Magpie 内直接弹出交互式网页窗口登录真实 Chrome，告别手动抓包与复制 Cookie。
   - 内置登录状态实时监测（`auth.usage()`），支持一键清除/重登及多账号配置（`--authuser`）。
-- **5 路并发、清晰的模型选择 / 5-Tab Concurrency & Model Selection**
-  - 预热标签页池（WarmTabPool）+ 跨进程 `flock` 槽位锁，默认支持 **5 路并发请求**互不干扰。
-  - 精简呈现 3 个清晰模型（`gemini-4-carbon`、`gemini-4-neon`、`gemini-4-hydrogen`）：默认走 **Temporary Chat（临时对话，不污染侧边栏历史）** 并自动跟随客户端思考等级（`reasoning_effort`）；需要保存进 Gemini 任务历史时，显式使用 `-task`（如 `gemini-4-carbon-task`）即可（旧 `-chat*` / `-high` 别名全兼容）。
-  - 需要精确指定模型与思考等级时，在模型列表选择带 **(Saved Chat)** 的 `gemini-4-carbon-regular`、`gemini-4-neon-regular` 或 `gemini-4-hydrogen-regular`，再选择 `low`、`medium` 或 `high`。普通对话保存在 Gemini 网页历史记录中。原有模型 ID 仍默认使用临时对话。
+- **模型选择与并发**
+  - 新安装默认使用 `regular`。三个固定模型会创建保存到 Gemini 历史的普通对话。已有 `chat` 配置继续使用临时对话，网页可能在回答后重置为 Auto。可在控制台更改默认模式，或直接选 `-regular`。
+  - 可选 `low`、`medium`、`high`，不支持 `xhigh`。Carbon 权限以网页为准，收到明确的升级提示后，同一浏览器池 60 秒内直接返回 `GW_MODEL_UPGRADE_REQUIRED`。
+  - Linux 按内存限制同时运行的标签页，默认上限 5。约 4 GiB 的主机最多同时执行两路，其余请求排队。
   - `gemini-auto` 显式使用网页的自动模型选择与自动思考等级，仅适用于临时对话。当网页无法确认指定模型时，可主动选择此选项。
 - **全链路防护与稳定性机制 / Built-in Anti-Ban & Stability Protections**
   - **智能节流与冷却**：随机请求抖动（Jitter）+ HTTP `429` / `/sorry/` 实时识别与指数级退避冷却。
-  - **超长提示词稳定送达**：超过 `24KB` 自动以单文件 `.txt` 附件上传，遇瞬时生成错误自动换干净标签页同模式重试（退避 `8s / 16s / 30s`）。
+  - **长上下文**：超过 24,000 个 UTF-16 单元默认使用单个 `.txt` 附件。上传成功不保证模型读到全文。2026-12-24 在 Gemini 网页直接上传 617,755 字节的英文文本，Neon High 报告只读到约 384 KiB 处。此值是一次实测，不能作为通用上限。
+  - **选模重试**：首次提交前若网页选项与请求不一致，GWM 会在总超时和重试次数内自动换窗口重试。发送后若网页切回 Auto 且无法核实选择，将返回 `GW_SELECTION_MISMATCH`，不会为恢复选模重复发送或把临时请求转存到历史记录。
+  - Magpie 插件在首个数据帧前检查最多 8 KiB。若首帧报告 `GW_SELECTION_MISMATCH` 或 `GW_MODEL_UPGRADE_REQUIRED`，或网关用 HTTP 502 标明上述错误，插件向 Magpie 返回 HTTP 400 并保留错误码，避免上层自动重发。等待期间的心跳会延后转发。已开始输出的流保持原样。
   - **强校验与防泄漏**：抗缩放视口锁定（`1280x900`）、发送前模型/思考等级核验（杜绝静默降级）、实时流接口监控与自动标签页回收。
-  - **隐私留在本地**：所有提示词仅走本地回环 `127.0.0.1:14330`（附带令牌保护网页控制台），绝不经第三方公网中继；本地状态文件权限 `0600`，无需额外 Magpie 权限。
+  - **数据去向**　插件通过本地浏览器把提示词和附件发给 Google Gemini。普通对话会保存在账号历史中。使用远程网关时，请求也会经过该网关。
 
 ---
 
 ## Quick Start / 3 步快速上手
 
 1. 在 Magpie 插件市场安装 `@arnoldluo/gemini-web-mcp`。
-2. 打开 **Providers → gemini-web-mcp → Sign in**，点击 **Interactive Web Login** 在弹出窗口中完成 Google 登录。
+2. 打开 **Providers → gemini-web-mcp → Sign in**，选择 **在 Magpie 网页内登录**。浏览器将打开同一 Magpie Web 地址下的 **GWM 登录** 页面。弹窗被拦截时可从侧边栏打开该页面。登录期间保持原授权页打开，完成后由 Magpie 自动绑定账号。
+   - 插件使用 Magpie 的页面代理，登录进程临时监听回环端口 14332。插件的 `page/` 目录需可写，以便创建和清理权限为 0600 的临时会话文件。服务端可设置 `MAGPIE_WEB_URL` 或插件选项 `web_url` 指定完整的 Magpie Web 地址。
+   - 再次点击会复用当前登录页。无桌面 Linux 上的独立 `gwm login` 默认使用 Cloudflare Quick Tunnel。
 3. 如需固定模型与思考等级，选择相应的 **(Saved Chat)** 模型及 `low`、`medium`、`high`；临时对话可显式选择 `gemini-auto`，如需切换或清理账号，在 **Usage → gemini-web-mcp** 点击 **Clear Google Sign-In**。
+
+**升级提示**　Magpie 新启动的浏览器使用插件数据目录内的 `browser/chrome-profile`。原有 CLI 浏览器目录保持原样。重启浏览器后可能需要在 Magpie 重新登录。清除登录时若无法连接 Chrome 或未收到完整确认，请检查浏览器再重试。
+
+新的插件启动与更新机制会合并并发启动请求，配置变化等待正在执行的请求完成（冲突的新请求返回可重试的 `GW_BUSY`）。支持识别并安全接管具有版本验证能力的旧网关。从早期版本升级时请按界面提示完全退出并重启 Magpie。控制台支持设置请求超时上限、`pace_sec`（2–120 秒）及默认模式，测试时需明确选择模型，使用与推理相同的超时上限，默认 3600 秒。
+
+普通对话的成功 HTTP 响应会返回 `X-GW-Session-Id`，SSE 可通过 `: gwm-session-id /app/<id>` 注释获得已核验的 ID（Gemini SSE 需显式 `X-GW-Session-Receipt: 1`）。后续用基础模型 ID、该请求头和新增消息即可继续对应历史会话。会话身份由客户端显式提供，原生 worker 对同一会话的重叠写入返回 `GW_BUSY`。
 
 ---
 
@@ -71,7 +81,7 @@
 | Dimension / 对比维度 | `@magpie-community/opencode-gemini-web-auth` | `gemini-mcp-bridge` | `@arnoldluo/gemini-web-mcp` |
 | :--- | :--- | :--- | :--- |
 | **登录与驱动** | Cookie / 访客直调 HTTP 端点 | Chrome CDP (`29229`)，Node/JS 驱动 | Chrome CDP (`29329`，不冲突)，原生 Rust `gwm` + 交互式弹窗登录与失效监测 |
-| **并发与模式** | 仅临时对话 | 单标签页，保存在历史记录 | **5 路并发标签页**；默认临时对话（跟随思考等级），可选 `-regular` 普通对话与 `-task` 任务模式；`>24KB` 单文件上传 + 干净标签页重试 |
+| **并发与模式** | 仅临时对话 | 单标签页，保存在历史记录 | 新安装默认普通对话，支持临时对话及任务。Linux 并发受内存限制，长输入整段上传。 |
 | **提示词传输** | 直连 Google HTTP | 可选通过公网 `trycloudflare.com` 转发 | **100% 留在本机 `127.0.0.1:14330`**（不经公网转发提示词） |
 | **本地界面** | 无 | Magpie 侧边栏页面 (`14328`) | 令牌保护本地控制台 `http://127.0.0.1:14330/`（无额外 Magpie 权限） |
 | **支持平台** | 跨平台 | 跨平台 | macOS (`arm64`/`x64`) & Linux (`x64`/`arm64`) |

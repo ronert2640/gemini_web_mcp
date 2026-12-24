@@ -116,9 +116,6 @@
         <button id="webLoginBtn" class="primary" type="button">弹出网页登录</button>
         <button id="switchAccountBtn" type="button" hidden>切换 Google 账号</button>
         <button id="checkAuthBtn" type="button">立即检测登录状态</button>
-        <label class="check" title="无桌面远端服务器勾选此项，通过临时 Cloudflare 隧道生成公网一次性登录链接">
-          <input id="tunnelOpt" type="checkbox"> 远端无桌面模式 (--tunnel)
-        </label>
       </div>
       <div id="authCheckedAt" class="sub" style="margin-top:6px;"></div>
     </div>
@@ -149,8 +146,9 @@
         <label for="cdpUrl">CDP URL</label><input id="cdpUrl" type="text">
         <label for="slots">Slots (1–12)</label><input id="slots" type="number" min="1" max="12">
         <label for="defaultMode">Default Mode</label>
-        <select id="defaultMode"><option value="task">task</option><option value="chat">chat</option></select>
-        <label for="paceSec">Pace (sec)</label><input id="paceSec" type="number" min="0" max="120" step="0.5">
+        <select id="defaultMode"><option value="regular">普通对话（保存历史）</option><option value="chat">临时对话（可能重置为 Auto）</option><option value="task">任务（保存历史）</option></select>
+        <label for="paceSec">Pace (sec)</label><input id="paceSec" type="number" min="2" max="120" step="0.5">
+        <label for="timeoutSec">Request timeout cap (sec)</label><input id="timeoutSec" type="number" min="1" max="7200">
         <label for="toolBridge">Tool Bridge</label><input id="toolBridge" type="checkbox">
       </div>
       <div class="row">
@@ -160,9 +158,12 @@
     </div>
 
     <div class="card">
-      <h2>Quick Prompt Test</h2>
+      <h2>Prompt Test</h2>
       <div class="row" style="margin-top:0; margin-bottom:8px;">
         <select id="testModel"></select>
+        <select id="testEffort" aria-label="Thinking level" disabled>
+          <option value="">Model default</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option>
+        </select>
         <button id="runTestBtn" class="primary" type="button">Send Test</button>
       </div>
       <textarea id="testPrompt">Reply with exactly: OK</textarea>
@@ -242,6 +243,15 @@
         loginBtn.className = "primary";
         loginBtn.textContent = "重新打开登录弹窗";
         switchBtn.hidden = true;
+      } else if (auth.status === "web_blocked" || auth.status === "web_limited") {
+        const blocked = auth.status === "web_blocked";
+        badge.className = "badge warn";
+        badge.textContent = blocked ? "Gemini 网页拒绝访问" : "Gemini 网页限流";
+        alertBox.className = "alert warn";
+        alertText.textContent = blocked ? "Gemini 网页返回 HTTP 403，请检查当前浏览器网络及账号访问权限。" : "Gemini 网页触发限流，请等待冷却结束后重试。";
+        alertBox.hidden = false;
+        loginBtn.hidden = true;
+        switchBtn.hidden = true;
       } else if (auth.status === "unauthenticated" || auth.status === "browser_offline") {
         badge.className = "badge warn";
         badge.textContent = auth.status === "browser_offline" ? "Chrome 未启动" : "尚未登录";
@@ -288,14 +298,11 @@
       const loginBtn = document.getElementById("webLoginBtn");
       const switchBtn = document.getElementById("switchAccountBtn");
       const reason = document.getElementById("authReason");
-      const tunnel = document.getElementById("tunnelOpt").checked;
       loginBtn.disabled = true;
       switchBtn.disabled = true;
-      reason.textContent = tunnel
-        ? "正在拉起专用 Chrome 与一次性临时隧道，请稍候…"
-        : "正在拉起网页登录窗口，请稍候…";
+      reason.textContent = "正在拉起网页登录窗口，请稍候…";
       try {
-        const reqBody = { force: Boolean(force), tunnel, timeoutSec: 900 };
+        const reqBody = { force: Boolean(force), timeoutSec: 900 };
         if (location.hostname && !["127.0.0.1", "localhost", "::1", "[::1]"].includes(location.hostname)) {
           reqBody.webHost = location.hostname;
         }
@@ -358,6 +365,7 @@
       if (document.activeElement?.id !== "slots") document.getElementById("slots").value = data.settings.slots;
       if (document.activeElement?.id !== "defaultMode") document.getElementById("defaultMode").value = data.settings.defaultMode;
       if (document.activeElement?.id !== "paceSec") document.getElementById("paceSec").value = data.settings.paceSec;
+      if (document.activeElement?.id !== "timeoutSec") document.getElementById("timeoutSec").value = data.settings.timeoutSec;
       document.getElementById("toolBridge").checked = Boolean(data.settings.toolBridge);
 
       const sel = document.getElementById("testModel");
@@ -365,11 +373,21 @@
         for (const m of data.models || []) {
           const opt = document.createElement("option");
           opt.value = m.id;
-          opt.textContent = m.id;
+          opt.textContent = m.name || m.id;
           sel.appendChild(opt);
         }
+        sel.insertBefore(new Option("请选择模型（固定档位建议选 Saved Chat，会保存历史）", "", true, true), sel.firstChild);
+        updateTestEffort();
       }
     }
+
+    function updateTestEffort() {
+      const effort = document.getElementById("testEffort");
+      const selected = document.getElementById("testModel").value;
+      effort.disabled = !selected || selected === "gemini-auto";
+      if (effort.disabled) effort.value = "";
+    }
+    document.getElementById("testModel").onchange = updateTestEffort;
 
     document.getElementById("refreshBtn").onclick = loadStatus;
     document.getElementById("webLoginBtn").onclick = () => triggerWebLogin(false);
@@ -402,6 +420,7 @@
           slots: Number(document.getElementById("slots").value),
           defaultMode: document.getElementById("defaultMode").value,
           paceSec: Number(document.getElementById("paceSec").value),
+          timeoutSec: Number(document.getElementById("timeoutSec").value),
           toolBridge: document.getElementById("toolBridge").checked,
         }),
       });
@@ -409,18 +428,28 @@
       await loadStatus();
     };
     document.getElementById("runTestBtn").onclick = async () => {
+      const btn = document.getElementById("runTestBtn");
+      if (btn.disabled) return;
+      btn.disabled = true;
       const outEl = document.getElementById("testOut");
       outEl.hidden = false;
       outEl.textContent = "Running…";
-      const out = await uiFetch("/api/ui/test", {
-        method: "POST",
-        body: JSON.stringify({
-          model: document.getElementById("testModel").value,
-          prompt: document.getElementById("testPrompt").value,
-        }),
-      });
-      outEl.textContent = JSON.stringify(out, null, 2);
-      await loadStatus();
+      try {
+        const out = await uiFetch("/api/ui/test", {
+          method: "POST",
+          body: JSON.stringify({
+            model: document.getElementById("testModel").value,
+            effort: document.getElementById("testEffort").value || undefined,
+            prompt: document.getElementById("testPrompt").value,
+          }),
+        });
+        outEl.textContent = JSON.stringify(out, null, 2);
+        await loadStatus();
+      } catch (err) {
+        outEl.textContent = err.message;
+      } finally {
+        btn.disabled = false;
+      }
     };
 
     loadStatus().then(() => {

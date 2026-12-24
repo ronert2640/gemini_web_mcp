@@ -34,7 +34,7 @@ use crate::protocol::{
     FRESH_CHAT_REQUIRED, INTERNAL_ERROR, INVALID_REQUEST, MAX_TIMEOUT, NOT_AUTHENTICATED,
     PROMPT_MISMATCH, RESPONSE_BYTES, RESPONSE_INCOMPLETE, SELECTION_MISMATCH,
     SELECTION_UNAVAILABLE, TASK_INCOMPLETE, TASK_UNAVAILABLE, TEMPORARY_UNAVAILABLE, TIMEOUT,
-    UNSAFE_PAGE, UNSAFE_UI, WEB_GENERATION, WEB_IDLE, WEB_LIMIT,
+    UNSAFE_PAGE, UNSAFE_UI, WEB_BLOCKED, WEB_GENERATION, WEB_IDLE, WEB_LIMIT,
 };
 use crate::selectors::{build_page_expression, load_selectors};
 
@@ -590,11 +590,19 @@ pub struct NetworkSignals {
     pub saw_rate_limit: bool,
     pub saw_sorry: bool,
     pub saw_auth_redirect: bool,
+    main_frame_id: Option<String>,
+    denied_document_frames: HashSet<String>,
     pub inflight_requests: usize,
     pub active_stream_req_id: Option<String>,
     pub stream_rpc: Option<&'static str>,
     pub stream_bytes_received: u64,
     pub stream_failed: bool,
+}
+
+impl NetworkSignals {
+    fn web_blocked(&self) -> bool {
+        self.main_frame_id.as_ref().is_some_and(|id| self.denied_document_frames.contains(id))
+    }
 }
 
 /// Multiplexed async CDP JSON-RPC session over a loopback WebSocket.
@@ -739,6 +747,16 @@ impl CdpSession {
                                 .and_then(|p| p.get("requestId"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
+                            if status == 403 && rtype == "Document" && url.starts_with("https://gemini.google.com/") {
+                                if let Some(frame) = params.and_then(|p| p.get("frameId")).and_then(Value::as_str) {
+                                    let mut net = network_r.lock().await;
+                                    if net.denied_document_frames.len() < 64 || net.main_frame_id.as_deref() == Some(frame) {
+                                        // The navigate RPC may arrive after the response event. Only
+                                        // its confirmed main frame can classify the tab as blocked.
+                                        net.denied_document_frames.insert(frame.to_owned());
+                                    }
+                                }
+                            }
                             if is_rate_limit_response(rtype, status, url) {
                                 let is_sorry = url.starts_with("https://www.google.com/sorry/");
                                 let mut fire = false;
@@ -966,6 +984,7 @@ pub struct ManagedTab {
     pub close_timeout: Duration,
     pub app_path: String,
     pub session_path: Option<String>,
+    session_lock: Option<crate::slots::FlockFdGuard>,
     closed: bool,
     last_error_class: std::sync::Mutex<Option<String>>,
 }
@@ -979,8 +998,10 @@ impl Drop for ManagedTab {
             let ep = self.ep.clone();
             let tid = self.target_id.clone();
             let close_to = self.close_timeout;
+            let session_lock = self.session_lock.take();
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
+                    let _session_lock = session_lock;
                     let _ = close_target(&ep, &tid, close_to).await;
                 });
             }
@@ -1126,6 +1147,8 @@ impl ManagedTab {
             pending.close().await?;
             return Err(GwError::bad_gateway(BROWSER_UNAVAILABLE));
         }
+        session.network.lock().await.main_frame_id = nav.as_ref().ok()
+            .and_then(|v| v.get("frameId")).and_then(Value::as_str).map(str::to_owned);
 
         pending.armed = false;
         Ok(Self {
@@ -1137,6 +1160,7 @@ impl ManagedTab {
             close_timeout: Duration::from_millis(opts.close_timeout_ms),
             app_path: app_path_from_gemini_url(&opts.gemini_url),
             session_path: None,
+            session_lock: None,
             closed: false,
             last_error_class: std::sync::Mutex::new(None),
         })
@@ -1337,6 +1361,9 @@ async fn wait_tab_ready(
             if net.saw_rate_limit {
                 return Err(GwError::bad_gateway(WEB_LIMIT));
             }
+            if net.web_blocked() {
+                return Err(GwError::bad_gateway(WEB_BLOCKED));
+            }
         }
         let rem = startup_deadline
             .saturating_duration_since(Instant::now())
@@ -1492,7 +1519,7 @@ impl WarmTabPool {
         drop(map);
         let stale_net = {
             let net = tab.session.network.lock().await;
-            net.saw_auth_redirect || net.saw_rate_limit
+            net.saw_auth_redirect || net.saw_rate_limit || net.web_blocked()
         };
         if created.elapsed() > self.inner.max_age || stale_net {
             let _ = tab.close_verified().await;
@@ -1761,6 +1788,12 @@ async fn select_model_and_effort(
     if model != req.model || effort != req.effort {
         return Err(GwError::bad_gateway(SELECTION_MISMATCH));
     }
+    if !may_change && req.mode.as_deref() == Some("regular") {
+        tokio::time::sleep(Duration::from_millis(pause_ms)).await;
+        if read_checked(tab, "efforts", &req.effort, pause_ms).await? != effort {
+            return Err(GwError::bad_gateway(SELECTION_MISMATCH));
+        }
+    }
     // New menus display either the model radios or the effort radios, never both.
     // Reopen the parent menu in that layout so we still verify the model after effort selection.
     let menu = tab.call("menu", json!({}), Duration::from_secs(5)).await?;
@@ -1786,7 +1819,7 @@ async fn select_before_first_send(
 ) -> Result<(String, String), GwError> {
     match select_model_and_effort(tab, req, pause_ms, true).await {
         Ok(v) => Ok(v),
-        Err(e) if e.code == SELECTION_UNAVAILABLE => {
+        Err(e) if matches!(e.code, SELECTION_UNAVAILABLE | SELECTION_MISMATCH) => {
             let _ = tab.escape().await;
             let _ = tab
                 .call("close-overlay", json!({}), Duration::from_secs(2))
@@ -2136,6 +2169,8 @@ async fn terminal_network_error(tab: &ManagedTab) -> Option<GwError> {
         Some(GwError::bad_gateway(WEB_LIMIT))
     } else if net.saw_auth_redirect {
         Some(GwError::bad_gateway(NOT_AUTHENTICATED))
+    } else if net.web_blocked() {
+        Some(GwError::bad_gateway(WEB_BLOCKED))
     } else {
         None
     }
@@ -2150,6 +2185,26 @@ async fn cleanup_failed_start(tab: &mut ManagedTab, error: GwError) -> GwError {
         Ok(()) => error,
         Err(cleanup_error) => cleanup_error,
     }
+}
+
+/// Check both radio groups without changing them, then sample the turn under the same UI lock.
+async fn verified_regular_state(
+    tab: &ManagedTab,
+    opts: &CdpRunOptions,
+    req: &WorkerRequest,
+    args: Value,
+    timeout: Duration,
+) -> Result<Value, GwError> {
+    let _ui_guard = match opts.ui_op_lock {
+        Some(ref m) => Some(m.lock().await),
+        None => None,
+    };
+    tab.bring_to_front().await;
+    let verified = select_model_and_effort(tab, req, opts.pause_ms, false).await?;
+    if verified.0 != req.model || verified.1 != req.effort {
+        return Err(GwError::bad_gateway(SELECTION_MISMATCH));
+    }
+    tab.call("state", args, timeout).await
 }
 
 /// Reopen a previously verified, exact thread and read its saved turn without sending again.
@@ -2193,17 +2248,6 @@ async fn reopen_regular_turn(
         if initialized.get("confirmed").and_then(Value::as_bool) != Some(true) {
             return Err(GwError::bad_gateway(UNSAFE_PAGE));
         }
-        {
-            let _ui_guard = match opts.ui_op_lock {
-                Some(ref m) => Some(m.lock().await),
-                None => None,
-            };
-            tab.bring_to_front().await;
-            let verified = select_model_and_effort(tab, req, opts.pause_ms, false).await?;
-            if verified.0 != req.model || verified.1 != req.effort {
-                return Err(GwError::bad_gateway(SELECTION_MISMATCH));
-            }
-        }
         let include_thoughts = req.include_thoughts.unwrap_or(false);
         let args = json!({"turn": parts.len() - 1, "model": &req.model, "effort": &req.effort,
                          "streaming": false, "includeThoughts": include_thoughts, "needQuerySnapshot": true});
@@ -2212,7 +2256,11 @@ async fn reopen_regular_turn(
             if let Some(error) = terminal_network_error(tab).await {
                 return Err(error);
             }
-            let current = tab.call("state", args.clone(), poll_timeout).await?;
+            let current = if previous.is_some() {
+                verified_regular_state(tab, opts, req, args.clone(), poll_timeout).await?
+            } else {
+                tab.call("state", args.clone(), poll_timeout).await?
+            };
             if current.get("path").and_then(Value::as_str) != Some(thread)
                 || current.get("thread").and_then(Value::as_str) != Some(thread)
                 || current.get("queryMatches").and_then(Value::as_bool) != Some(true)
@@ -2356,8 +2404,10 @@ async fn run_cdp_attempt_until(
             }
         }
     } else {
+        let session_lock = crate::slots::lock_session(raw_session_path.as_deref().ok_or_else(GwError::bad_request)?)?;
         let mut t = ManagedTab::open(opts, &navigate_url, startup_deadline).await?;
         t.session_path = session_path.clone();
+        t.session_lock = Some(session_lock);
         if let Err(e) =
             wait_tab_ready(&t, session_path.as_deref(), false, startup_deadline, opts.pause_ms).await
         {
@@ -2711,15 +2761,22 @@ async fn run_cdp_attempt_until(
                             net.stream_bytes_received = 0;
                             net.stream_failed = false;
                         }
+                        if let Some(error) = terminal_network_error(&tab).await {
+                            return Err(error);
+                        }
                         let rem_send = send_deadline.saturating_duration_since(Instant::now());
                         if rem_send.is_zero() {
                             return Err(if Instant::now() >= overall_deadline { GwError::timeout() } else { GwError::bad_gateway(send_err) });
                         }
                         // Even a lost reply to send may mean the website accepted the prompt.
                         *submit_attempted = true;
-                        let sv = tab
-                            .call("send", expected.clone(), eval_timeout.min(rem_send))
-                            .await?;
+                        let reply = tab.call("send", expected.clone(), eval_timeout.min(rem_send)).await;
+                        // page.js rejects an invalid picker before clicking. A transport error
+                        // gives no such guarantee, and earlier chunks must never be forgotten.
+                        if turn == 0 && reply.as_ref().is_err_and(|e| e.code == SELECTION_MISMATCH) {
+                            *submit_attempted = false;
+                        }
+                        let sv = reply?;
                         if sv.get("submitted").and_then(Value::as_bool) == Some(true) {
                             break;
                         }
@@ -2739,7 +2796,7 @@ async fn run_cdp_attempt_until(
                 };
 
                 let is_final_part = part.acknowledgement.is_none();
-                let streaming_this_turn = is_final_part && stream_tx.is_some();
+                let streaming_this_turn = !is_regular && is_final_part && stream_tx.is_some();
                 let base_responses = turn;
 
                 let mut last_body: Option<String> = None;
@@ -2787,6 +2844,7 @@ async fn run_cdp_attempt_until(
                         let (
                             saw_auth_redirect,
                             saw_rate_limit,
+                            web_blocked,
                             stream_bytes,
                             stream_failed,
                             stream_rpc,
@@ -2795,6 +2853,7 @@ async fn run_cdp_attempt_until(
                             (
                                 net.saw_auth_redirect,
                                 net.saw_rate_limit,
+                                net.web_blocked(),
                                 net.stream_bytes_received,
                                 net.stream_failed,
                                 net.stream_rpc,
@@ -2810,6 +2869,9 @@ async fn run_cdp_attempt_until(
                         }
                         if saw_rate_limit {
                             return Err(GwError::bad_gateway(WEB_LIMIT));
+                        }
+                        if web_blocked {
+                            return Err(GwError::bad_gateway(WEB_BLOCKED));
                         }
                         if stream_failed {
                             if stream_failed_at.is_none() {
@@ -2967,7 +3029,7 @@ async fn run_cdp_attempt_until(
                             }
                         }
                         if state.get("readbackNeeded").and_then(Value::as_bool) == Some(true) {
-                            if !is_regular || turn != 0 || !regular_thread_visible || !regular_picker_drift || !selection_pending || !query_verified || st_gen
+                            if !is_regular || !regular_thread_visible || !regular_picker_drift || !selection_pending || !query_verified || st_gen
                                 || state.get("hydratingPicker").and_then(Value::as_bool) != Some(true)
                                 || st_responses != turn + 1 || st_complete || !st_body.is_empty() || !st_thoughts.is_empty() {
                                 return Err(GwError::bad_gateway(UNSAFE_PAGE));
@@ -3270,19 +3332,12 @@ async fn run_cdp_attempt_until(
                         empty_complete_since = None;
                         observed_complete = Some((st_body.to_owned(), st_thoughts.to_owned()));
                         if last_body.as_deref() == Some(st_body) {
-                            if is_regular && regular_picker_drift {
-                                // The initial preference reappeared during the first thread render.
-                                // Verify both menu radio groups without changing the selection, then
-                                // re-read the same completed turn before returning any text.
-                                let _ui_guard = match opts.ui_op_lock {
-                                    Some(ref m) => Some(m.lock().await),
-                                    None => None,
-                                };
-                                let verified = select_model_and_effort(&tab, req, opts.pause_ms, false).await?;
-                                if verified != (sel_model.clone(), sel_effort.clone()) {
-                                    return Err(GwError::bad_gateway(SELECTION_MISMATCH));
+                            if is_regular {
+                                state_args["needQuerySnapshot"] = json!(true);
+                                let confirmed = verified_regular_state(&tab, opts, req, state_args, poll_eval_base).await?;
+                                if regular_snapshot.as_ref().is_some_and(|(_, texts)| confirmed.get("queryTexts") != Some(texts)) {
+                                    return Err(GwError::bad_gateway(PROMPT_MISMATCH));
                                 }
-                                let confirmed = tab.call("state", state_args.clone(), poll_eval_base).await?;
                                 if confirmed.get("path") != state.get("path")
                                     || confirmed.get("thread") != state.get("thread")
                                     || confirmed.get("queries") != state.get("queries")
@@ -3418,7 +3473,7 @@ async fn run_cdp_attempt_until(
         }
     };
 
-    if is_regular && body_res.as_ref().is_err_and(|e| regular_recovery_error(e.code) || (!*submit_attempted && is_retryable_tag(e.code))) {
+    if is_regular && body_res.as_ref().is_err_and(|e| regular_recovery_error(e.code) || (!*submit_attempted && (is_retryable_tag(e.code) || e.code == SELECTION_MISMATCH))) {
         if let Some(error) = terminal_network_error(&tab).await {
             body_res = Err(error);
         }
@@ -3669,7 +3724,10 @@ pub(crate) async fn execute_cdp_request_with_budget(
                 }
                 Err(err) => {
                     let safe_regular_restart = is_regular && !submit_attempted;
-                    let retryable = is_retryable_tag(err.code) || (safe_regular_restart && err.code == TIMEOUT);
+                    // A stale picker is safe to retry only before the first send, even for temporary chats.
+                    let retryable = is_retryable_tag(err.code)
+                        || (!submit_attempted && err.code == SELECTION_MISMATCH)
+                        || (safe_regular_restart && err.code == TIMEOUT);
                     if (no_replay && !safe_regular_restart) || emitted_any || !retryable || attempt >= max_retries {
                         return Err(err);
                     }
@@ -3727,6 +3785,9 @@ pub async fn probe_account_capabilities(
         let mut settled_after_complete = 0usize;
         let mut vp_fixed = false;
         for _ in 0..30 {
+            if let Some(error) = terminal_network_error(&tab).await {
+                return Err(error);
+            }
             if let Ok(v) = tab.call("probe-ui", json!({}), Duration::from_secs(4)).await {
                 if !vp_fixed {
                     if let Some((w, _h, dpr, _mobile)) = viewport_needs_fix(&v) {
@@ -3761,6 +3822,9 @@ pub async fn probe_account_capabilities(
                 }
             }
             tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        if let Some(error) = terminal_network_error(&tab).await {
+            return Err(error);
         }
         let mut available_models = Vec::new();
         if last.get("hasModeButton").and_then(Value::as_bool) == Some(true)

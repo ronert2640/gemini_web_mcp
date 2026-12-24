@@ -44,17 +44,24 @@ function fixture(buttonText, ariaLabel, labels = []) {
   const scope = document[Symbol.for('gw-mcp-fixture')];
   return {
     call, rows, scope,
+    setDraft(text) {
+      Object.assign(editor, domNode('div', {}, [text]), { classList: { contains: () => false } });
+      const send = element('Send');
+      selectors.set(manifest.selectors.sendButton, [send]);
+      return send;
+    },
     setModeButtonCount(count) {
       selectors.set(manifest.selectors.modeButton, Array.from({ length: count }, () => button));
     },
-    setResponse(response, { temporary = true } = {}) {
-      const queryText = domNode('div', {}, ['fixture prompt']);
+    setResponse(response, { temporary = true, prompt = 'fixture prompt' } = {}) {
+      const queryText = domNode('div', {}, [prompt]);
       const query = { querySelectorAll: (selector) => selector === manifest.selectors.queryText ? [queryText] : [] };
       selectors.set(manifest.selectors.userQuery, [query]);
       selectors.set(manifest.selectors.modelResponse, [response]);
       selectors.set(manifest.selectors.tempHeader, temporary ? [element('临时对话')] : []);
       if (temporary) scope.temporary = true;
-      scope.sent.push('fixture prompt');
+      scope.sent.push(prompt);
+      return queryText;
     },
     setOrdinaryChat() {
       selectors.set(manifest.selectors.tempEnable, [element('开启临时对话')]);
@@ -67,6 +74,9 @@ function fixture(buttonText, ariaLabel, labels = []) {
     },
     setGenerating(generating) {
       selectors.set(manifest.selectors.stopButton, generating ? [element('停止生成')] : []);
+    },
+    setOverlay(text) {
+      selectors.set('.cdk-overlay-pane', [element(text)]);
     },
     setBanner(text) {
       selectors.set(manifest.selectors.banners, [element(text)]);
@@ -470,4 +480,131 @@ test('read-only recovery may wait for a saved thread only at the configured acco
   assert.deepEqual(call('ready', args), { error: 'unsafe_page' });
   setPath('/u/1/app');
   assert.deepEqual(call('ready', { ...args, recoveryReadback: false }), { error: 'unsafe_page' });
+});
+
+test('Angular picker wraps effort on a new line while its accessible label uses a space', () => {
+  for (const [name, id] of [['氦', 'hydrogen'], ['Neon', 'neon'], ['Carbon', 'carbon']]) {
+    for (const [suffix, effort] of [['低', 'low'], ['中', 'medium'], ['高', 'high']]) {
+      const { call, setButton } = fixture(`${name}\n${suffix}`, `打开模式选择器，当前模式为“${name} ${suffix}”`);
+      const args = { model: 'gemini-4-' + id, effort };
+      assert.equal(call('verify-selection', args).ok, true);
+      setButton(`${name}\n${suffix}`, `打开模式选择器，当前模式为“${name} ${suffix === '低' ? '高' : '低'}”`);
+      assert.equal(call('verify-selection', args).ok, false);
+    }
+  }
+});
+
+test('a model upgrade dialog stops selection before a prompt is sent', () => {
+  const { call, setOverlay } = fixture('Neon', '打开模式选择器，当前模式为“Neon”');
+  setOverlay('解锁Carbon\nJP¥14,500/月\n升级\n以后再说');
+  assert.equal(call('menu').error, 'model_upgrade_required');
+  assert.equal(call('open-menu').error, 'model_upgrade_required');
+  setOverlay('代码和复杂工作\nCarbon');
+  assert.deepEqual(call('menu').models, []);
+});
+
+test('a wrapped accessible label cannot hide conflicting model or effort', () => {
+  for (const prefix of ['已选模型：', 'Selected model: ']) {
+    for (const label of ['Neon\n低', 'Carbon\n低', 'Carbon\n高']) {
+      const { call } = fixture('Carbon\n高', prefix + label);
+      assert.equal(call('verify-selection', { model: 'gemini-4-carbon', effort: 'high' }).ok, label === 'Carbon\n高');
+    }
+  }
+});
+
+test('late Helium High after a long Neon High turn stays private until verified', () => {
+  const prompt = 'long prompt '.repeat(5000) + 'end';
+  for (const aria of ['Selected model: Helium High', '打开模式选择器，当前模式为“氦 高”']) {
+    const f = fixture('Neon High', 'Selected model: Neon High');
+    f.setOrdinaryChat();
+    assert.equal(f.call('regular').active, true);
+    f.setResponse(reactResponse(), { temporary: false, prompt });
+    f.setPath('/app/test_thread_1234');
+    const args = { model: 'gemini-4-neon', effort: 'high', turn: 0, streaming: true };
+    f.setGenerating(true);
+    assert.equal(f.call('state', args).queryMatches, true);
+    f.scope.regularThreadObservedAt = Date.now() - 90000;
+    f.setGenerating(false);
+    f.setButton(aria.startsWith('Selected') ? 'Helium High' : '氦\n高', aria);
+    const pending = f.call('state', args);
+    assert.equal(pending.readbackNeeded, true);
+    assert.equal(pending.complete, false);
+    assert.equal(pending.body, '');
+    assert.equal(pending.thoughts, '');
+    assert.deepEqual(pending.candidateQueries, [prompt]);
+    f.setButton('Neon High', 'Selected model: Neon High');
+    const restored = f.call('state', args);
+    assert.equal(restored.regularPickerDrift, true);
+    assert.equal(restored.complete, true);
+    f.setButton('Auto', 'Selected model: Auto');
+    assert.equal(f.call('state', args).error, 'selection_mismatch');
+  }
+});
+
+test('regular completion preserves exact observed query identity across a picker repaint', () => {
+  const f = fixture('Neon High', 'Selected model: Neon High');
+  f.setOrdinaryChat();
+  assert.equal(f.call('regular').active, true);
+  const query = f.setResponse(reactResponse(), { temporary: false });
+  f.setPath('/app/test_thread_1234');
+  const args = { model: 'gemini-4-neon', effort: 'high', turn: 0, needQuerySnapshot: true };
+  f.setModeButtonCount(0);
+  assert.equal(f.call('state', args).selectionPending, true);
+  f.setModeButtonCount(1);
+  query.childNodes[0].nodeValue += ' ';
+  assert.equal(f.call('state', args).error, 'prompt_mismatch');
+});
+
+test('submitted ordinary turns cannot mutate radios or stream unverified text', () => {
+  const f = fixture('Neon High', 'Selected model: Neon High', [['Helium', false], ['Low', false]]);
+  f.setOrdinaryChat();
+  assert.equal(f.call('regular').active, true);
+  f.setResponse(reactResponse(), { temporary: false });
+  f.setPath('/app/test_thread_1234');
+  f.setGenerating(true);
+  const args = { model: 'gemini-4-neon', effort: 'high', turn: 0, streaming: true };
+  assert.equal(f.call('state', args).body, '');
+  for (const [op, value] of [['model', 'gemini-4-hydrogen'], ['effort', 'low']]) {
+    assert.equal(f.call(op, { value }).clicked, false);
+  }
+  assert.ok(f.rows.every(row => !row.clicked));
+});
+
+test('a rejected pre-click selection leaves exactly one safe ordinary submission', () => {
+  const f = fixture('Neon High', 'Selected model: Neon High');
+  f.setOrdinaryChat();
+  assert.equal(f.call('regular').active, true);
+  const send = f.setDraft('fixture prompt');
+  const args = { model: 'gemini-4-neon', effort: 'high', turn: 0, text: 'fixture prompt' };
+  f.setButton('Helium High', 'Selected model: Helium High');
+  assert.equal(f.call('send', args).error, 'selection_mismatch');
+  assert.equal(send.clicked, undefined);
+  assert.equal(f.scope.sent.length, 0);
+  f.setButton('Neon High', 'Selected model: Neon High');
+  assert.equal(f.call('send', args).submitted, true);
+  assert.equal(send.clicked, true);
+  assert.equal(f.call('send', args).error, 'unsafe_page');
+  assert.equal(f.scope.sent.length, 1);
+});
+
+test('a saved turn with the same query still rejects a wrong picker or Auto', () => {
+  const path = '/app/test_thread_1234';
+  const args = { model: 'gemini-4-neon', effort: 'high', turn: 0, sessionPath: path };
+  for (const label of ['Helium High', 'Neon Low', 'Auto']) {
+    const f = fixture('Neon High', 'Selected model: Neon High');
+    f.setOrdinaryChat();
+    assert.equal(f.call('regular').active, true);
+    f.setResponse(reactResponse(), { temporary: false });
+    f.setPath(path);
+    f.setButton('Helium High', 'Selected model: Helium High');
+    const candidate = f.call('state', args);
+    assert.equal(candidate.readbackNeeded, true);
+    assert.equal(candidate.body, '');
+    f.setButton(label, 'Selected model: ' + label);
+    assert.equal(f.call('ready', args).ready, true);
+    assert.equal(f.call('regular-readback', {
+      sessionPath: path, prompts: ['fixture prompt'], queryTexts: candidate.candidateQueries,
+    }).confirmed, true);
+    assert.equal(f.call('state', args).error, 'selection_mismatch');
+  }
 });

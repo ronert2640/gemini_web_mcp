@@ -17,7 +17,7 @@ pub struct RouteDecision {
 ///   unless `GWM_DEFAULT_MODE=task` is set (which defaults bare models to `mode="task", effort="default"`)
 ///   or an explicit `mode` / `effort` is requested.
 /// - Explicit `effort="default"` with `mode=None` selects `mode="task"`; explicit `low`/`medium`/`high`
-///   with `mode=None` selects `mode="chat"`.
+///   with `mode=None` selects chat, or saved chat if GWM_DEFAULT_MODE=regular.
 /// - Explicit suffixes:
 ///   - `-regular` -> `mode="regular"`, with manual or per-model default effort.
 ///   - `-task` -> `mode="task", effort="default"`
@@ -131,23 +131,13 @@ pub fn route_model(
         return Err(GwError::bad_request());
     }
 
-    let final_mode = match mode {
-        Some(m) => m,
-        None => match effort {
-            Some("default") => "task",
-            Some(_) => "chat",
-            None => {
-                if std::env::var("GWM_DEFAULT_MODE")
-                    .ok()
-                    .as_deref()
-                    .map(|s| s.trim().eq_ignore_ascii_case("task"))
-                    .unwrap_or(false)
-                {
-                    "task"
-                } else {
-                    "chat"
-                }
-            }
+    let final_mode = match (mode, effort) {
+        (Some(explicit), _) => explicit,
+        (None, Some("default")) => "task",
+        (None, _) => match std::env::var("GWM_DEFAULT_MODE").unwrap_or_default().trim() {
+            value if value.eq_ignore_ascii_case("regular") => "regular",
+            value if effort.is_none() && value.eq_ignore_ascii_case("task") => "task",
+            _ => "chat",
         },
     };
 

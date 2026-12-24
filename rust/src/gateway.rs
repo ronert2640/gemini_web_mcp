@@ -119,6 +119,8 @@ impl GatewayState {
         } else {
             return Err(GwError::bad_request());
         };
+        // Bound HTTP admission before buffering bodies. LocalCdpPool queues for actual
+        // browser slots inside the worker deadline, including explicit MCP timeouts.
         let cap = backend.worker_count().max(8);
         let (shutdown_tx, _) = watch::channel(false);
         Ok(Arc::new(Self {
@@ -175,8 +177,10 @@ pub async fn serve(cfg: GatewayConfig) -> Result<(), GwError> {
     // Validate backend configuration before binding the socket.
     if !cfg.workers.is_empty() {
         let _ = crate::slots::validate_workers(&cfg.workers)?;
+        eprintln!("backend=ExternalWorkers");
     } else if let Some(ref url) = cfg.cdp_url {
         let _ = crate::config::parse_cdp_url(url)?;
+        eprintln!("backend=LocalCdp");
     } else {
         return Err(GwError::bad_request());
     }
@@ -765,6 +769,20 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Res
         Ok(v) => v,
         Err(e) => return error_response(&e),
     };
+    let header_session_id = match parse_header_single_trimmed(&req, "x-gw-session-id") {
+        Ok(None) => None,
+        Ok(Some(s)) if matches!(endpoint, ParsedEndpoint::Inference { .. }) => {
+            match crate::cdp::normalize_session_path(s) {
+                Ok(sid) => Some(sid),
+                Err(e) => return error_response(&e),
+            }
+        }
+        _ => return error_response(&GwError::bad_request()),
+    };
+    let session_receipt = match parse_header_opt_bool(&req, "x-gw-session-receipt") {
+        Ok(v) => v,
+        Err(e) => return error_response(&e),
+    };
 
     // MCP protocol headers checked before body read.
     if matches!(endpoint, ParsedEndpoint::Mcp) {
@@ -782,7 +800,6 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Res
         }
     }
 
-    // Concurrency admission semaphore (non-blocking -> 429 GW_LIMIT when saturated).
     let permit = match state.capacity.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => return error_response(&GwError::rate_limited(LIMIT)),
@@ -816,6 +833,8 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Res
                 overrides,
                 include_thoughts,
                 verified_stream_opt,
+                header_session_id,
+                session_receipt.unwrap_or(route != WireRoute::Gemini),
                 permit,
             )
             .await
@@ -1334,6 +1353,8 @@ async fn handle_inference(
     overrides: RequestOverrides,
     header_include_thoughts: bool,
     verified_stream_opt: Option<bool>,
+    header_session_id: Option<String>,
+    include_session_receipt: bool,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Response<RespBody> {
     let mut obj = match body {
@@ -1348,10 +1369,12 @@ async fn handle_inference(
     };
     let raw_sid = obj.remove("session_id");
     let raw_cid = obj.remove("conversation_id");
-    if raw_sid.is_some() && raw_cid.is_some() {
+    let session_sources = usize::from(raw_sid.is_some())
+        + usize::from(raw_cid.is_some()) + usize::from(header_session_id.is_some());
+    if session_sources > 1 {
         return error_response(&GwError::bad_request());
     }
-    let session_id: Option<String> = match raw_sid.or(raw_cid) {
+    let session_id: Option<String> = match raw_sid.or(raw_cid).or(header_session_id.map(Value::String)) {
         None => None,
         Some(Value::String(s)) if !s.trim().is_empty() => Some(s),
         Some(_) => return error_response(&GwError::bad_request()),
@@ -1565,6 +1588,7 @@ async fn handle_inference(
             expect_json,
             parse_tools_output,
             use_live_stream,
+            include_session_receipt,
             permit,
         );
     }
@@ -1594,9 +1618,20 @@ async fn handle_inference(
             if dedup_hit {
                 hdrs.push(("X-GW-Dedup", "hit"));
             }
+            if let Some(sid) = verified_session_id(&decision, &env) {
+                hdrs.push(("X-GW-Session-Id", sid));
+            }
             json_response(StatusCode::OK, &rendered, &hdrs)
         }
         Err(err) => error_response_with_headers(&err, &route_hdrs),
+    }
+}
+
+fn verified_session_id<'a>(decision: &RouteDecision, env: &'a WorkerEnvelope) -> Option<&'a str> {
+    if matches!(decision.mode, "regular" | "session") {
+        env.session_id.as_deref()
+    } else {
+        None
     }
 }
 
@@ -1686,6 +1721,7 @@ fn stream_inference(
     expect_json: bool,
     parse_tools_output: bool,
     use_live_stream: bool,
+    include_session_receipt: bool,
     permit: tokio::sync::OwnedSemaphorePermit,
 ) -> Response<RespBody> {
     let (tx, rx) = mpsc::channel::<Bytes>(64);
@@ -1798,6 +1834,13 @@ fn stream_inference(
 
         let blob = match outcome {
             Ok(env) => {
+                if let Some(sid) = verified_session_id(&decision, &env).filter(|_| include_session_receipt) {
+                    // Headers are already committed. An SSE comment carries the receipt
+                    // only after successful verification, without changing protocol JSON.
+                    if tx.send(Bytes::from(format!(": gwm-session-id {sid}\n\n"))).await.is_err() {
+                        return;
+                    }
+                }
                 if use_live_stream {
                     encoder.finish(&env)
                 } else {
@@ -1930,7 +1973,7 @@ async fn handle_mcp(
                                 "prompt": {"type": "string", "minLength": 1, "maxLength": PROMPT_BYTES},
                                 "model": {"type": "string", "enum": MODELS},
                                 "effort": {"type": "string", "enum": EFFORTS,
-                                           "description": "Tasks use default. For gemini-auto use auto (or omit effort); the website selects the underlying model and thinking level."},
+                                           "description": "Fixed chat models support low, medium or high. Tasks use default. For gemini-auto use auto (or omit effort); the website selects the underlying model and thinking level."},
                                 "mode": {"type": "string", "enum": ["chat", "regular", "session", "task", "auto"],
                                          "description": "Use chat for temporary conversation, regular to create a saved conversation, or session with session_id to resume one. Fixed models follow the configured default when mode is omitted. Auto mode uses task only when the prompt starts with [task] followed by whitespace and text."},
                                 "session_id": {"type": "string", "description": "Existing conversation path for mode=session."},
@@ -2081,4 +2124,55 @@ fn rpc_error(id: Value, code: i64, message: &str) -> Response<RespBody> {
         &json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
         &[("X-GW-Error-Tag", message)],
     )
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn local_memory_admission_matches_pool() {
+    let cfg = GatewayConfig {
+        workers: vec![],
+        cdp_url: Some("http://127.0.0.1:9222".into()),
+        slots: 1,
+        warm_pool: false,
+        tool_bridge: false,
+        host: "127.0.0.1".into(),
+        port: 0,
+        timeout_sec: 30,
+        token: "x".repeat(32),
+        pace_file: None,
+        allow_prompt_ref: None,
+        dedup_window_sec: 0,
+    };
+    let state = GatewayState::build(cfg.clone(), 0).unwrap();
+    assert_eq!(state.backend.worker_count(), 1);
+    let _clients = state.capacity.clone().try_acquire_many_owned(5).unwrap();
+    let WorkerBackend::LocalCdp(mut pool) = state.backend.clone() else {
+        panic!("expected local CDP");
+    };
+    let dir = tempfile::tempdir().unwrap();
+    pool.runtime_dir = dir.path().into();
+    pool.login_lease_path = dir.path().join("login");
+    pool.cdp_url.clear(); // Fail URL validation before any network I/O.
+    let held = pool.acquire_slot(Duration::from_secs(1)).await.unwrap();
+    assert!(matches!(pool.acquire_slot(Duration::ZERO).await, Err(e) if e == GwError::timeout()));
+    let next = pool.acquire_slot(Duration::from_secs(2));
+    tokio::pin!(next);
+    assert!(futures_util::poll!(&mut next).is_pending());
+    assert_eq!(pool.busy_count(), 1);
+    drop(held);
+    drop(next.await.unwrap());
+    assert_eq!(pool.busy_count(), 0);
+    let health = pool.probe_health().await;
+    assert_eq!(health["totalSlots"], 1);
+    assert_eq!(health["slots"].as_array().unwrap().len(), 1);
+
+    let remote = GatewayConfig {
+        workers: vec![std::env::current_exe().unwrap()],
+        cdp_url: None,
+        ..cfg
+    };
+    let remote = GatewayState::build(remote, 0).unwrap();
+    assert_eq!(remote.capacity.available_permits(), 8);
+    let _held = remote.capacity.acquire_many(8).await.unwrap();
+    assert!(remote.capacity.clone().try_acquire_owned().is_err());
 }

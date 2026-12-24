@@ -261,6 +261,10 @@ pub fn default_login_lease_path() -> PathBuf {
 /// Parse `KEY=VALUE` lines from a `gateway.env` file, unquoting simple single/double quotes.
 pub fn parse_env_file(path: &Path) -> Result<BTreeMap<String, String>, GwError> {
     let raw = fs::read_to_string(path).map_err(|_| GwError::bad_request())?;
+    Ok(parse_env_contents(&raw))
+}
+
+pub(crate) fn parse_env_contents(raw: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
     for line in raw.lines() {
         let trimmed = line.trim();
@@ -282,7 +286,7 @@ pub fn parse_env_file(path: &Path) -> Result<BTreeMap<String, String>, GwError> 
         };
         map.insert(key.to_string(), unquoted);
     }
-    Ok(map)
+    map
 }
 
 /// Merge `gateway.env` defaults underneath current process environment variables.
@@ -309,12 +313,11 @@ pub fn load_merged_env(config_dir_override: Option<&Path>) -> BTreeMap<String, S
 
 impl GwmConfig {
     pub fn from_env_map(env: &BTreeMap<String, String>) -> Result<Self, GwError> {
-        let cdp_raw = env
-            .get("GWM_CDP_URL")
-            .map(String::as_str)
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(DEFAULT_CDP_URL);
-        let cdp_ep = parse_cdp_url(cdp_raw)?;
+        let invalid =
+            |key: &str| GwError::bad_request().with_detail(Some(format!("invalid {key}")));
+        let value = |key: &str| env.get(key).map(|v| v.trim()).filter(|v| !v.is_empty());
+        let cdp_ep = parse_cdp_url(value("GWM_CDP_URL").unwrap_or(DEFAULT_CDP_URL))
+            .map_err(|_| invalid("GWM_CDP_URL"))?;
 
         let state_dir = env
             .get("GWM_STATE_DIR")
@@ -328,47 +331,28 @@ impl GwmConfig {
             .map(PathBuf::from)
             .unwrap_or_else(default_config_dir);
 
-        let gateway_host = env
-            .get("GWM_GATEWAY_HOST")
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_GATEWAY_HOST.to_string());
+        let gateway_host = value("GWM_GATEWAY_HOST")
+            .unwrap_or(DEFAULT_GATEWAY_HOST)
+            .to_owned();
         if !is_loopback_host(&gateway_host) {
-            return Err(GwError::bad_request());
+            return Err(invalid("GWM_GATEWAY_HOST"));
         }
 
-        let gateway_port: u16 = match env.get("GWM_GATEWAY_PORT").map(|s| s.trim()) {
-            Some(s) if !s.is_empty() => {
-                let p: u16 = s.parse().map_err(|_| GwError::bad_request())?;
-                if p == 0 {
-                    return Err(GwError::bad_request());
-                }
-                p
-            }
-            _ => DEFAULT_GATEWAY_PORT,
+        let number = |key: &str, default: u64, max: u64| match value(key) {
+            None => Ok(default),
+            Some(s) => s
+                .parse::<u64>()
+                .ok()
+                .filter(|n| (1..=max).contains(n))
+                .ok_or_else(|| invalid(key)),
         };
-
-        let slots: usize = match env.get("GWM_SLOTS").map(|s| s.trim()) {
-            Some(s) if !s.is_empty() => {
-                let n: usize = s.parse().map_err(|_| GwError::bad_request())?;
-                if !(1..=MAX_WORKERS).contains(&n) {
-                    return Err(GwError::bad_request());
-                }
-                n
-            }
-            _ => DEFAULT_SLOTS,
-        };
-
-        let timeout_sec: u64 = match env.get("GWM_TIMEOUT_SEC").map(|s| s.trim()) {
-            Some(s) if !s.is_empty() => {
-                let n: u64 = s.parse().map_err(|_| GwError::bad_request())?;
-                if !(1..=MAX_TIMEOUT).contains(&n) {
-                    return Err(GwError::bad_request());
-                }
-                n
-            }
-            _ => DEFAULT_TIMEOUT_SEC,
-        };
+        let gateway_port = number(
+            "GWM_GATEWAY_PORT",
+            DEFAULT_GATEWAY_PORT.into(),
+            u16::MAX.into(),
+        )? as u16;
+        let slots = number("GWM_SLOTS", DEFAULT_SLOTS as u64, MAX_WORKERS as u64)? as usize;
+        let timeout_sec = number("GWM_TIMEOUT_SEC", DEFAULT_TIMEOUT_SEC, MAX_TIMEOUT)?;
 
         let pace_file = env
             .get("GWM_PACE_FILE")
@@ -377,7 +361,8 @@ impl GwmConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|| state_dir.join("pace"));
 
-        let proxy_url = validate_proxy_url(env.get("GWM_PROXY_URL").map(String::as_str).unwrap_or(""))?;
+        let proxy_url = validate_proxy_url(value("GWM_PROXY_URL").unwrap_or(""))
+            .map_err(|_| invalid("GWM_PROXY_URL"))?;
 
         let prompt_ref_dir = env
             .get("GWM_PROMPT_REF_DIR")

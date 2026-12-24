@@ -1,5 +1,21 @@
 # Changelog / 更新日志
 
+## 2.1.0
+
+### 升级须知
+
+- 新安装的 Magpie 固定模型默认创建普通对话，**会保存到 Gemini 网页历史**。已有 `chat` 配置可继续使用临时对话。需要普通对话时，选择 `-regular` 或将默认模式设为 `regular`。独立网关仍默认使用临时对话。
+- 固定模型支持 low、medium、high。发送后如遇选择器重绘，重新核对会话、提问、回答及选中档位。无法核实则报错，不自动切到 Auto 或重复发送普通对话。网页不支持 xhigh。
+- Linux 根据主机和容器内存限制并发。约 4 GiB 的主机可同时提交五条请求，最多两个浏览器槽执行。Carbon 出现升级提示后，同一浏览器池 60 秒内直接返回权限错误。
+- 支持在 Magpie 子页面登录。改进连接、会话恢复、进程清理及超时处理。独立的插件浏览器配置可能需要重新登录。
+
+### Upgrade notes
+
+- **New Magpie installations save fixed-model chats in Gemini history by default.** Existing `chat` configurations can still use temporary chat. Select a `-regular` model or set the default mode to `regular` for saved chats. Standalone gateways still default to temporary chat.
+- Select low, medium or high. If the picker redraws, GWM checks the saved turn and selection before returning a result. It rejects unverifiable selections without falling back to Auto or replaying a submitted saved turn. The website does not offer xhigh.
+- Linux limits active tabs using host and container memory. Five requests can queue on a 4 GiB host with two active tabs. The browser pool remembers explicit Carbon upgrade errors for 60 seconds.
+- Sign in inside Magpie Web. The dedicated browser profile may require a new login. This release also improves connection setup, session recovery, process cleanup and timeout handling.
+
 ## 2.0.8
 
 ### 修复与改进

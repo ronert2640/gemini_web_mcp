@@ -9,7 +9,7 @@ UMask=0077
 # Note: gateway.env must contain absolute paths (systemd EnvironmentFile= does not expand $HOME).
 EnvironmentFile=%h/.config/gwm/gateway.env
 # Native local CDP by default (or automatically uses GWM_STATE_DIR/workers/worker-1..N if present for SSH mode).
-ExecStart=%h/.local/bin/gwm gateway --host 127.0.0.1 --port 8765 --allow-prompt-ref %h/.local/state/gwm/prompt-ref
+ExecStart=%h/.local/bin/gwm gateway --host 127.0.0.1 --allow-prompt-ref %h/.local/state/gwm/prompt-ref
 Restart=on-failure
 RestartSec=3
 NoNewPrivileges=yes

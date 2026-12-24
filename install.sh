@@ -11,10 +11,11 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 
 echo "[gwm] Building release binary (LTO thin, stripped)..."
-cargo build --manifest-path "${SCRIPT_DIR}/Cargo.toml" --release --bin gwm
+TARGET_DIR="${CARGO_TARGET_DIR:-$SCRIPT_DIR/target}"
+cargo build --manifest-path "${SCRIPT_DIR}/Cargo.toml" --target-dir "$TARGET_DIR" --release --bin gwm
 
 mkdir -p "$INSTALL_DIR"
-install -m 0755 "${SCRIPT_DIR}/target/release/gwm" "${INSTALL_DIR}/gwm"
+install -m 0755 "$TARGET_DIR/release/gwm" "${INSTALL_DIR}/gwm"
 
 echo "[gwm] Installed: ${INSTALL_DIR}/gwm ($(du -h "${INSTALL_DIR}/gwm" | cut -f1))"
 
@@ -32,7 +33,7 @@ if [ "$(uname -s)" = "Linux" ] && [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPL
   if [ "$SUDO" != "UNAVAILABLE" ]; then
     echo "[gwm] Headless Linux detected without xvfb-run; installing xvfb for full X11 Chrome login..."
     if command -v apt-get >/dev/null 2>&1; then
-      $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -qq && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb || true
+      $SUDO env DEBIAN_FRONTEND=noninteractive apt-get update -qq && $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb xauth || true
     elif command -v dnf >/dev/null 2>&1; then
       $SUDO dnf install -y xorg-x11-server-Xvfb || true
     elif command -v yum >/dev/null 2>&1; then
@@ -42,14 +43,21 @@ if [ "$(uname -s)" = "Linux" ] && [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPL
     elif command -v apk >/dev/null 2>&1; then
       $SUDO apk add --no-cache xvfb-run xvfb || true
     fi
-  else
-    echo "[gwm] Tip: Headless Linux detected without xvfb-run. Install xvfb (e.g. 'sudo apt-get install -y xvfb') so Chrome runs in full X11 mode instead of HeadlessChrome during Google Sign-In."
   fi
+fi
+
+if [[ $(uname -s) == Linux && -z ${DISPLAY:-} && -z ${WAYLAND_DISPLAY:-} ]]; then
+  for dep in xvfb-run Xvfb xauth; do
+    if ! command -v "$dep" >/dev/null 2>&1; then
+      echo "[gwm] Warning: missing $dep. Install xvfb-run, Xvfb and xauth before signing in. Headless login may fail." >&2
+      break
+    fi
+  done
 fi
 
 echo ""
 echo "Next steps:"
-echo "  1. Ensure ${INSTALL_DIR} is in your PATH"
+printf '  1. export PATH=%q:$PATH\n' "$INSTALL_DIR"
 echo "  2. gwm init --slots 5 --port 8765"
 echo "  3. gwm up && gwm login          # remote headless Linux: gwm login --tunnel"
 echo "  4. gwm doctor --probe-ui"

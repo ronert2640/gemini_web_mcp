@@ -28,13 +28,13 @@ if [[ -z "${GWM_LOGIN_LEASE_FILE:-}" ]]; then
   if [[ "$(uname -s)" == "Linux" ]]; then
     GWM_LOGIN_LEASE_FILE="/run/gemini-console/approved"
   else
-    GWM_LOGIN_LEASE_FILE="${HOME}/.local/state/gwm/login.lease"
+    GWM_LOGIN_LEASE_FILE="${HOME}/.local/state/gwm/login-lease.approved"
   fi
 fi
 GWM_BIN="${GWM_BIN:-/usr/local/bin/gwm}"
 GWM_CDP_URL="${GWM_CDP_URL:-http://127.0.0.1:29229}"
 
-if ! command -v flock >/dev/null 2>&1; then
+if [[ -z "$(command -v flock)" ]]; then
   echo "browser_unavailable" >&2
   exit 75
 fi
@@ -42,8 +42,22 @@ fi
 mkdir -p "$GWM_LOCK_DIR"
 chmod 0700 "$GWM_LOCK_DIR"
 
-# Respect active human interactive login lease (exit 75 -> GW_BUSY).
-if [[ -e "$GWM_LOGIN_LEASE_FILE" ]]; then
+# Match the native worker's first expires_at field in the first 256 bytes.
+# Legacy, malformed and future leases stay busy. Avoid signed integer overflow.
+lease_active() {
+  local LC_ALL=C lease tail expiry now
+  [[ -e "$GWM_LOGIN_LEASE_FILE" && ! -L "$GWM_LOGIN_LEASE_FILE" ]] || return 1
+  [[ -f "$GWM_LOGIN_LEASE_FILE" ]] || return 0
+  lease=$(head -c 256 <"$GWM_LOGIN_LEASE_FILE" | tr '\000' ' ') || return 0
+  [[ "$lease" == *expires_at=* ]] || return 0
+  tail=${lease#*expires_at=}
+  [[ "$tail" =~ ^([0-9]+) ]] || return 0
+  expiry=${BASH_REMATCH[1]}
+  expiry=${expiry#"${expiry%%[!0]*}"}
+  now=$(date +%s) || return 0
+  (( ${#expiry} > ${#now} )) || (( 10#${expiry:-0} >= now ))
+}
+if lease_active; then
   echo "browser_unavailable" >&2
   exit 75
 fi
