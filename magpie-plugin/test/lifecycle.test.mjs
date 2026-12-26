@@ -286,6 +286,38 @@ test("console test requires UI auth, honors configured timeout and aborts stalle
   assert.deepEqual(budgets, ["3600", "1"])
 })
 
+test("console inference survives an idle interval longer than the runtime fetch limit", async t => {
+  const upstreamUrl = "http://127.0.0.1:" + await listen(t, (req, res) => {
+    req.resume()
+    setTimeout(() => res.end(JSON.stringify({ choices: [{ message: { content: "done" } }] })), 100)
+  })
+  const svc = await startServer({ port: 0, dataDir: workspace(t), upstreamUrl })
+  t.after(() => svc.stop())
+  // Scale the runtime's five-minute cap down without changing the user's timeout.
+  const native = globalThis.fetch
+  t.mock.method(globalThis, "fetch", (url, init) => String(url).startsWith(upstreamUrl + "/")
+    ? native(url, { ...init, signal: AbortSignal.timeout(20) })
+    : native(url, init))
+  const response = await native("http://127.0.0.1:" + svc.port + "/api/ui/test", {
+    method: "POST", headers: { "X-UI-Token": svc.store.uiToken },
+    body: JSON.stringify({ model: "gemini-4-neon-regular" }),
+  })
+  assert.equal(response.status, 200)
+  assert.equal((await response.json()).data.choices[0].message.content, "done")
+})
+
+test("an incomplete console response cannot be reported as success", async t => {
+  const upstreamUrl = "http://127.0.0.1:" + await listen(t, (_, res) => res.end('{"choices":['))
+  const svc = await startServer({ port: 0, dataDir: workspace(t), upstreamUrl })
+  t.after(() => svc.stop())
+  const response = await fetch("http://127.0.0.1:" + svc.port + "/api/ui/test", {
+    method: "POST", headers: { "X-UI-Token": svc.store.uiToken },
+    body: JSON.stringify({ model: "gemini-4-hydrogen" }),
+  })
+  assert.equal(response.status, 502)
+  assert.equal((await response.json()).ok, false)
+})
+
 test("client cancellation aborts the console quick test upstream", async t => {
   const started = Promise.withResolvers()
   const closed = Promise.withResolvers()
@@ -648,10 +680,15 @@ test("Magpie's native API methods collect a single masked key and route account 
 test("Magpie returns false for non-switch options without overriding local defaults or saved settings", async t => {
   const dataDir = workspace(t)
   const upstreamUrl = "http://127.0.0.1:" + await listen(t, (_, res) => res.end("{}"))
+  // Port 0 in a plugin option selects the default, which may already serve a real user.
+  const probe = http.createServer()
+  await new Promise(resolve => probe.listen(0, "127.0.0.1", resolve))
+  const { port } = probe.address()
+  await new Promise(resolve => probe.close(resolve))
   const magpie = { option: (_provider, key) => key === "local_proxy" }
   for (const expected of ["regular", "task", "chat"]) {
     if (expected !== "regular") new StateStore(dataDir).update({ defaultMode: expected, slots: 3, paceSec: 7 })
-    const plugin = await GwmPlugin({ magpie }, { port: 0, dataDir, upstreamUrl, disableWatch: true })
+    const plugin = await GwmPlugin({ magpie }, { port, dataDir, upstreamUrl, disableWatch: true })
     const local = await plugin.auth.loader({ key: "local" })
     const response = await local.fetch(VIRTUAL_BASE_URL + "/chat/completions", { method: "POST", body: "{}" })
     assert.equal(response.status, 200)

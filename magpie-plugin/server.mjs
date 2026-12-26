@@ -21,6 +21,7 @@ import {
   findGwmBinary,
 } from "./lib/constants.mjs"
 import { browserStateDir, StateStore, gatewayProof, maskSecret } from "./lib/store.mjs"
+import { longTimeoutFetch } from "./lib/http.mjs"
 import { AuthLoginManager, gatewayErrorCode } from "./lib/login-monitor.mjs"
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
@@ -924,7 +925,7 @@ export async function startServer({
             signal.removeEventListener("abort", onAbort)
           }
           signal.throwIfAborted()
-          const r = await fetch(`${base}/v1/chat/completions`, {
+          const r = await longTimeoutFetch(`${base}/v1/chat/completions`, {
             method: "POST",
             signal,
             headers: {
@@ -933,8 +934,9 @@ export async function startServer({
             },
             body: JSON.stringify({ model, reasoning_effort: body.effort, stream: false, messages: [{ role: "user", content: prompt }] }),
           })
-          const data = await r.json().catch(() => ({}))
+          const data = await r.json().catch(() => null)
           signal.throwIfAborted()
+          if (r.ok && !data) throw new Error("Incomplete gateway response")
           const elapsedMs = Date.now() - started
           pushLog({ type: "test", model, ok: r.ok, elapsedMs, usage: null })
           return sendJson(res, r.status, { ok: r.ok, elapsedMs, data }, cors)
