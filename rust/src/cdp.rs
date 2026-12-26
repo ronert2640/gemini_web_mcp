@@ -584,6 +584,13 @@ fn json_nonneg_u64(val: Option<&Value>) -> u64 {
         .unwrap_or(0)
 }
 
+#[derive(Debug)]
+enum DocumentFailure {
+    SignIn,
+    Blocked,
+    Limited,
+}
+
 /// Network-layer signals observed passively via CDP `Network.enable` (zero Cookie inspection).
 #[derive(Debug, Default)]
 pub struct NetworkSignals {
@@ -591,7 +598,8 @@ pub struct NetworkSignals {
     pub saw_sorry: bool,
     pub saw_auth_redirect: bool,
     main_frame_id: Option<String>,
-    denied_document_frames: HashSet<String>,
+    blocked: bool,
+    early_documents: Vec<(String, DocumentFailure)>,
     pub inflight_requests: usize,
     pub active_stream_req_id: Option<String>,
     pub stream_rpc: Option<&'static str>,
@@ -600,8 +608,36 @@ pub struct NetworkSignals {
 }
 
 impl NetworkSignals {
-    fn web_blocked(&self) -> bool {
-        self.main_frame_id.as_ref().is_some_and(|id| self.denied_document_frames.contains(id))
+    // The response may arrive before Page.navigate tells us which frame is ours.
+    // A subframe's documentURL can equal its own URL, just like the main frame.
+    fn document_failure(&mut self, frame: Option<&str>, failure: DocumentFailure) -> bool {
+        if let Some(id) = frame {
+            match &self.main_frame_id {
+                Some(main) if main != id => return false,
+                None if self.early_documents.len() < 64 => {
+                    self.early_documents.push((id.to_owned(), failure));
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        match failure {
+            DocumentFailure::Blocked => self.blocked = true,
+            DocumentFailure::SignIn => self.saw_auth_redirect = true,
+            DocumentFailure::Limited => return !std::mem::replace(&mut self.saw_rate_limit, true),
+        }
+        false
+    }
+
+    fn bind_main_frame(&mut self, id: Option<&str>) -> bool {
+        self.main_frame_id = id.map(str::to_owned);
+        let mut limited = false;
+        for (frame, failure) in std::mem::take(&mut self.early_documents) {
+            if id.is_none_or(|main| main == frame) {
+                limited |= self.document_failure(None, failure);
+            }
+        }
+        limited
     }
 }
 
@@ -649,9 +685,6 @@ impl CdpSession {
         let network_r = network.clone();
         let rl_hook = on_rate_limit;
         let reader_task = tokio::spawn(async move {
-            // Track requestIds that initiated top-level Document navigations so
-            // Network.responseReceived never false-positives on embedded iframes.
-            let mut top_doc_requests: HashSet<String> = HashSet::new();
             while let Some(Ok(frame)) = ws_source.next().await {
                 let text = match frame {
                     WsMessage::Text(t) => t.to_string(),
@@ -692,15 +725,6 @@ impl CdpSession {
                                 .and_then(|p| p.get("requestId"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
-                            if rtype == "Document"
-                                && !req_id.is_empty()
-                                && (doc_url.is_empty() || doc_url == url)
-                            {
-                                if top_doc_requests.len() > 256 {
-                                    top_doc_requests.clear();
-                                }
-                                top_doc_requests.insert(req_id.to_string());
-                            }
                             let mut fire_sorry = false;
                             {
                                 let mut net = network_r.lock().await;
@@ -713,7 +737,8 @@ impl CdpSession {
                                     }
                                 }
                                 if is_top_level_signin_redirect(rtype, url, doc_url) {
-                                    net.saw_auth_redirect = true;
+                                    let frame = params.and_then(|p| p["frameId"].as_str());
+                                    net.document_failure(frame, DocumentFailure::SignIn);
                                 }
                                 if url.starts_with("https://www.google.com/sorry/") {
                                     if !net.saw_sorry {
@@ -743,43 +768,32 @@ impl CdpSession {
                                 .and_then(|p| p.get("type"))
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
-                            let req_id = params
-                                .and_then(|p| p.get("requestId"))
-                                .and_then(Value::as_str)
-                                .unwrap_or("");
-                            if status == 403 && rtype == "Document" && url.starts_with("https://gemini.google.com/") {
-                                if let Some(frame) = params.and_then(|p| p.get("frameId")).and_then(Value::as_str) {
-                                    let mut net = network_r.lock().await;
-                                    if net.denied_document_frames.len() < 64 || net.main_frame_id.as_deref() == Some(frame) {
-                                        // The navigate RPC may arrive after the response event. Only
-                                        // its confirmed main frame can classify the tab as blocked.
-                                        net.denied_document_frames.insert(frame.to_owned());
-                                    }
+                            let frame = params.and_then(|p| p["frameId"].as_str());
+                            if rtype == "Document" && frame.is_some() {
+                                if status == 403 && url.starts_with("https://gemini.google.com/") {
+                                    network_r.lock().await.document_failure(frame, DocumentFailure::Blocked);
+                                } else if is_top_level_signin_redirect(rtype, url, url) {
+                                    network_r.lock().await.document_failure(frame, DocumentFailure::SignIn);
                                 }
                             }
                             if is_rate_limit_response(rtype, status, url) {
                                 let is_sorry = url.starts_with("https://www.google.com/sorry/");
-                                let mut fire = false;
-                                {
+                                let fire = {
                                     let mut net = network_r.lock().await;
-                                    if !net.saw_rate_limit || (is_sorry && !net.saw_sorry) {
-                                        fire = true;
-                                    }
-                                    net.saw_rate_limit = true;
                                     if is_sorry {
-                                        net.saw_sorry = true;
+                                        net.saw_rate_limit = true;
+                                        !std::mem::replace(&mut net.saw_sorry, true)
+                                    } else {
+                                        // An actual quota response from an RPC always applies.
+                                        let doc = if rtype == "Document" { frame } else { None };
+                                        net.document_failure(doc, DocumentFailure::Limited)
                                     }
-                                }
+                                };
                                 if fire {
                                     if let Some(ref hook) = rl_hook {
                                         (hook.0)(is_sorry);
                                     }
                                 }
-                            }
-                            if top_doc_requests.remove(req_id)
-                                && is_top_level_signin_redirect(rtype, url, url)
-                            {
-                                network_r.lock().await.saw_auth_redirect = true;
                             }
                         }
                         "Network.dataReceived" => {
@@ -870,6 +884,26 @@ impl CdpSession {
         }
     }
 
+    async fn evaluate(&self, payload: Value, timeout: Duration) -> Result<Value, GwError> {
+        let expression = build_page_expression(&payload)?;
+        let res = self
+            .send(
+                "Runtime.evaluate",
+                json!({ "expression": expression, "returnByValue": true }),
+                timeout,
+            )
+            .await?;
+        if res.get("exceptionDetails").is_some() {
+            return Err(GwError::bad_gateway(BROWSER_UNAVAILABLE));
+        }
+        res
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .filter(|v| v.is_object())
+            .cloned()
+            .ok_or_else(|| GwError::bad_gateway(BROWSER_UNAVAILABLE))
+    }
+
     pub fn close(&self) {
         self.reader_task.abort();
         self.writer_task.abort();
@@ -944,19 +978,29 @@ impl PendingTarget {
     }
 }
 
+// The one-shot stdio worker must wait for its own cancellation cleanup before
+// its runtime shuts down. Long-lived gateways keep the same background cleanup.
+tokio::task_local! {
+    static WORKER_CLEANUPS: mpsc::UnboundedSender<tokio::task::JoinHandle<Result<(), GwError>>>;
+}
+
+fn spawn_cleanup(future: impl std::future::Future<Output = Result<(), GwError>> + Send + 'static) {
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        let job = handle.spawn(future);
+        let _ = WORKER_CLEANUPS.try_with(|tx| tx.send(job));
+    }
+}
+
 impl Drop for PendingTarget {
     fn drop(&mut self) {
         if self.armed {
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                let ep = self.ep.clone();
-                let marker = self.marker.clone();
-                let target_id = self.target_id.clone();
-                let timeout = self.close_timeout;
-                handle.spawn(async move {
-                    let _ =
-                        cleanup_pending_target(&ep, &marker, target_id.as_deref(), timeout).await;
-                });
-            }
+            let ep = self.ep.clone();
+            let marker = std::mem::take(&mut self.marker);
+            let target_id = self.target_id.take();
+            let timeout = self.close_timeout;
+            spawn_cleanup(async move {
+                cleanup_pending_target(&ep, &marker, target_id.as_deref(), timeout).await
+            });
         }
     }
 }
@@ -980,7 +1024,8 @@ pub struct ManagedTab {
     pub target_id: String,
     pub token: String,
     pub selectors: Value,
-    pub session: CdpSession,
+    pub session: Arc<CdpSession>,
+    pending_draft: bool,
     pub close_timeout: Duration,
     pub app_path: String,
     pub session_path: Option<String>,
@@ -993,18 +1038,19 @@ impl Drop for ManagedTab {
     fn drop(&mut self) {
         if !self.closed {
             self.closed = true;
-            self.session.close();
+            let draft = self.pending_draft.then(|| self.clear_draft());
             // Best-effort async target close if Dropped on cancellation/timeout without close_verified().
             let ep = self.ep.clone();
             let tid = self.target_id.clone();
             let close_to = self.close_timeout;
             let session_lock = self.session_lock.take();
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    let _session_lock = session_lock;
-                    let _ = close_target(&ep, &tid, close_to).await;
-                });
-            }
+            spawn_cleanup(async move {
+                let _session_lock = session_lock;
+                if let Some(draft) = draft {
+                    draft.await;
+                }
+                close_target(&ep, &tid, close_to).await
+            });
         }
     }
 }
@@ -1147,8 +1193,12 @@ impl ManagedTab {
             pending.close().await?;
             return Err(GwError::bad_gateway(BROWSER_UNAVAILABLE));
         }
-        session.network.lock().await.main_frame_id = nav.as_ref().ok()
-            .and_then(|v| v.get("frameId")).and_then(Value::as_str).map(str::to_owned);
+        let frame = nav.as_ref().ok().and_then(|v| v["frameId"].as_str());
+        if session.network.lock().await.bind_main_frame(frame) {
+            if let Some(ref hook) = opts.on_rate_limit {
+                (hook.0)(false);
+            }
+        }
 
         pending.armed = false;
         Ok(Self {
@@ -1156,7 +1206,8 @@ impl ManagedTab {
             target_id,
             token,
             selectors: opts.selectors.clone(),
-            session,
+            session: Arc::new(session),
+            pending_draft: false,
             close_timeout: Duration::from_millis(opts.close_timeout_ms),
             app_path: app_path_from_gemini_url(&opts.gemini_url),
             session_path: None,
@@ -1173,11 +1224,7 @@ impl ManagedTab {
             .clone()
     }
 
-    pub async fn call(&self, operation: &str, mut args: Value, timeout: Duration) -> Result<Value, GwError> {
-        *self
-            .last_error_class
-            .lock()
-            .unwrap_or_else(|p| p.into_inner()) = None;
+    fn payload(&self, operation: &str, mut args: Value) -> Value {
         // Propagate `appPath` (multi-account `/u/N/app` or `/app`) and `sessionPath` automatically.
         if let Some(obj) = args.as_object_mut() {
             if self.app_path != "/app" {
@@ -1189,31 +1236,17 @@ impl ManagedTab {
                     .or_insert_with(|| Value::String(sp.clone()));
             }
         }
-        let payload = json!({
+        json!({
             "operation": operation,
             "args": args,
             "token": &self.token,
             "selectors": &self.selectors,
-        });
-        let expression = build_page_expression(&payload)?;
-        let res = self
-            .session
-            .send(
-                "Runtime.evaluate",
-                json!({ "expression": expression, "returnByValue": true }),
-                timeout,
-            )
-            .await?;
-        if res.get("exceptionDetails").is_some() {
-            return Err(GwError::bad_gateway(BROWSER_UNAVAILABLE));
-        }
-        let val = res
-            .get("result")
-            .and_then(|r| r.get("value"))
-            .filter(|v| v.is_object())
-            .cloned()
-            .ok_or_else(|| GwError::bad_gateway(BROWSER_UNAVAILABLE))?;
+        })
+    }
 
+    pub async fn call(&self, operation: &str, args: Value, timeout: Duration) -> Result<Value, GwError> {
+        *self.last_error_class.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let val = self.session.evaluate(self.payload(operation, args), timeout).await?;
         if let Some(err_label) = val.get("error").and_then(Value::as_str) {
             let detail = sanitize_error_class(val.get("detail").and_then(Value::as_str));
             *self
@@ -1226,13 +1259,15 @@ impl ManagedTab {
         Ok(val)
     }
 
-    pub async fn clear_draft(&self) {
-        if let Ok(res) = self
-            .call("clear-draft", json!({}), Duration::from_millis(1500))
-            .await
-        {
-            if res.get("cleared").and_then(Value::as_bool) == Some(true) {
-                tokio::time::sleep(Duration::from_millis(350)).await;
+    // Retain the CDP connection until the page has checked draft ownership.
+    pub fn clear_draft(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let session = self.session.clone();
+        let payload = self.payload("clear-draft", json!({}));
+        async move {
+            if let Ok(res) = session.evaluate(payload, Duration::from_millis(1500)).await {
+                if res["cleared"] == true {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }
             }
         }
     }
@@ -1361,7 +1396,7 @@ async fn wait_tab_ready(
             if net.saw_rate_limit {
                 return Err(GwError::bad_gateway(WEB_LIMIT));
             }
-            if net.web_blocked() {
+            if net.blocked {
                 return Err(GwError::bad_gateway(WEB_BLOCKED));
             }
         }
@@ -1519,7 +1554,7 @@ impl WarmTabPool {
         drop(map);
         let stale_net = {
             let net = tab.session.network.lock().await;
-            net.saw_auth_redirect || net.saw_rate_limit || net.web_blocked()
+            net.saw_auth_redirect || net.saw_rate_limit || net.blocked
         };
         if created.elapsed() > self.inner.max_age || stale_net {
             let _ = tab.close_verified().await;
@@ -2169,7 +2204,7 @@ async fn terminal_network_error(tab: &ManagedTab) -> Option<GwError> {
         Some(GwError::bad_gateway(WEB_LIMIT))
     } else if net.saw_auth_redirect {
         Some(GwError::bad_gateway(NOT_AUTHENTICATED))
-    } else if net.web_blocked() {
+    } else if net.blocked {
         Some(GwError::bad_gateway(WEB_BLOCKED))
     } else {
         None
@@ -2427,7 +2462,6 @@ async fn run_cdp_attempt_until(
     };
     let mut delivery = planned_delivery;
     let mut total_turns = 1usize;
-    let mut pending_draft = false;
     let mut max_stream_bytes: u64 = 0;
     let mut max_thought_raw_chars: usize = 0;
     let mut last_stream_rpc: Option<&'static str> = None;
@@ -2458,7 +2492,6 @@ async fn run_cdp_attempt_until(
     let mut body_res: Result<WorkerEnvelope, GwError> = {
         let delivery_ref = &mut delivery;
         let total_turns_ref = &mut total_turns;
-        let pending_draft_ref = &mut pending_draft;
         let max_stream_bytes_ref = &mut max_stream_bytes;
         let max_thought_raw_chars_ref = &mut max_thought_raw_chars;
         let last_stream_rpc_ref = &mut last_stream_rpc;
@@ -2691,7 +2724,7 @@ async fn run_cdp_attempt_until(
                         expected["sessionPath"] = json!(sp);
                     }
 
-                    *pending_draft_ref = true;
+                    tab.pending_draft = true;
                     let fill_res = tab.call("fill", expected.clone(), eval_timeout).await?;
                     if fill_res.get("needsCdpInsert").and_then(Value::as_bool) == Some(true) {
                         tab.session
@@ -2853,7 +2886,7 @@ async fn run_cdp_attempt_until(
                             (
                                 net.saw_auth_redirect,
                                 net.saw_rate_limit,
-                                net.web_blocked(),
+                                net.blocked,
                                 net.stream_bytes_received,
                                 net.stream_failed,
                                 net.stream_rpc,
@@ -3021,7 +3054,7 @@ async fn run_cdp_attempt_until(
                             }
                         }
                         if query_verified {
-                            *pending_draft_ref = false;
+                            tab.pending_draft = false;
                             if regular_thread_visible && regular_snapshot.is_none() {
                                 if let Some(texts) = state.get("queryTexts").filter(|v| v.as_array().is_some_and(|a| a.len() == turn + 1 && a.iter().all(Value::is_string))) {
                                     regular_snapshot = Some((st_path.to_owned(), texts.clone()));
@@ -3538,8 +3571,9 @@ async fn run_cdp_attempt_until(
         }
     }
 
-    if pending_draft {
+    if tab.pending_draft {
         tab.clear_draft().await;
+        tab.pending_draft = false;
     }
     let close_res = tab.close_verified().await;
     if let Err(ref close_err) = close_res {
@@ -3798,7 +3832,7 @@ pub async fn probe_account_capabilities(
                         continue;
                     }
                 }
-                let has_btn = v.get("hasModeButton").and_then(Value::as_bool).unwrap_or(false);
+                let composer_ready = v["hasModeButton"] == true && v["hasEditor"] == true;
                 let authed = v.get("authenticated").and_then(Value::as_bool).unwrap_or(false);
                 let has_avatar = v.get("hasAccountAvatar").and_then(Value::as_bool);
                 let ready_complete = v
@@ -3810,13 +3844,14 @@ pub async fn probe_account_capabilities(
                     break;
                 }
                 if ready_complete {
-                    if (has_avatar == Some(true) || has_avatar.is_none()) && has_btn {
+                    if (has_avatar == Some(true) || has_avatar.is_none()) && composer_ready {
                         break;
                     }
                     // Allow SPA top-bar hydration (~1.5s) after document.readyState==='complete'
                     // before concluding no signed-in Google Account avatar will render.
                     settled_after_complete += 1;
-                    if settled_after_complete >= 5 {
+                    // A signed-in avatar can appear several seconds before the model menu.
+                    if has_avatar != Some(true) && settled_after_complete >= 5 {
                         break;
                     }
                 }
@@ -4086,8 +4121,10 @@ pub async fn run_worker_stdio(cdp_url: String, slot: usize) -> Result<(), String
         }
     });
 
+    let (cleanup_tx, mut cleanup_rx) = mpsc::unbounded_channel();
     let outcome = tokio::select! {
-        res = execute_cdp_request(&worker_req, &opts, None, None) => res.map_err(|e| gw_tag_to_worker_label(e.code).to_string()),
+        res = WORKER_CLEANUPS.scope(cleanup_tx, execute_cdp_request(&worker_req, &opts, None, None)) =>
+            res.map_err(|e| gw_tag_to_worker_label(e.code).to_string()),
         Ok(label) = eof_rx => Err(label.to_string()),
         _ = tokio::signal::ctrl_c() => Err("cancelled".to_string()),
         _ = async {
@@ -4099,6 +4136,11 @@ pub async fn run_worker_stdio(cdp_url: String, slot: usize) -> Result<(), String
         } => Err("cancelled".to_string()),
     };
     stop_eof.store(true, std::sync::atomic::Ordering::Relaxed);
+    while let Some(job) = cleanup_rx.recv().await {
+        if !matches!(job.await, Ok(Ok(()))) {
+            return Err("cleanup_failed".to_owned());
+        }
+    }
     let outcome = outcome?;
 
     let mut out = serde_json::to_vec(&outcome.to_json_value())

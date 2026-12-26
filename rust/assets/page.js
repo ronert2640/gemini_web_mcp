@@ -244,7 +244,8 @@
     const expected = scoped.sent[turn];
     const pinned = scoped.regularQueries?.[turn];
     if (pinned !== undefined && observed.text !== pinned) return false;
-    if (observed.layout === 'classic') return observed.text === expected;
+    // Quill submits the full draft, but Gemini omits a final empty paragraph in the echo.
+    if (observed.layout === 'classic') return observed.text === expected || observed.text + '\n' === expected;
     if (observed.layout === 'lines') return observed.text === expected || observed.text.trimEnd() === expected.trimEnd();
     return observed.text.trim() ? observed.text.trim() === expected.trim() : null;
   }
@@ -374,7 +375,7 @@
 
   const banners = all(S.banners);
   const genericError = rx('genericError', '(?:something went wrong|try again later|rate limit|reached your (?:usage )?limit|quota exceeded|unable to load|network error|response was blocked|出了点问题|发生错误|稍后再试|重试可能有效|达到.{0,12}上限|发生了错误|遇到.{0,8}问题|网络错误)');
-  const bodyError = rx('bodyError', '(?:something went wrong|try again later|unable to load|network error|出了点问题|发生错误|发生了错误|稍后再试|重试可能有效|网络错误)');
+  const bodyError = rx('bodyError', '(?:something went wrong|(?:please\\s+)?try again later|unable to load|network error|出了点问题|发生错误|发生了错误|请?稍后再试|重试可能有效|网络错误)');
   const rateLimitRe = rx('rateLimitError', 'rate limit|reached your (?:usage )?limit|quota exceeded|达到.{0,12}上限');
   const blockedRe = rx('blockedError', 'response was blocked');
   const networkRe = rx('networkError', 'network error|unable to load|网络错误');
@@ -517,7 +518,9 @@
   }
   function matchesSelectionHeader(text) {
     const selected = readSelectionHeader(text);
-    return selected?.model === args.model && (selected.effort ?? 'low') === args.effort;
+    if (!selected || selected.model !== args.model) return false;
+    if (scoped.task) return !selected.effort && args.effort === 'default';
+    return (selected.effort ?? 'low') === args.effort;
   }
   const buttonLabel = stripIconLines(button?.innerText ?? '').join('\n').trim();
   const accessibleLabel = button?.getAttribute('aria-label') ?? '';
@@ -530,7 +533,6 @@
     return `${a.model}/${a.effort ?? 'low'}`;
   }
   function selectionOnButton() {
-    if (scoped.task) return args.effort === 'default' && modelId(buttonLabel) === args.model;
     if (accessibleLabel.startsWith('打开模式选择器')
         && accessibleLabel.replace(/\s/gu, '') !== `打开模式选择器，当前模式为“${buttonLabel.replace(/\s/gu, '')}”`) return false;
     return matchesSelectionHeader(buttonLabel) && (selectedLabel === undefined || matchesSelectionHeader(selectedLabel));
@@ -793,7 +795,9 @@
         }
         return error('web_refusal', 'model_refusal');
       }
-      if (body.length < 260 && bodyError.test(body) && !body.includes('```')) {
+      // Error text quoted in an answer (including JSON) is ordinary content.
+      if (body.length < 260 && bodyError.test(body)
+          && !body.replace(rx('bodyError', bodyError.source, 'giu'), '').replace(/[\s.!。！,，]+/gu, '')) {
         if (networkRe.test(body)) return error('web_network', 'body_network');
         return error('web_error', 'body_generic');
       }

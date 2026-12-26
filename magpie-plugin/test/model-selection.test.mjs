@@ -608,3 +608,49 @@ test('a saved turn with the same query still rejects a wrong picker or Auto', ()
     assert.equal(f.call('state', args).error, 'selection_mismatch');
   }
 });
+
+test('audit: short JSON and quoted errors are answers, standalone network failures are errors', () => {
+  const args = { model: 'gemini-auto', effort: 'auto', turn: 0 };
+  for (const body of ['{"message":"network error"}', '{"message":"发生错误"}', 'Report: try again later', 'Network error']) {
+    const f = fixture('Gemini Auto', 'Selected model: Auto');
+    f.setResponse(reactResponse(domNode('div', {}, [body])));
+    const result = f.call('state', args);
+    if (body === 'Network error') assert.equal(result.error, 'web_network');
+    else assert.equal(result.body, body, JSON.stringify(result));
+  }
+});
+
+test('audit: task headers allow display prefixes but reject conflicting selectors', () => {
+  const args = { model: 'gemini-4-carbon', effort: 'default' };
+  for (const text of ['Carbon', 'Gemini Carbon', '4 Carbon', 'Gemini 4 Carbon', 'Carbon High', 'Neon']) {
+    for (const aria of ['Selected model: Carbon', 'Selected model: Neon']) {
+      const f = fixture(text, aria);
+      f.scope.task = true;
+      assert.equal(f.call('verify-selection', args).ok, text.endsWith('Carbon') && aria.endsWith('Carbon'), text + aria);
+    }
+  }
+});
+
+test('classic query echo may drop a terminal newline, never content or interior whitespace', () => {
+  for (const prompt of ['ok\n', ' 前\n\n后\n', 'code\n  end\n']) {
+    for (const echo of [prompt, prompt.slice(0, -1), prompt.slice(0, -2), prompt + 'x', 'x' + prompt, prompt.replace('\n', ' ')]) {
+      const f = fixture('自动', '已选模型：自动');
+      const query = f.setResponse(reactResponse(domNode('div', {}, ['verified'])), { prompt });
+      query.querySelectorAll = selector => selector === 'p.query-text-line'
+        ? echo.split('\n').map(textContent => ({ textContent })) : [];
+      const state = f.call('state', { model: 'gemini-auto', effort: 'auto', turn: 0 });
+      const matches = echo === prompt || echo === prompt.slice(0, -1);
+      assert.equal(state.queryMatches, matches, JSON.stringify({ prompt, echo }));
+      assert.equal(state.complete, matches);
+    }
+  }
+});
+
+
+test('standalone please-retry banners remain failures in both languages', () => {
+  for (const [text, code] of [['Network error. Please try again later.', 'web_network'], ['发生了错误，请稍后再试。', 'web_error']]) {
+    const f = fixture('自动', '已选模型：自动');
+    f.setResponse(reactResponse(domNode('div', {}, [text])));
+    assert.equal(f.call('state', { model: 'gemini-auto', effort: 'auto', turn: 0 }).error, code);
+  }
+});

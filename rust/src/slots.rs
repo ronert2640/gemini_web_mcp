@@ -1060,7 +1060,9 @@ pub async fn run_worker_call(
 
         let parsed = parse_strict_json(&stdout_bytes[..stdout_bytes.len() - 1])
             .map_err(|_| GwError::bad_gateway(INVALID_RESPONSE))?;
-        validate_envelope(parsed, req)
+        let env = validate_envelope(parsed, req)?;
+        record_pace_success(pool.pace_file.as_deref());
+        Ok(env)
     })
     .await;
 

@@ -65,7 +65,7 @@ enum MockCdpScenario {
     },
     /// Triggers passive Network.enable HTTP 429 on first send.
     PassiveNetwork429,
-    Document403 { main_frame: bool, resource_type: &'static str, gemini_host: bool },
+    DocumentResponse { main_frame: bool, resource_type: &'static str, status: u16, url: &'static str },
     Document403AfterFill,
     /// Fails `fail_count` attempts with `web_generation`, then succeeds.
     TransientRetry { fail_count: usize, final_body: String },
@@ -82,12 +82,14 @@ enum MockCdpScenario {
     RegularSendReplyLost,
     SendBecomesReadyLate,
     HangOnNavigate,
+    WaitBeforeSubmit,
     /// Refuses to remove the target from `/json/list` so closeTarget verification fails.
     LingerOnClose,
     /// Returns a tool-bridge XML response for testing `--tool-bridge`.
     ToolCallXml(String),
     /// Unsigned-in guest Gemini page (renders editor & "Auto" button, no account avatar, no gemini-4-* models).
     GuestSignedOut,
+    DelayedComposer,
 }
 
 struct MockCdpState {
@@ -98,6 +100,7 @@ struct MockCdpState {
     version_calls: AtomicUsize,
     attempts: AtomicUsize,
     submitted_prompts: Mutex<Vec<String>>,
+    has_draft: AtomicBool,
 }
 
 struct MockCdpServer {
@@ -133,6 +136,7 @@ async fn start_mock_cdp(scenario: MockCdpScenario) -> MockCdpServer {
         version_calls: AtomicUsize::new(0),
         attempts: AtomicUsize::new(0),
         submitted_prompts: Mutex::new(Vec::new()),
+        has_draft: AtomicBool::new(false),
     });
     let shutdown = Arc::new(AtomicBool::new(false));
 
@@ -237,6 +241,7 @@ async fn handle_mock_ws(
     let mut sent_turns: Vec<String> = Vec::new();
     let mut send_polled = false;
     let mut state_poll_count: usize = 0;
+    let mut probe_count = 0;
     let mut attempt_index: usize = 0;
     let mut network_enabled = false;
 
@@ -286,11 +291,15 @@ async fn handle_mock_ws(
                 }
                 json!({"success": true})
             }
-            "Page.navigate" if matches!(st.scenario, MockCdpScenario::Document403 { .. }) => {
-                if let MockCdpScenario::Document403 { main_frame, resource_type, gemini_host } = &st.scenario {
+            "Page.navigate" if matches!(st.scenario, MockCdpScenario::DocumentResponse { .. }) => {
+                if let MockCdpScenario::DocumentResponse { main_frame, resource_type, status, url } = &st.scenario {
+                    let frame = if *main_frame { "main-frame" } else { "child-frame" };
+                    let request = json!({"method":"Network.requestWillBeSent", "params":{
+                        "frameId":frame, "requestId":"nav", "type":resource_type, "documentURL":url, "request":{"url":url}
+                    }});
+                    let _ = ws.send(WsMsg::Text(request.to_string().into())).await;
                     let event = json!({"method":"Network.responseReceived", "params":{
-                        "frameId":if *main_frame { "main-frame" } else { "child-frame" },
-                        "type":resource_type, "response":{"status":403,"url":if *gemini_host { "https://gemini.google.com/app" } else { "https://example.invalid/app" }}
+                        "frameId":frame, "requestId":"nav", "type":resource_type, "response":{"status":status,"url":url}
                     }});
                     let _ = ws.send(WsMsg::Text(event.to_string().into())).await;
                 }
@@ -353,6 +362,13 @@ async fn handle_mock_ws(
                         }
                     }
                     "probe-ui" => match &st.scenario {
+                        MockCdpScenario::DelayedComposer => {
+                            probe_count += 1;
+                            json!({
+                                "authenticated": true, "hasAccountAvatar": true, "readyComplete": true,
+                                "hasEditor": probe_count >= 8, "hasModeButton": probe_count >= 7
+                            })
+                        }
                         MockCdpScenario::GuestSignedOut => json!({
                             "authenticated": true,
                             "signedOut": false,
@@ -456,6 +472,7 @@ async fn handle_mock_ws(
                         json!({"error":"selection_mismatch"})
                     }
                     "fill" => {
+                        st.has_draft.store(true, Ordering::SeqCst);
                         if matches!(st.scenario, MockCdpScenario::Document403AfterFill) {
                             let event = json!({"method":"Network.responseReceived", "params":{
                                 "frameId":"main-frame","type":"Document","response":{"status":403,"url":"https://gemini.google.com/app"}
@@ -468,6 +485,7 @@ async fn handle_mock_ws(
                         send_polled = true;
                         json!({"submitted":false})
                     }
+                    "send" if matches!(st.scenario, MockCdpScenario::WaitBeforeSubmit) => json!({"submitted":false}),
                     "send" => {
                         if matches!(st.scenario, MockCdpScenario::RegularChat { .. } | MockCdpScenario::RegularReadback { .. } | MockCdpScenario::RegularPreSubmitRetry | MockCdpScenario::RegularSendReplyLost) {
                             assert!(regular_active && !temp_active && !task_active);
@@ -514,7 +532,10 @@ async fn handle_mock_ws(
                             json!({"submitted": true})
                         }
                     }
-                    "clear-draft" => json!({"cleared": true}),
+                    "clear-draft" => {
+                        st.has_draft.store(false, Ordering::SeqCst);
+                        json!({"cleared": true})
+                    }
                     "state" => {
                         state_poll_count += 1;
                         let turn = args.get("turn").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -667,8 +688,8 @@ async fn handle_mock_ws(
                                 json!({"path":"/app/regularthread1234","thread":"/app/regularthread1234","task":false,"queries":1,"responses":1,"complete":true,"generating":false,"body":last_prompt,"thoughts":"","queryMatches":true,"queryTexts":["retry fixture"],"temporary":false})
                             }
                             MockCdpScenario::RegularSendReplyLost => json!({"error":"internal_error"}),
-                            MockCdpScenario::HangOnNavigate | MockCdpScenario::SendBecomesReadyLate => json!({"error":"internal_error"}),
-                            MockCdpScenario::PickerDriftBeforeClick | MockCdpScenario::RegularPreSubmitRetry | MockCdpScenario::EchoAndChunkAck | MockCdpScenario::ExclusiveEffortMenu { .. } | MockCdpScenario::Document403 { .. } | MockCdpScenario::Document403AfterFill => {
+                            MockCdpScenario::WaitBeforeSubmit | MockCdpScenario::HangOnNavigate | MockCdpScenario::SendBecomesReadyLate => json!({"error":"internal_error"}),
+                            MockCdpScenario::PickerDriftBeforeClick | MockCdpScenario::RegularPreSubmitRetry | MockCdpScenario::EchoAndChunkAck | MockCdpScenario::ExclusiveEffortMenu { .. } | MockCdpScenario::DocumentResponse { .. } | MockCdpScenario::Document403AfterFill => {
                                 // Check if this is a chunk requesting GEMINI_ACK_<token>
                                 let body = if let Some(pos) = last_prompt.find("GEMINI_ACK_") {
                                     let tok: String = last_prompt[pos..]
@@ -722,6 +743,7 @@ async fn handle_mock_ws(
                                 "temporary": temp_active
                             }),
                             MockCdpScenario::GuestSignedOut => json!({"error": "signed_out"}),
+                            MockCdpScenario::DelayedComposer => unreachable!(),
                         }
                     }
                     _ => json!({"error": "internal_error"}),
@@ -1105,7 +1127,7 @@ async fn cdp_live_streaming_with_reasoning_and_usage_null() {
 
 #[tokio::test]
 async fn cdp_top_level_gemini_403_stops_without_submitting_or_retrying() {
-    let blocked = MockCdpScenario::Document403 { main_frame:true, resource_type:"Document", gemini_host:true };
+    let blocked = MockCdpScenario::DocumentResponse { main_frame:true, resource_type:"Document", status:403, url:"https://gemini.google.com/app" };
     for mode in ["chat", "regular"] {
         let mock = start_mock_cdp(blocked.clone()).await;
         let opts = fast_cdp_opts(&mock.http_base);
@@ -1124,9 +1146,9 @@ async fn cdp_top_level_gemini_403_stops_without_submitting_or_retrying() {
     let mock = start_mock_cdp(blocked).await;
     assert_eq!(probe_account_capabilities(&mock.http_base, 1, None).await.unwrap_err().code, "GW_WEB_BLOCKED");
     for scenario in [
-        MockCdpScenario::Document403 { main_frame:false, resource_type:"Document", gemini_host:true },
-        MockCdpScenario::Document403 { main_frame:true, resource_type:"XHR", gemini_host:true },
-        MockCdpScenario::Document403 { main_frame:true, resource_type:"Document", gemini_host:false },
+        MockCdpScenario::DocumentResponse { main_frame:false, resource_type:"Document", status:403, url:"https://gemini.google.com/app" },
+        MockCdpScenario::DocumentResponse { main_frame:true, resource_type:"XHR", status:403, url:"https://gemini.google.com/app" },
+        MockCdpScenario::DocumentResponse { main_frame:true, resource_type:"Document", status:403, url:"https://example.invalid/app" },
     ] {
         let mock = start_mock_cdp(scenario).await;
         let req = make_req("unrelated 403 fixture", "chat", "high");
@@ -3165,4 +3187,112 @@ async fn gateway_live_sse_error_does_not_livelock_on_closed_delta_channel() {
         "live SSE error must return promptly without biased-select livelock (took {:?})",
         t0.elapsed()
     );
+}
+
+#[tokio::test]
+async fn audit_stdio_worker_waits_for_its_own_target_on_eof() {
+    for scenario in [MockCdpScenario::HangOnNavigate, MockCdpScenario::WaitBeforeSubmit] {
+        let wait_for_fill = matches!(scenario, MockCdpScenario::WaitBeforeSubmit);
+        let mock = start_mock_cdp(scenario).await;
+        let mut child = tokio::process::Command::new(gwm_bin())
+            .args(["worker", "--cdp-url", &mock.http_base])
+            .stdin(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true)
+            .spawn().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(b"{\"prompt\":\"hello\",\"model\":\"gemini-4-carbon\",\"effort\":\"high\",\"mode\":\"chat\",\"timeout_sec\":30}\n").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while mock.state.targets.lock().unwrap().is_empty()
+                || (wait_for_fill && !mock.state.has_draft.load(Ordering::SeqCst)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        drop(stdin);
+        let out = tokio::time::timeout(Duration::from_secs(6), child.wait_with_output()).await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(&out.stderr).contains("cancelled"));
+        assert!(mock.state.targets.lock().unwrap().is_empty());
+        assert!(mock.state.submitted_prompts.lock().unwrap().is_empty());
+        assert!(!mock.state.has_draft.load(Ordering::SeqCst));
+    }
+}
+
+#[tokio::test]
+async fn audit_external_worker_success_resets_rate_limit_history() {
+    let dir = TempDir::new().unwrap();
+    let worker = make_echo_worker(dir.path(), "echo", 0);
+    let pace = dir.path().join("pace");
+    fs::write(&pace, "0 1 0").unwrap();
+    fs::set_permissions(&pace, fs::Permissions::from_mode(0o600)).unwrap();
+    let pool = SlotPool::new(vec![worker], Some(pace.clone())).unwrap();
+    let req = gwm::protocol::validate_worker_request("ok".into(), "gemini-4-neon", "high", "chat", 10, false).unwrap();
+    for expected in ["1 1", "1 2", ""] {
+        gwm::slots::run_worker_call(&pool, &req, Duration::from_secs(5)).await.unwrap();
+        let record = fs::read_to_string(&pace).unwrap();
+        let mut parts = record.split_whitespace();
+        assert!(parts.next().unwrap().parse::<u64>().unwrap() > 0);
+        let counters = parts.collect::<Vec<_>>().join(" ");
+        assert_eq!(counters, expected);
+        fs::write(&pace, format!("0 {counters}")).unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn audit_login_close_without_cdp_requires_the_exact_token_and_origin() {
+    let mut srv = start_web_login_server("http://127.0.0.1:1".into(), "127.0.0.1", 0, 60)
+        .await.unwrap();
+    let mut close = srv.take_close_rx().unwrap();
+    let port = srv.bind_addr.port();
+    let login = format!("/login/{}", srv.token);
+    let origin = format!("http://127.0.0.1:{port}");
+    for (path, header) in [
+        (login.as_str(), None), (&login, Some("https://other.invalid")),
+        (&login, Some("null")), ("/login/wrong-token", Some(origin.as_str())),
+    ] {
+        let headers = header.map(|o| vec![("Origin",o)]).unwrap_or_default();
+        assert_eq!(http_call(port,"POST",path,&headers,None).status,404);
+        assert!(close.try_recv().is_err());
+    }
+    assert_eq!(http_call(port,"POST",&login,&[("Origin",&origin)],None).status,204);
+    assert_eq!(tokio::time::timeout(Duration::from_secs(1),close.recv()).await.unwrap(),Some(()));
+    srv.stop().await;
+}
+
+
+#[tokio::test]
+async fn signed_in_probe_waits_for_picker_and_editor_after_the_account_avatar() {
+    let mock = start_mock_cdp(MockCdpScenario::DelayedComposer).await;
+    let probe = gwm::cdp::probe_account_capabilities(&mock.http_base, 1, None)
+        .await
+        .unwrap();
+    assert!(probe.authenticated && probe.has_mode_button && probe.has_editor);
+    assert_eq!(probe.available_models.len(), 3);
+}
+
+
+#[tokio::test]
+async fn audit_only_main_documents_can_expire_auth_or_start_a_cooldown() {
+    for (status, url, expected) in [
+        (429, "https://gemini.google.com/embed", "GW_WEB_LIMIT"),
+        (200, "https://accounts.google.com/ServiceLogin", "GW_NOT_AUTHENTICATED"),
+    ] {
+        for main_frame in [false, true] {
+            let mock = start_mock_cdp(MockCdpScenario::DocumentResponse {
+                main_frame, resource_type: "Document", status, url,
+            }).await;
+            let mut opts = fast_cdp_opts(&mock.http_base);
+            let hits = Arc::new(AtomicUsize::new(0));
+            let witness = hits.clone();
+            opts.on_rate_limit = Some(gwm::cdp::RateLimitHook(Arc::new(move |_| {
+                witness.fetch_add(1, Ordering::SeqCst);
+            })));
+            let req = make_req("main frame signal", "chat", "high");
+            let result = execute_cdp_request(&req, &opts, None, None).await;
+            if main_frame {
+                assert_eq!(result.unwrap_err().code, expected);
+                assert!(mock.state.submitted_prompts.lock().unwrap().is_empty());
+            } else {
+                assert_eq!(result.unwrap().response, "ECHO_TURNS=1:main frame signal");
+            }
+            assert_eq!(hits.load(Ordering::SeqCst), usize::from(main_frame && status == 429));
+        }
+    }
 }

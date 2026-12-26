@@ -478,7 +478,7 @@ async fn handle_conn(
         write_404(&mut s).await;
     };
 
-    if duplicate_hdr || method != "GET" {
+    if duplicate_hdr || !matches!(method, "GET" | "POST") {
         drain_and_404(stream).await;
         return;
     }
@@ -502,8 +502,10 @@ async fn handle_conn(
     let expected_login = format!("/login/{}", token.as_str());
     let expected_ws = format!("/ws/{}", token.as_str());
 
-    if is_ws && ct_eq_str(path, &expected_ws) {
-        // Strict CSWSH defense: require Origin header matching validated Host.
+    // Closing a link must work even when Chrome cannot sustain a screencast.
+    let closing = method == "POST" && !is_ws && ct_eq_str(raw_path, &expected_login);
+    if closing || (method == "GET" && is_ws && ct_eq_str(path, &expected_ws)) {
+        // Both control operations require Origin matching the validated Host.
         let norm_host = host_val.strip_suffix(":443").unwrap_or(&host_val);
         let is_public = extra_host_val
             .as_deref()
@@ -521,6 +523,20 @@ async fn handle_conn(
             drain_and_404(stream).await;
             return;
         }
+        if closing {
+            let mut drain = vec![0; head.len()];
+            if stream.read_exact(&mut drain).await.is_ok() {
+                let cors = if magpie_frame && req_origin.as_deref() == Some("null") {
+                    "Access-Control-Allow-Origin: null\r\n"
+                } else {
+                    ""
+                };
+                let reply = format!("HTTP/1.1 204 No Content\r\n{cors}Cache-Control: no-store\r\nConnection: close\r\n\r\n");
+                let _ = stream.write_all(reply.as_bytes()).await;
+                let _ = close_tx.send(());
+            }
+            return;
+        }
         let Ok(ws) = tokio_tungstenite::accept_async(stream).await else {
             return;
         };
@@ -531,7 +547,7 @@ async fn handle_conn(
     let mut drain = [0u8; 4096];
     let _ = tokio::time::timeout(Duration::from_millis(50), stream.read(&mut drain)).await;
 
-    if !is_ws && ct_eq_str(path, &expected_login) {
+    if method == "GET" && !is_ws && ct_eq_str(path, &expected_login) {
         let html = render_login_html(&token, timeout_sec);
         let (frame, ancestors) = if magpie_frame {
             ("SAMEORIGIN", "'self'")
@@ -984,7 +1000,7 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
 <title>gwm 临时登录 — Gemini Web</title>
 <style>
   * {{ box-sizing: border-box; }}
-  body {{ margin: 0; background: #111317; color: #f3f4f6; font: 13px/1.4 system-ui, -apple-system, sans-serif; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }}
+  body {{ margin: 0; background: #111317; color: #f3f4f6; font: 13px/1.4 system-ui, -apple-system, sans-serif; display: flex; flex-direction: column; height: 100vh; height: 100dvh; overflow: hidden; }}
   .bar {{ display: flex; align-items: center; gap: 8px; padding: 8px 12px; background: #1c1f26; border-bottom: 1px solid #2e333d; flex-wrap: wrap; }}
   .title {{ font-weight: 600; margin-right: 6px; }}
   .status {{ font-size: 12px; color: #9ca3af; margin-right: auto; }}
@@ -1002,7 +1018,7 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
   @media (max-width: 720px) {{
     .bar {{ gap: 6px; padding: 6px 8px; }}
     button {{ padding: 6px 12px; font-size: 13px; }}
-    input {{ width: 100%; flex: 1 1 160px; font-size: 14px; padding: 6px 8px; }}
+    input {{ width: 100%; min-width: 0; flex: 1 1 160px; font-size: 16px; padding: 6px 8px; }}
     .stage {{ padding: 4px; }}
   }}
 </style>
@@ -1011,7 +1027,7 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
   <div class="bar">
     <span id="titleEl" class="title">gwm 临时登录</span>
     <span id="status" class="status">正在连接 Chrome…</span>
-    <input id="pasteInput" type="text" placeholder="输入或粘贴文字后按回车">
+    <input id="pasteInput" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="输入或粘贴文字后按回车">
     <button id="closeBtn" type="button">关闭链接</button>
   </div>
   <div class="stage" id="stage">
@@ -1029,6 +1045,8 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
       placeholder: "输入或粘贴文字后按回车",
       close: "关闭链接",
       closed: "已关闭",
+      closing: "正在关闭…",
+      closeFailed: "暂时无法关闭，请重试或在控制台取消登录。",
       connected: (w, h, r) => `已连接 Chrome (${{w}}×${{h}}) · 剩余 ${{r}}`,
       countdownBtn: (s) => `关闭链接 (${{s}}s)`,
       countdownMsg: (s) => `已检测到登录成功，将在 ${{s}}s 后自动关闭`,
@@ -1043,6 +1061,8 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
       placeholder: "Type or paste text and press Enter",
       close: "Close Link",
       closed: "Closed",
+      closing: "Closing…",
+      closeFailed: "Could not close the link. Retry or cancel from the console.",
       connected: (w, h, r) => `Connected to Chrome (${{w}}×${{h}}) · ${{r}} left`,
       countdownBtn: (s) => `Close Link (${{s}}s)`,
       countdownMsg: (s) => `Signed in — auto-closing in ${{s}}s`,
@@ -1089,7 +1109,7 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
 
     const fmt = (s) => `${{Math.floor(s/60)}}:${{String(s%60).padStart(2,"0")}}`;
     const updateStatus = () => {{
-      if (closeCountdown !== null) return;
+      if (closeCountdown !== null || terminalState || ws?.readyState !== WebSocket.OPEN) return;
       if (!statusEl.classList.contains("ok") && !statusEl.classList.contains("err")) {{
         statusEl.textContent = I18N.connected(Math.round(cssW), Math.round(cssH), fmt(rem));
       }}
@@ -1118,9 +1138,10 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
     }}, 1000);
 
     const connectWs = () => {{
+      if (terminalState) return;
       ws = new WebSocket(wsUrl);
       ws.onopen = () => {{
-        reconnectAttempts = 0;
+        statusEl.className = "status";
         updateStatus();
         canvas.focus();
       }};
@@ -1133,6 +1154,7 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
             updateStatus();
           }}
         }} else if (msg.type === "frame") {{
+          reconnectAttempts = 0;
           let cssChanged = false;
           if (msg.cssW > 0 && msg.cssH > 0) {{
             cssChanged = cssW !== msg.cssW || cssH !== msg.cssH;
@@ -1180,6 +1202,8 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
           statusEl.className = "status err";
           statusEl.textContent = msg.message || I18N.connErr;
         }}
+        // The console severs window.opener. Only a popup it created closes itself.
+        if (terminalState && location.hash === '#popup' && window === window.top) window.close();
       }};
       ws.onclose = () => {{
         if (!terminalState && reconnectAttempts < MAX_RECONNECT && rem > 2) {{
@@ -1190,8 +1214,10 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
         }}
         clearInterval(timer);
         if (closeTimer) clearInterval(closeTimer);
-        closeBtn.disabled = true;
-        closeBtn.textContent = I18N.closed;
+        if (!terminalState) {{
+          closeBtn.disabled = false;
+          closeBtn.textContent = I18N.close;
+        }}
         if (!statusEl.classList.contains("ok") && !statusEl.classList.contains("err")) {{
           statusEl.textContent = I18N.connClosed;
         }}
@@ -1295,10 +1321,25 @@ fn render_login_html(token: &str, timeout_sec: u64) -> String {
       send({{type: "key", action: "keyUp", key: e.key, code: e.code, keyCode: e.keyCode || 0, modifiers: mods(e)}});
     }});
 
-    closeBtn.onclick = () => {{
+    closeBtn.onclick = async () => {{
       closeBtn.disabled = true;
-      closeBtn.textContent = "正在关闭…";
-      send({{type: "close"}});
+      closeBtn.textContent = I18N.closing;
+      try {{
+        const reply = await fetch(location.pathname, {{
+          method: "POST", referrerPolicy: "strict-origin", signal: AbortSignal.timeout(5000),
+        }});
+        if (reply.status !== 204) throw new Error();
+        terminalState = true;
+        clearInterval(timer);
+        if (closeTimer) clearInterval(closeTimer);
+        closeBtn.textContent = I18N.closed;
+        statusEl.textContent = I18N.closedMsg;
+      }} catch {{
+        closeBtn.disabled = false;
+        closeBtn.textContent = I18N.close;
+        statusEl.className = "status err";
+        statusEl.textContent = I18N.closeFailed;
+      }}
     }};
     pasteInput.addEventListener("keydown", (e) => {{
       if (e.key === "Enter") {{
