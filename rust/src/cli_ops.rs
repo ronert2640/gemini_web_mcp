@@ -2016,7 +2016,12 @@ pub fn run_launch(client: &str, model: &str, extra_args: &[String]) -> Result<i3
                 let provider = &doc["providers"]["gwm"];
                 provider["api"] == "openai-completions"
                     && provider["baseUrl"] == format!("{base}/raw/v1")
-                    && (provider["apiKey"] == token || provider["apiKey"] == "GWM_GATEWAY_TOKEN")
+                    // Pi reads a bare variable name as a literal API key.
+                    && (provider["apiKey"] == token
+                        || matches!(
+                            provider["apiKey"].as_str(),
+                            Some("$GWM_GATEWAY_TOKEN" | "${GWM_GATEWAY_TOKEN}")
+                        ))
                     && provider["models"]
                         .as_array()
                         .is_some_and(|models| models.iter().any(|m| m["id"] == model))

@@ -176,6 +176,24 @@ echo \"$@\" > \"$HOME/called\"
         fs::read_to_string(h.join("called")).unwrap().trim(),
         "--model gwm/gemini-4-carbon-chat-high"
     );
+
+    let path = h.join(".pi/agent/models.json");
+    let mut doc: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for (key, valid) in [
+        ("$GWM_GATEWAY_TOKEN", true),
+        ("${GWM_GATEWAY_TOKEN}", true),
+        ("GWM_GATEWAY_TOKEN", false),
+        ("$GWM_GATEWAY_TOKEN_SUFFIX", false),
+        ("${GWM_GATEWAY_TOKEN} ", false),
+        ("$OTHER", false),
+    ] {
+        doc["providers"]["gwm"]["apiKey"] = json!(key);
+        let raw = serde_json::to_vec(&doc).unwrap();
+        fs::write(&path, &raw).unwrap();
+        assert!(!launch("1234"));
+        assert_eq!(launch("8765"), valid, "{key}");
+        assert_eq!(fs::read(&path).unwrap(), raw);
+    }
 }
 
 #[test]

@@ -302,6 +302,8 @@ gwm connect agy  # preview only, no --write or --remove
 gwm launch agy
 ```
 
+For a hand-written `providers.gwm` entry in Pi 1.9.1, set `apiKey` to `"$GWM_GATEWAY_TOKEN"` or `"${GWM_GATEWAY_TOKEN}"`. [Pi reads plain strings as literal keys](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md). `gwm launch pi` supplies the current token to the child process and checks the endpoint and model without rewriting the file. The configuration from `gwm connect pi --write` also works with its saved key.
+
 See [extensions/antigravity/README.md](extensions/antigravity/README.md). For prompts exceeding AGY's 192 KB inline limit, write the prompt to `$GWM_PROMPT_REF_DIR/<32-hex-id>` (`chmod 0600`) and send the 80-byte pointer `GW_PROMPT_REF:<id>:<sha256>` via `/raw/`.
 
 ### 4. Magpie Native Plugin

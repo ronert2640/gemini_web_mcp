@@ -302,6 +302,8 @@ gwm connect agy  # 仅预览，不支持 --write 或 --remove
 gwm launch agy
 ```
 
+手写 Pi 1.9.1 的 `providers.gwm` 时，`apiKey` 可填 `"$GWM_GATEWAY_TOKEN"` 或 `"${GWM_GATEWAY_TOKEN}"`。[Pi 会把裸变量名当成密钥原文](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/models.md)。`gwm launch pi` 校验地址和模型，把当前令牌传给子进程，保留原配置。`gwm connect pi --write` 生成的配置仍可直接使用已保存的密钥。
+
 详情见 [extensions/antigravity/README.md](extensions/antigravity/README.md)。当单次 Prompt 超过 AGY 192 KB 内联上限时，将正文以 `0600` 权限写入 `$GWM_PROMPT_REF_DIR/<32位十六进制ID>`，再通过 `/raw/` 发送约 80 字节指针 `GW_PROMPT_REF:<id>:<sha256>`。
 
 ### 4. Magpie 原生插件
