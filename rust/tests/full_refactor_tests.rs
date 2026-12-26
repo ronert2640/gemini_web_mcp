@@ -1433,11 +1433,9 @@ fn http_call(
         req.push_str(&format!("Content-Length: {}\r\n", b.len()));
     }
     req.push_str("\r\n");
+    // An early 404 or 403 can close the connection between separate writes.
+    req.push_str(body.unwrap_or_default());
     stream.write_all(req.as_bytes()).unwrap();
-    if let Some(b) = body {
-        stream.write_all(b.as_bytes()).unwrap();
-    }
-    stream.flush().unwrap();
 
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).unwrap();

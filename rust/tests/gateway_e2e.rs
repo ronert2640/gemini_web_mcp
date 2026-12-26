@@ -197,11 +197,10 @@ fn raw_http(
         }
     }
     req.push_str("\r\n");
-    stream.write_all(req.as_bytes()).unwrap();
-    if let Some(b) = body {
-        stream.write_all(b).unwrap();
-    }
-    stream.flush().unwrap();
+    // Keep the body with the headers even when the gateway rejects a request early.
+    let mut req = req.into_bytes();
+    req.extend_from_slice(body.unwrap_or_default());
+    stream.write_all(&req).unwrap();
 
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).unwrap();
