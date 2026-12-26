@@ -279,6 +279,17 @@ pub fn validate_token(token: &str) -> bool {
         && !token.trim().is_empty()
 }
 
+/// Resolve the optional task prefix once, while the original user text is available.
+pub(crate) fn resolve_mode<'a>(mode: &'a str, prompt: &str) -> &'a str {
+    if mode != "auto" {
+        return mode;
+    }
+    match prompt.strip_prefix("[task]") {
+        Some(rest) if rest.starts_with(char::is_whitespace) && !rest.trim().is_empty() => "task",
+        _ => "chat",
+    }
+}
+
 pub fn validate_worker_request(
     prompt: String,
     model: &str,
@@ -299,16 +310,8 @@ pub fn validate_worker_request(
         return Err(GwError::bad_request());
     }
 
-    let is_auto_task = mode == "auto"
-        && prompt.starts_with("[task]")
-        && prompt[6..]
-            .chars()
-            .next()
-            .map(|c| c.is_whitespace())
-            .unwrap_or(false)
-        && !prompt[6..].trim().is_empty();
-
-    let resolved_mode = if mode == "task" || is_auto_task {
+    let mode = resolve_mode(mode, &prompt);
+    let resolved_mode = if mode == "task" {
         Some("task".to_string())
     } else if matches!(mode, "session" | "regular") {
         if effort == "default" {

@@ -1263,17 +1263,7 @@ async fn run_ask(
     let prompt = read_stdin_bounded(PROMPT_BYTES)?;
 
     let effective_mode: Option<&str> = match mode.as_deref() {
-        Some("auto") => {
-            let is_auto_task = prompt.starts_with("[task]")
-                && prompt[6..]
-                    .chars()
-                    .next()
-                    .map(|c| c.is_whitespace())
-                    .unwrap_or(false)
-                && !prompt[6..].trim().is_empty();
-            Some(if is_auto_task { "task" } else { "chat" })
-        }
-        Some(m) => Some(m),
+        Some(m) => Some(crate::protocol::resolve_mode(m, &prompt)),
         None => {
             if session_id.is_some() {
                 Some("session")

@@ -3190,6 +3190,72 @@ async fn gateway_live_sse_error_does_not_livelock_on_closed_delta_channel() {
 }
 
 #[tokio::test]
+async fn audit_delegate_auto_resolves_before_wrapping() {
+    let dir = TempDir::new().unwrap();
+    for sub in ["", "inbox", "outbox"] {
+        gwm::config::ensure_private_dir(&dir.path().join(sub)).unwrap();
+    }
+    let worker = make_echo_worker(dir.path(), "echo", 0);
+    let pool = SlotPool::new(vec![worker], None).unwrap();
+    let agents = MultiAgents::new(dir.path().to_owned(), WorkerBackend::ExternalWorkers(pool)).unwrap();
+    for prompt in ["[task] reply", "[task]\nreply"] {
+        let out = agents.execute(&json!({"tasks":[{"role":"review","prompt":prompt,"mode":"auto","effort":"default"}]})).await.unwrap();
+        assert_eq!(out["succeeded"], 1, "{out}");
+        assert_eq!(out["results"][0]["effort"], "default");
+    }
+    for (prompt, expected) in [("[task] hi", "default"), ("[task]", "high"), ("[task]extra", "high")] {
+        let out = agents.execute(&json!({"tasks":[{"role":"review","prompt":prompt,"mode":"auto"}]})).await.unwrap();
+        assert_eq!(out["results"][0]["effort"], expected);
+    }
+    for invalid in [json!({"inputs":"file"}), json!({"mode":"session"}), json!({"effort":false}), json!({"model":false}), json!({"mode":"task","effort":"high"})] {
+        let mut task = json!({"role":"review","prompt":"hi"});
+        task.as_object_mut().unwrap().extend(invalid.as_object().unwrap().clone());
+        assert!(agents.execute(&json!({"tasks":[task]})).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn audit_cancelled_delegation_never_dispatches_the_selected_files() {
+    let dir = TempDir::new().unwrap();
+    for sub in ["", "inbox", "outbox"] {
+        gwm::config::ensure_private_dir(&dir.path().join(sub)).unwrap();
+    }
+    fs::write(dir.path().join("inbox/input.txt"), "test-only").unwrap();
+    let worker = dir.path().join("worker");
+    fs::write(&worker, r#"#!/usr/bin/env python3
+import sys, json, pathlib, time
+root = pathlib.Path(__file__).parent
+q = json.loads(sys.stdin.readline())
+if q['prompt'].startswith('Choose relevant files'):
+    (root/'choosing').touch()
+    while not (root/'release').exists(): time.sleep(.01)
+else:
+    (root/'resubmitted').touch()
+print(json.dumps(dict(status='SUCCESS', model=q['model'], effort=q['effort'], usage=None, response='["input.txt"]')))
+"#).unwrap();
+    fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
+    let pool = SlotPool::new(vec![worker], None).unwrap();
+    let ag = MultiAgents::new(dir.path().to_owned(), WorkerBackend::ExternalWorkers(pool.clone())).unwrap();
+    let task = tokio::spawn(async move {
+        ag.execute(&json!({"tasks":[{"role":"audit","prompt":"check","inputs":["input.txt"],"lazy":true}]})).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !dir.path().join("choosing").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    let owns_cleanup = pool.active_reaper_count() == 1 || pool.busy_count() == 0;
+    fs::write(dir.path().join("release"), "").unwrap();
+    pool.drain_reapers().await;
+    assert!(owns_cleanup, "a detached task still owns the worker");
+    assert_eq!(pool.busy_count(), 0);
+    assert!(!dir.path().join("resubmitted").exists());
+    assert!(dir.path().join("outbox").read_dir().unwrap().all(|batch| !batch.unwrap().path().join("audit.md").exists()));
+}
+
+#[tokio::test]
 async fn audit_stdio_worker_waits_for_its_own_target_on_eof() {
     for scenario in [MockCdpScenario::HangOnNavigate, MockCdpScenario::WaitBeforeSubmit] {
         let wait_for_fill = matches!(scenario, MockCdpScenario::WaitBeforeSubmit);

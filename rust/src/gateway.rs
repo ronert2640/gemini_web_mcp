@@ -2044,19 +2044,7 @@ async fn handle_mcp(
             let expect_json_opt = mcp_expect_json.or(overrides.expect_json_object);
             let expect_json = expect_json_opt == Some(true);
 
-            let resolved_mode_str = if raw_mode == Some("auto") {
-                let is_auto_task = prompt.starts_with("[task]")
-                    && prompt[6..]
-                        .chars()
-                        .next()
-                        .map(|c| c.is_whitespace())
-                        .unwrap_or(false)
-                    && !prompt[6..].trim().is_empty();
-                Some(if is_auto_task { "task" } else { "chat" })
-            } else {
-                raw_mode
-            };
-
+            let resolved_mode_str = raw_mode.map(|mode| crate::protocol::resolve_mode(mode, prompt));
             let decision = match route_model(raw_model, resolved_mode_str, raw_effort) {
                 Ok(d) => d,
                 Err(_) => return rpc_error(id, -32602, INVALID_REQUEST),
