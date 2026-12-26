@@ -956,3 +956,55 @@ test("login page recovers when authorization starts after the page opens", async
   assert.deepEqual(navigated, ["https://example.org/service/login/" + "a".repeat(48)])
   assert.equal(scripts.length, 1)
 })
+
+test("console tests each listed model in order and stops at a global error or cancellation", async () => {
+  const { runInNewContext } = await import("node:vm")
+  const html = fs.readFileSync(new URL("../ui/index.html", import.meta.url), "utf8")
+  const script = html.split("<script>")[1].split("</script>")[0]
+  const calls = [], nodes = {}
+  const get = id => nodes[id] ??= { value: "", hidden: true, addEventListener() {}, removeAttribute() {}, replaceChildren() {} }
+  get("testPrompt").value = "private draft"
+  get("testModel").options = [{ value: "" }]
+  get("testModel").add = option => get("testModel").options.push(option)
+  const ids = ["gemini-4-neon", "gemini-4-carbon", "gemini-auto", "gemini-4-hydrogen-regular"]
+  const status = {
+    ok: true, auth: { status: "authenticated", authenticated: true }, settings: { defaultMode: "regular" },
+    models: ids.map(id => ({ id, name: id })), gateway: {}, pool: { cdpReachable: true, slots: [] },
+  }
+  let confirmed = false, stop, active = 0, peak = 0
+  await runInNewContext(script, {
+    __GWM_UI_TOKEN__: "test", URLSearchParams, AbortController, AbortSignal, location: { search: "" },
+    setTimeout() {}, clearTimeout() {}, Option: class { constructor(_, value) { this.value = value } },
+    document: { getElementById: get, createElement: () => ({}) }, confirm: () => confirmed,
+    async fetch(url, { body, signal }) {
+      if (url.endsWith("/status")) return Response.json(status)
+      const payload = JSON.parse(body)
+      calls.push(payload)
+      peak = Math.max(peak, ++active)
+      await new Promise(resolve => setImmediate(resolve))
+      active--
+      if (stop === "abort") get("stopTestBtn").onclick()
+      signal.throwIfAborted()
+      const code = stop || (payload.model.includes("carbon") && "GW_MODEL_UPGRADE_REQUIRED")
+      if (code) return Response.json({ ok: false, data: { error: { code } } }, { status: 400 })
+      return Response.json({ ok: true, elapsedMs: 2, data: { choices: [{ message: { content: "OK" } }] } })
+    },
+  })
+  assert.equal(typeof get("testAllBtn").onclick, "function")
+  await get("testAllBtn").onclick()
+  assert.equal(calls.length, 0)
+  confirmed = true
+  await Promise.all([get("testAllBtn").onclick(), get("testAllBtn").onclick()])
+  assert.equal(peak, 1)
+  assert.deepEqual(calls, ids.map(model => ({ model, prompt: "Reply with exactly: OK" })))
+  assert.match(get("testStatus").textContent, /3\s*\/\s*4/)
+  assert.match(get("testOut").textContent, /GW_MODEL_UPGRADE_REQUIRED/)
+  assert.equal(get("testPrompt").value, "private draft")
+  for (stop of ["GW_WEB_LIMIT", "GW_WEB_BLOCKED", "GW_NOT_AUTHENTICATED", "abort"]) {
+    calls.length = 0
+    await get("testAllBtn").onclick()
+    assert.equal(calls.length, 1)
+    assert.equal(get("testAllBtn").disabled, false)
+    assert.equal(get("stopTestBtn").hidden, true)
+  }
+})

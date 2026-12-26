@@ -122,6 +122,7 @@
         <textarea id="testPrompt" aria-label="测试提示词" required>Reply with exactly: OK</textarea>
         <div class="row">
           <button id="runTestBtn" class="primary" disabled>发送测试</button>
+          <button id="testAllBtn" disabled>逐个测试全部模型</button>
           <button id="stopTestBtn" hidden>停止等待</button>
           <span id="testStatus" class="sub" role="status"></span>
         </div>
@@ -185,7 +186,7 @@
     $(id).textContent = text;
     $(id).className = "sub " + tone;
   };
-  let saved, apiKey, dirty = false, currentLogin, test, poll, revision = 0;
+  let saved, apiKey, dirty = false, currentLogin, test, poll, revision = 0, canTestAll = false;
   const settings = ["cdpUrl", "slots", "defaultMode", "paceSec", "timeoutSec", "toolBridge"];
   const fieldErrors = {
     cdpUrl: "请输入本机 Chrome 调试地址，例如 http://127.0.0.1:29329",
@@ -211,7 +212,7 @@
       const code = out.data?.error?.code || out.error?.code || out.error;
       const reason = response.status === 401 && !out.data ? "页面授权已失效，请重新加载页面" :
         fieldErrors[out.field] || (typeof code === "string" ? code : "请求失败（HTTP " + response.status + "）");
-      throw new Error(Object.hasOwn(guidance, reason) ? guidance[reason] + "（" + reason + "）" : reason);
+      throw new Error(Object.hasOwn(guidance, reason) ? guidance[reason] + "（" + reason + "）" : reason, { cause: code });
     }
     return out;
   }
@@ -275,6 +276,7 @@
     $("testEffort").disabled = !manual || Boolean(test);
     if (!manual) $("testEffort").value = "";
     $("runTestBtn").disabled = Boolean(test) || !model || !$("testPrompt").value.trim();
+    $("testAllBtn").disabled = Boolean(test) || !canTestAll;
     $("testHint").textContent = !model ? "请选择模型。测试将使用已保存的设置。" :
       auto ? "临时对话，模型和思考等级由网页自动选择。" :
       mode === "task" ? "任务会保存到 Gemini 历史，思考等级由网页决定。" :
@@ -294,6 +296,7 @@
       $("copyKeyBtn").disabled = $("rotateKeyBtn").disabled = false;
       renderAuth(data.auth);
       const p = data.pool;
+      canTestAll = data.auth.status === "authenticated" && p.cdpReachable && !p.loginLeaseActive && !p.globalExclusiveLocked;
       $("poolSummary").textContent = !p.cdpReachable ? "无法连接 Chrome，请检查调试地址或重新登录。" :
         p.loginLeaseActive || p.globalExclusiveLocked ? "网页登录期间暂停接收新请求。" : p.browser || "Chrome 已连接";
       $("freeSlots").textContent = p.cdpReachable ? "空闲 " + p.freeSlots + " / " + p.totalSlots : "离线";
@@ -318,6 +321,8 @@
       $("offline").hidden = false;
       $("offline").textContent = failure(err) + "。下方显示上次获取的信息。";
       $("copyKeyBtn").disabled = $("rotateKeyBtn").disabled = true;
+      canTestAll = false;
+      updateTest();
     } finally {
       if (version === revision) poll = setTimeout(loadStatus, $("loginLinkBox").hidden ? 5000 : 1500);
     }
@@ -419,24 +424,49 @@
   };
   $("testModel").onchange = $("testPrompt").oninput = updateTest;
   $("stopTestBtn").onclick = () => test?.abort();
-  $("runTestBtn").onclick = async () => {
-    if (test || $("runTestBtn").disabled) return;
+  $("runTestBtn").onclick = () => runTests(false);
+  $("testAllBtn").onclick = () => runTests(true);
+  async function runTests(all) {
+    if (test || $(all ? "testAllBtn" : "runTestBtn").disabled) return;
+    const models = all ? Array.from($("testModel").options, o => o.value).filter(Boolean) : [$("testModel").value];
+    if (all && !confirm("将按已保存的模式和默认等级逐个测试 " + models.length +
+      " 个模型。每项发送一次固定短提示，可能消耗配额并写入 Gemini 历史。继续吗？")) return;
     test = new AbortController();
     $("testOut").hidden = $("testDetails").hidden = true;
+    $("testOut").textContent = "";
     $("testModel").disabled = $("testPrompt").disabled = true;
     $("stopTestBtn").hidden = false;
     updateTest();
     message("testStatus", "正在等待回复…");
     try {
-      const out = await request("test", {
-        model: $("testModel").value, effort: $("testEffort").value || undefined, prompt: $("testPrompt").value,
-      }, test.signal);
-      const answer = out.data?.choices?.[0]?.message?.content;
-      if (typeof answer !== "string" || !answer.trim()) throw new Error("没有收到可显示的回复，请检查模型和网关。");
-      $("testOut").textContent = answer;
-      $("testJson").textContent = JSON.stringify(out.data, null, 2);
-      $("testOut").hidden = $("testDetails").hidden = false;
-      message("testStatus", "已收到回复 · " + (out.elapsedMs / 1000).toFixed(2) + " 秒", "ok");
+      let passed = 0;
+      for (const [index, model] of models.entries()) {
+        if (all) message("testStatus", "正在测试 " + (index + 1) + "/" + models.length + " · " + model);
+        try {
+          const body = all ? { model, prompt: "Reply with exactly: OK" } :
+            { model, effort: $("testEffort").value || undefined, prompt: $("testPrompt").value };
+          const out = await request("test", body, test.signal);
+          const answer = out.data?.choices?.[0]?.message?.content;
+          if (typeof answer !== "string" || !answer.trim()) throw new Error("没有收到可显示的回复，请检查模型和网关。");
+          const elapsed = (out.elapsedMs / 1000).toFixed(2) + " 秒";
+          $("testOut").hidden = false;
+          if (!all) {
+            $("testOut").textContent = answer;
+            $("testJson").textContent = JSON.stringify(out.data, null, 2);
+            $("testDetails").hidden = false;
+            message("testStatus", "已收到回复 · " + elapsed, "ok");
+            return;
+          }
+          passed++;
+          $("testOut").textContent += model + " · 已回复 · " + elapsed + "\n";
+        } catch (err) {
+          if (!all || test.signal.aborted) throw err;
+          $("testOut").hidden = false;
+          $("testOut").textContent += model + " · " + failure(err) + "\n";
+          if (!["GW_MODEL_UPGRADE_REQUIRED", "GW_SELECTION_MISMATCH"].includes(err.cause)) throw err;
+        }
+      }
+      message("testStatus", "已收到回复 " + passed + "/" + models.length, passed === models.length ? "ok" : "warn");
     } catch (err) {
       message("testStatus", test.signal.aborted ? "已停止等待，网页端可能仍在处理。" : failure(err), test.signal.aborted ? "" : "err");
     } finally {
@@ -446,7 +476,7 @@
       updateTest();
       await loadStatus();
     }
-  };
+  }
   loadStatus().then(auth => {
     if (qs.get("autologin") === "1" && auth && !auth.authenticated && !auth.login.active) login(false, false);
   });
