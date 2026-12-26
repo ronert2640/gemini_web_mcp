@@ -1,0 +1,42 @@
+# Include only inside the exact Magpie Web location = /, alongside its proxy headers.
+# Keep the original, authenticated app.js. Match only the reviewed 0.1.7041 asset.
+proxy_set_header Accept-Encoding "";
+proxy_set_header If-None-Match "";
+proxy_set_header If-Modified-Since "";
+sub_filter '<script src="app.js?v=02dabd70db8f"></script>' '<script src="app.js?v=02dabd70db8f"></script><script>
+(() => {
+  const send = window.provTest;
+  if (typeof send !== "function") return;
+  window.provTest = async function(id, body) {
+    const models = body?.test;
+    if (id !== "gemini-web-mcp" || !Array.isArray(models) || models.length < 2)
+      return send.apply(this, arguments);
+
+    let first;
+    for (const [i, model] of models.entries()) {
+      // Each native single test owns its timer, stop button and cancellation.
+      const pending = send.call(this, id, { ...body, test: [model] });
+      for (const button of document.querySelectorAll("[data-tests=gemini-web-mcp]"))
+        button.append(" " + (i + 1) + "/" + models.length);
+      const result = await pending;
+      const groups = result.keys ?? [result];
+      const saved = first?.keys ?? [first];
+      if (!groups.length || (first && groups.length !== saved.length))
+        throw new Error("Magpie test accounts changed");
+      for (const group of groups) {
+        const row = group.results?.[0];
+        if (group.results?.length !== 1 || row?.model !== model)
+          throw new Error("Unexpected Magpie test result");
+        if (first) {
+          const target = saved.find(key => key.id === group.id);
+          if (!target || target.results.length !== i)
+            throw new Error("Magpie test accounts changed");
+          target.results.push(row);
+        }
+      }
+      first ??= result;
+    }
+    return first;
+  };
+})();
+</script>';
