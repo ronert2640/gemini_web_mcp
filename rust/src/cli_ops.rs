@@ -23,7 +23,7 @@ use crate::cdp::{
 use crate::config::{
     default_config_dir, default_login_lease_path, default_runtime_lock_dir, default_state_dir,
     discover_chrome_binary, ensure_private_dir, generate_gateway_token, home_dir, is_loopback_host,
-    load_merged_env, parse_cdp_url, parse_env_contents, parse_env_file, resolve_token_with_fallback,
+    load_merged_env, parse_cdp_url, parse_env_contents, parse_env_file, resolve_token_with_fallback, state_dir_from_env,
     validate_proxy_url, which_in_path, write_private_file, GwmConfig, DEFAULT_CDP_URL,
     DEFAULT_GATEWAY_HOST, DEFAULT_GATEWAY_PORT, DEFAULT_SLOTS, CDP_TIMEOUT_ENV_KEYS,
 };
@@ -797,8 +797,6 @@ pub async fn run_up(
     if gw_pid.is_none() {
         let exe = std::env::current_exe()
             .map_err(|_| GwError::bad_gateway(crate::protocol::WORKER_FAILED))?;
-        let token = resolve_token_with_fallback(Some(&cfg.config_dir))
-            .ok_or_else(GwError::bad_request)?;
         let mut gw_log = fs::OpenOptions::new()
             .create(true)
             .append(true)
@@ -832,7 +830,8 @@ pub async fn run_up(
         if tool_bridge {
             cmd.arg("--tool-bridge");
         }
-        cmd.env("GWM_GATEWAY_TOKEN", token)
+        // Inherit explicit token overrides only. A file-backed gateway follows init --force.
+        cmd.env("GWM_CONFIG_DIR", &cfg.config_dir)
             .env("GWM_PACE_FILE", &cfg.pace_file)
             .env("GWM_STATE_DIR", &cfg.state_dir)
             .stdin(Stdio::null())
@@ -879,9 +878,7 @@ pub async fn run_up(
 
 pub fn run_down() -> Value {
     let env = load_merged_env(None);
-    let state_dir = GwmConfig::from_env_map(&env)
-        .map(|c| c.state_dir)
-        .unwrap_or_else(|_| default_state_dir());
+    let state_dir = state_dir_from_env(&env);
     let _lock = match lifecycle_lock(&state_dir) {
         Ok(lock) => Some(lock),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -900,18 +897,12 @@ pub fn run_down() -> Value {
 
 pub async fn run_status() -> Value {
     let env = load_merged_env(None);
-    let cfg = GwmConfig::from_env_map(&env).ok();
-    let state_dir = cfg
-        .as_ref()
-        .map(|c| c.state_dir.clone())
-        .unwrap_or_else(default_state_dir);
+    let state_dir = state_dir_from_env(&env);
     let gw_pid = managed_pid(&state_dir.join("gateway.pid"));
     let br_pid = managed_pid(&state_dir.join("browser.pid"));
-    let cdp_url = cfg
-        .as_ref()
-        .map(|c| c.cdp_url.clone())
-        .unwrap_or_else(|| DEFAULT_CDP_URL.to_string());
-    let cdp_ok = probe_cdp_version(&cdp_url, Duration::from_secs(1))
+    let cdp_url = env.get("GWM_CDP_URL").map(String::as_str)
+        .filter(|s| !s.trim().is_empty()).unwrap_or(DEFAULT_CDP_URL);
+    let cdp_ok = probe_cdp_version(cdp_url, Duration::from_secs(1))
         .await
         .is_ok();
     json!({
@@ -1281,7 +1272,11 @@ async fn run_login_full(
                     guard.spawned_chrome = Some(child);
                     // Wait briefly for CDP to come up, surfacing stderr immediately if Chrome exits early.
                     let boot_deadline = Instant::now() + Duration::from_secs(8);
-                    while Instant::now() < boot_deadline {
+                    loop {
+                        if Instant::now() >= boot_deadline {
+                            eprintln!("gwm login: Chrome did not become ready within 8 seconds");
+                            return Err(GwError::bad_gateway(BROWSER_UNAVAILABLE));
+                        }
                         if probe_cdp_version(&cfg.cdp_url, Duration::from_millis(400))
                             .await
                             .is_ok()
@@ -1299,7 +1294,7 @@ async fn run_login_full(
                                     "gwm login: Chrome exited early ({st}): {}",
                                     err_txt.trim()
                                 );
-                                break;
+                                return Err(GwError::bad_gateway(BROWSER_UNAVAILABLE));
                             }
                         }
                         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -1307,10 +1302,12 @@ async fn run_login_full(
                 }
                 Err(e) => {
                     eprintln!("gwm login: Failed to launch Chrome ({}): {e}", chrome.display());
+                    return Err(GwError::bad_gateway(BROWSER_UNAVAILABLE));
                 }
             }
         } else {
             eprintln!("gwm login: No Chrome/Chromium binary found in PATH.");
+            return Err(GwError::bad_gateway(BROWSER_UNAVAILABLE));
         }
     }
 
@@ -1655,6 +1652,10 @@ pub fn run_connect(
         }
         "pi" => {
             let path = pi_models_path();
+            // Pi defaults to medium. Never override an alias that already fixes the effort.
+            let adjustable = crate::routing::route_model(model, None, None)
+                .is_ok_and(|r| r.model != crate::protocol::AUTO_MODEL
+                    && (model == r.model || model.ends_with("-regular")) && r.mode != "task");
             let make_provider = |tok: &str| {
                 json!({
                     "api": "openai-completions",
@@ -1663,10 +1664,10 @@ pub fn run_connect(
                     "models": [{
                         "id": model,
                         "name": model,
-                        "reasoning": true,
+                        "reasoning": adjustable,
                         "contextWindow": 1_000_000,
                         "maxTokens": 65_536,
-                        "compat": {"supportsReasoningEffort": true}
+                        "compat": {"supportsReasoningEffort": adjustable}
                     }]
                 })
             };
@@ -1715,24 +1716,12 @@ pub fn run_connect(
             if write || remove {
                 return Err(GwError::bad_request());
             }
-            let snippet = json!({
-                "modelProvider": "gemini",
-                "model": model,
-                "customModelsConfig": {
-                    "customModels": {
-                        model: {
-                            "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
-                            "modelName": model,
-                            "label": model,
-                        }
-                    }
-                }
-            });
+            let snippet = agy_settings(model);
             Ok(json!({
                 "client": "agy",
                 "base_url": format!("{base}/raw"),
                 "settings": snippet,
-                "command": format!("GEMINI_API_KEY=$GWM_GATEWAY_TOKEN GOOGLE_GEMINI_BASE_URL={base}/raw agy --model {model}"),
+                "command": format!("gwm launch agy --model {model}"),
             }))
         }
         "mcp" => {
@@ -1762,6 +1751,22 @@ pub fn run_connect(
         }
         _ => Err(GwError::bad_request()),
     }
+}
+
+fn agy_settings(model: &str) -> Value {
+    json!({
+        "modelProvider": "gemini",
+        "model": model,
+        "customModelsConfig": {
+            "customModels": {
+                model: {
+                    "apiProvider": "API_PROVIDER_GOOGLE_GEMINI",
+                    "modelName": model,
+                    "label": model,
+                }
+            }
+        }
+    })
 }
 
 fn pi_models_path() -> PathBuf {
@@ -1854,15 +1859,24 @@ fn edit_codex(
 ) -> Result<Option<String>, GwError> {
     let bad = GwError::bad_request;
     let parse = |text: &str| text.parse::<toml_edit::DocumentMut>().map_err(|_| bad());
+    let cleaned;
     let clean = if let Some(state) = saved {
-        parse(raw)?;
+        let doc = parse(raw)?;
         let old = state.installed.as_str().ok_or_else(bad)?;
-        if !old.starts_with("\n# >>> gwm-managed >>>\n")
-            || !old.ends_with("# <<< gwm-managed <<<\n")
-        {
+        // Codex can insert a new table before the trailing comment. Only remove the
+        // exact generated provider and marker, never other text between them.
+        let end = "# <<< gwm-managed <<<\n";
+        let provider = old.strip_suffix(end)
+            .filter(|v| v.starts_with("\n# >>> gwm-managed >>>\n[model_providers.gwm]\n"))
+            .ok_or_else(bad)?;
+        let (head, rest) = raw.split_once(provider).ok_or_else(bad)?;
+        let (between, tail) = rest.split_once(end).ok_or_else(bad)?;
+        let fields = |d: &toml_edit::DocumentMut| d.get("model_providers")?.get("gwm")?.as_table().map(|t| t.len());
+        if fields(&doc) != fields(&parse(old)?) || fields(&doc).is_none() {
             return Err(bad());
         }
-        raw.strip_suffix(old).ok_or_else(bad)?
+        cleaned = format!("{head}{between}{tail}");
+        &cleaned
     } else {
         raw
     };
@@ -1988,8 +2002,11 @@ pub fn run_launch(client: &str, model: &str, extra_args: &[String]) -> Result<i3
             c.env("GEMINI_API_KEY", &token)
                 .env("GOOGLE_GEMINI_BASE_URL", format!("{base}/raw"))
                 .env("NO_PROXY", "127.0.0.1,localhost,::1")
-                .args(["--model", model])
-                .args(extra_args);
+                .args(["--model", model]);
+            if !extra_args.iter().any(|arg| arg == "--settings" || arg.starts_with("--settings=")) {
+                c.arg("--settings").arg(agy_settings(model).to_string());
+            }
+            c.args(extra_args);
             c
         }
         "pi" => {

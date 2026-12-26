@@ -167,3 +167,35 @@ fn p04_direct_gateway_uses_init_port_without_export() {
     child.wait().unwrap();
     assert_eq!(url.trim(), format!("http://127.0.0.1:{port}"));
 }
+
+#[test]
+fn audit_gateway_follows_private_file_rotation_and_fails_closed() {
+    use std::io::Write;
+    let home = initialized();
+    let path = home.path().join(".config/gwm/gateway.env");
+    let token = || gwm::config::parse_env_file(&path).unwrap()["GWM_GATEWAY_TOKEN"].clone();
+    let old = token();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_gwm"))
+        .env_clear().env("HOME",home.path())
+        .args(GATEWAY).stdout(Stdio::piped()).spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let addr = line.trim().strip_prefix("http://").unwrap();
+    let status = |key: &str| {
+        let mut conn = std::net::TcpStream::connect(addr).unwrap();
+        write!(conn, "GET /v1/models HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {key}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut response = String::new();
+        BufReader::new(conn).read_line(&mut response).unwrap();
+        response.split_whitespace().nth(1).unwrap().parse::<u16>().unwrap()
+    };
+    let before = status(&old);
+    let rotated = run(&home, &["init", "--force"]);
+    let new = token();
+    let after = [status(&old), status(&new)];
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    let insecure = status(&new);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    assert!(rotated.status.success() && old != new);
+    assert_eq!((before, after, insecure), (200, [401, 200], 401));
+}

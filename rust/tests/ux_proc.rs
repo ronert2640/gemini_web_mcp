@@ -134,3 +134,35 @@ fn b04_timeout_reaps_wrapper_and_browser() {
     assert!(!root.join("browser.pid").exists());
     assert!(!root.join("gateway.pid").exists());
 }
+
+#[test]
+fn audit_invalid_slots_never_switches_the_managed_state_directory() {
+    let tmp = tempdir().unwrap();
+    let h = tmp.path();
+    let state = h.join("custom");
+    assert!(gwm(h, "init").arg("--state-dir").arg(&state).output().unwrap().status.success());
+    // A live PID without its ownership record must report an error, not stop another instance.
+    fs::write(state.join("gateway.pid"), std::process::id().to_string()).unwrap();
+    for action in ["status", "down"] {
+        let out = gwm(h, action).env_remove("GWM_STATE_DIR").env("GWM_SLOTS", "oops").output().unwrap();
+        let result: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(result["gateway_error"], "unverified_identity", "{result}");
+        assert!(state.join("gateway.pid").exists());
+    }
+}
+
+#[test]
+fn audit_failed_chrome_never_publishes_a_login_link() {
+    let tmp = tempdir().unwrap();
+    let h = tmp.path();
+    script(&h.join("chrome"), "exit 42");
+    let out = gwm(h, "login")
+        .env("DISPLAY", ":999")
+        .args(["--web", "--web-host", "127.0.0.1", "--timeout-sec", "1"])
+        .output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(!err.contains("/login/"));
+    assert!(err.contains("GW_BROWSER_UNAVAILABLE"));
+    assert!(!h.join("lease").exists());
+}

@@ -167,6 +167,10 @@ pub fn validate_loopback_host(host: &str) -> Result<IpAddr, GwError> {
 
 /// Bind the TCP listener, print `http://<host>:<port>\n` flushed to stdout, and serve until SIGINT/SIGTERM.
 pub async fn serve(cfg: GatewayConfig) -> Result<(), GwError> {
+    serve_with_config_dir(cfg, None).await
+}
+
+pub(crate) async fn serve_with_config_dir(cfg: GatewayConfig, token_dir: Option<PathBuf>) -> Result<(), GwError> {
     if !validate_token(&cfg.token) || !(1..=MAX_TIMEOUT).contains(&cfg.timeout_sec) {
         return Err(GwError::bad_request());
     }
@@ -216,11 +220,13 @@ pub async fn serve(cfg: GatewayConfig) -> Result<(), GwError> {
                 while conn_tasks.try_join_next().is_some() {}
                 let _ = stream.set_nodelay(true);
                 let st = state.clone();
+                let dir = token_dir.clone();
                 conn_tasks.spawn(async move {
                     let io = TokioIo::new(stream);
                     let svc = service_fn(move |req| {
                         let st = st.clone();
-                        async move { Ok::<_, Infallible>(handle_request(st, req).await) }
+                        let dir = dir.clone();
+                        async move { Ok::<_, Infallible>(handle_request(st, req, dir).await) }
                     });
                     let _ = http1::Builder::new()
                         .keep_alive(true)
@@ -610,7 +616,7 @@ struct RequestOverrides {
     max_retries: Option<usize>,
 }
 
-async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Response<RespBody> {
+async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>, token_dir: Option<PathBuf>) -> Response<RespBody> {
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
     let method = req.method().clone();
@@ -647,13 +653,24 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Res
             }
     );
 
-    // Loopback Host & Origin enforcement on every route.
-    if let Err(err) = check_host_and_origin(&req, state.port) {
-        if !matches!(endpoint, ParsedEndpoint::Healthz)
-            && check_bearer_auth(&req, &state.token, allow_goog, allow_anthropic).is_err()
-        {
-            return error_response(&GwError::unauthorized());
+    // Reopen the private file for every authenticated request, including keep-alive
+    // requests. A missing or unsafe file must never reactivate the startup key.
+    if !matches!(endpoint, ParsedEndpoint::Healthz) {
+        let rotated;
+        let token = if let Some(dir) = token_dir {
+            let Some(key) = crate::config::file_token(&dir) else {
+                return error_response(&GwError::unauthorized());
+            };
+            rotated = key;
+            &rotated
+        } else {
+            &state.token
+        };
+        if let Err(err) = check_bearer_auth(&req, token, allow_goog, allow_anthropic) {
+            return error_response(&err);
         }
+    }
+    if let Err(err) = check_host_and_origin(&req, state.port) {
         return error_response(&err);
     }
 
@@ -681,10 +698,6 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>) -> Res
             }
         }
         return json_response(StatusCode::OK, &body, &[]);
-    }
-
-    if let Err(err) = check_bearer_auth(&req, &state.token, allow_goog, allow_anthropic) {
-        return error_response(&err);
     }
 
     // GET /v1/models, /text/v1/models, /raw/v1/models

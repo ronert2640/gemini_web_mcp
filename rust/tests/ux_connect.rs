@@ -226,3 +226,73 @@ fn p05_preview_is_explicit() {
     assert!(preview.contains("gwm init"));
     assert!(!preview.contains("REPL...OKEN"));
 }
+
+#[test]
+fn audit_pi_only_advertises_effort_for_adjustable_models() {
+    let home = tempdir().unwrap();
+    for (name, adjustable) in [
+        ("gemini-4-carbon-chat-high", false),
+        ("gemini-4-neon-task", false),
+        ("gemini-4-hydrogen-chat-low", false),
+        ("gemini-auto", false),
+        ("gemini-4-carbon", true),
+        ("gemini-4-neon-regular", true),
+    ] {
+        let output = gwm(home.path(), &["connect", "pi", "--model", name]).output().unwrap();
+        let doc: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let model = &doc["provider"]["models"][0];
+        assert_eq!(model["reasoning"], adjustable, "{name}");
+        assert_eq!(model["compat"]["supportsReasoningEffort"], adjustable, "{name}");
+    }
+}
+
+#[test]
+fn audit_agy_launch_uses_preview_settings_unless_overridden() {
+    let tmp = tempdir().unwrap();
+    let h = tmp.path();
+    let agy = h.join("agy");
+    fs::write(&agy, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+    fs::set_permissions(&agy, fs::Permissions::from_mode(0o700)).unwrap();
+    let preview: Value = serde_json::from_slice(&gwm(h, &["connect", "agy"]).output().unwrap().stdout).unwrap();
+    let model = "gemini-4-carbon-chat-high";
+    let settings = &preview["settings"];
+    assert_eq!(settings["customModelsConfig"]["customModels"][model]["modelName"], model);
+    for extra in [vec!["-p","test"], vec!["--settings","{}"], vec!["--settings={}"]] {
+        let out = gwm(h, &["launch", "agy", "--"]).args(&extra).output().unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let args: Vec<_> = stdout.lines().collect();
+        assert_eq!(args.iter().filter(|s| s.starts_with("--settings")).count(), 1, "{args:?}");
+        assert!(args.ends_with(&extra));
+        if extra[0] == "-p" {
+            let pos = args.iter().position(|s| *s == "--settings").unwrap();
+            assert_eq!(serde_json::from_str::<Value>(args[pos+1]).unwrap(), *settings);
+        }
+    }
+}
+
+#[test]
+fn audit_codex_unrelated_mcp_edits_survive_remove() {
+    for before_end in [true, false] {
+        let home = tempdir().unwrap();
+        let h = home.path();
+        let path = h.join(".codex/config.toml");
+        assert!(connect(h, "codex", "--write"));
+        let installed = fs::read_to_string(&path).unwrap();
+        let addition = "\n[mcp_servers.local-test]\ncommand = \"/bin/true\"\n";
+        let edited = if before_end {
+            installed.replace("# <<<", &format!("{addition}# <<<"))
+        } else {
+            installed + addition
+        };
+        for conflict in [edited.replace("GWM_GATEWAY_TOKEN", "OTHER"), edited.replace("name =", "extra = 1\nname =")] {
+            fs::write(&path, &conflict).unwrap();
+            assert!(!connect(h, "codex", "--remove"));
+            assert_eq!(fs::read_to_string(&path).unwrap(), conflict);
+        }
+        fs::write(&path, &edited).unwrap();
+        assert!(connect(h, "codex", "--write"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+        assert!(connect(h, "codex", "--remove"));
+        assert_eq!(fs::read_to_string(&path).unwrap().trim(), addition.trim());
+    }
+}

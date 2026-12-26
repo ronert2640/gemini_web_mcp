@@ -289,26 +289,36 @@ pub(crate) fn parse_env_contents(raw: &str) -> BTreeMap<String, String> {
     map
 }
 
+// Check the opened descriptor so an atomic rotation cannot swap the file after validation.
+fn private_env(dir: &Path) -> Option<BTreeMap<String, String>> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(dir.join("gateway.env")).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o077 != 0 {
+        return None;
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    Some(parse_env_contents(&text))
+}
+
 /// Merge `gateway.env` defaults underneath current process environment variables.
 pub fn load_merged_env(config_dir_override: Option<&Path>) -> BTreeMap<String, String> {
-    let cfg_dir = config_dir_override
-        .map(Path::to_path_buf)
-        .unwrap_or_else(default_config_dir);
-    let mut merged = BTreeMap::new();
-    let env_file = cfg_dir.join("gateway.env");
-    if let Ok(meta) = fs::symlink_metadata(&env_file) {
-        let mode = meta.permissions().mode() & 0o777;
-        let uid_ok = std::os::unix::fs::MetadataExt::uid(&meta) == unsafe { libc::geteuid() };
-        if meta.file_type().is_file() && uid_ok && (mode & 0o077) == 0 {
-            if let Ok(file_map) = parse_env_file(&env_file) {
-                merged.extend(file_map);
-            }
-        }
-    }
-    for (k, v) in std::env::vars() {
-        merged.insert(k, v);
-    }
+    let cfg_dir = config_dir_override.map(Path::to_path_buf).unwrap_or_else(default_config_dir);
+    let mut merged = private_env(&cfg_dir).unwrap_or_default();
+    merged.extend(std::env::vars());
     merged
+}
+
+pub(crate) fn state_dir_from_env(env: &BTreeMap<String, String>) -> PathBuf {
+    env.get("GWM_STATE_DIR")
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_state_dir)
 }
 
 impl GwmConfig {
@@ -319,11 +329,7 @@ impl GwmConfig {
         let cdp_ep = parse_cdp_url(value("GWM_CDP_URL").unwrap_or(DEFAULT_CDP_URL))
             .map_err(|_| invalid("GWM_CDP_URL"))?;
 
-        let state_dir = env
-            .get("GWM_STATE_DIR")
-            .filter(|s| !s.trim().is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(default_state_dir);
+        let state_dir = state_dir_from_env(env);
 
         let config_dir = env
             .get("GWM_CONFIG_DIR")
@@ -470,24 +476,20 @@ pub fn generate_gateway_token() -> String {
         .collect()
 }
 
+const TOKEN_KEYS: [&str; 2] = ["GWM_GATEWAY_TOKEN", "GEMINI_WEB_GATEWAY_TOKEN"];
+
+pub(crate) fn env_token() -> Option<String> {
+    TOKEN_KEYS.iter().find_map(|key| std::env::var(key).ok().filter(|v| validate_token(v)))
+}
+
+pub(crate) fn file_token(config_dir: &Path) -> Option<String> {
+    let mut env = private_env(config_dir)?;
+    TOKEN_KEYS.iter().find_map(|key| env.remove(*key)).filter(|v| validate_token(v))
+}
+
 /// Resolve gateway token from env or `gateway.env` fallback.
 pub fn resolve_token_with_fallback(config_dir: Option<&Path>) -> Option<String> {
-    for var in ["GWM_GATEWAY_TOKEN", "GEMINI_WEB_GATEWAY_TOKEN"] {
-        if let Ok(v) = std::env::var(var) {
-            if validate_token(&v) {
-                return Some(v);
-            }
-        }
-    }
-    let env = load_merged_env(config_dir);
-    for key in ["GWM_GATEWAY_TOKEN", "GEMINI_WEB_GATEWAY_TOKEN"] {
-        if let Some(v) = env.get(key) {
-            if validate_token(v) {
-                return Some(v.clone());
-            }
-        }
-    }
-    None
+    env_token().or_else(|| file_token(config_dir.unwrap_or(&default_config_dir())))
 }
 
 /// Discover a usable Chromium / Google Chrome executable on Linux or macOS.

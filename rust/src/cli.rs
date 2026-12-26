@@ -32,7 +32,7 @@ use crate::config::{
     resolve_token_with_fallback, DEFAULT_CDP_URL, DEFAULT_GATEWAY_PORT, DEFAULT_SLOTS,
     DEFAULT_TIMEOUT_SEC, CDP_TIMEOUT_ENV_KEYS,
 };
-use crate::gateway::{serve, GatewayConfig};
+use crate::gateway::{serve_with_config_dir, GatewayConfig};
 use crate::mcp::run_mcp_stdio;
 use crate::protocol::{
     validate_worker_request, GwError, CANCELLED, INVALID_REQUEST, LIMIT, MAX_TIMEOUT, MAX_WORKERS,
@@ -714,6 +714,7 @@ pub fn run_sync() -> ExitCode {
             ) {
                 return code;
             }
+            let token_dir = crate::config::env_token().is_none().then(default_config_dir);
             let Some(token) = require_token() else {
                 return ExitCode::from(1);
             };
@@ -778,7 +779,7 @@ pub fn run_sync() -> ExitCode {
                 .enable_all()
                 .build()
                 .expect("build tokio runtime");
-            match rt.block_on(serve(cfg)) {
+            match rt.block_on(serve_with_config_dir(cfg, token_dir)) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(err) => {
                     eprintln!("{}", err.code);
