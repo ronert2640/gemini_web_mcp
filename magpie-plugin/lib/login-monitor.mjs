@@ -2,7 +2,12 @@ import { browserStateDir } from "./store.mjs"
 import { spawn } from "node:child_process"
 import { findGwmBinary } from "./constants.mjs"
 
-const LOGIN_URL_RE = /(https?:\/\/[^\s"'<>]+\/login\/[0-9a-fA-F]{24,})/
+// Gateway errors use different fields for Chat, Responses and Messages.
+export function gatewayErrorCode(event) {
+  return event?.error?.code ?? (event?.type === "error" ? event.code ?? event.error?.type : undefined)
+}
+
+const LOGIN_URL_RE = /(https?:\/\/[^\s"'<>]+\/login\/[0-9a-fA-F]{48})(?=\s)/
 
 function parseJsonLoose(text) {
   const s = String(text || "").trim()
@@ -507,6 +512,13 @@ export class AuthLoginManager {
         const parsed = parseJsonLoose(stdoutBuf)
         const now = new Date().toISOString()
 
+        if (this._cancelRequested || parsed?.cancelled === true) {
+          this._cancelRequested = false
+          finishReady({ ok: false, error: "Sign-in cancelled", auth: this.getSnapshot() })
+          resolveDone({ authenticated: false, reason: "Sign-in cancelled" })
+          return
+        }
+
         if (parsed && parsed.authenticated === true) {
           const models = Array.isArray(parsed.available_models)
             ? parsed.available_models.filter((m) => typeof m === "string")
@@ -529,13 +541,6 @@ export class AuthLoginManager {
             availableModels: models,
             auth: this.getSnapshot(),
           })
-          resolveDone(this.getSnapshot())
-          return
-        }
-
-        if (this._cancelRequested) {
-          this._cancelRequested = false
-          finishReady({ ok: false, error: "Sign-in cancelled", auth: this.getSnapshot() })
           resolveDone(this.getSnapshot())
           return
         }

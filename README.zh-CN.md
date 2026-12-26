@@ -308,6 +308,12 @@ gwm launch agy
 
 将 `magpie-plugin/`（导出 `GwmPlugin`，默认控制台端口 `14330`）链接至 Magpie 插件目录。插件作为薄适配层，本地托管 Rust `gwm gateway` 或经 SSH 转发至远程网关。详见 [magpie-plugin/README.md](magpie-plugin/README.md)。
 
+如已登录专用 Chrome，在 **供应商 → gemini-web-mcp** 选择本机绑定，输入一次 `local`，开启「启用本机 Rust 网关」并保存。使用远端账号时，先填 SSH 隧道地址，再在密码框输入网关令牌。基础模型沿用已保存的模式。选择带 `-regular` 后缀的模型可明确使用普通对话，内容将保存在 Gemini 历史中。
+
+要固定档位，可在 Magpie 选择 `gemini-web-mcp/gemini-4-neon-regular`，再选 `low`、`medium` 或 `high`。Hydrogen 在网页上可能显示为 Helium 或氦。CLI 续聊时可能把已有上下文发到新的普通对话。若要续接 Gemini 历史里的同一条会话，请通过 GWM HTTP 接口使用上文的会话回执和基础模型。
+
+Auto 使用临时对话，无法手动选档。实测 AGY 1.6.4 的自动思考预算会被 Magpie 0.1.7041 转成 `medium`，导致 Auto 拒绝请求。在 Magpie 所在主机执行一次 `magpie model efforts gemini-web-mcp/gemini-auto off`，即可让 Auto 省略该字段。将 `off` 换成 `--reset` 可以恢复原设置。
+
 ### 5. MCP 宿主（`gwm mcp` 与 `gwm agents`）及轻量子代理中继
 
 ```json

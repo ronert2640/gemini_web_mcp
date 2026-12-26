@@ -530,3 +530,135 @@ test("B08 plugin login and doctor share a private state directory separate from 
   assert.equal(env.GWM_STATE_DIR, path.join(dataDir, "browser"))
   assert.notEqual(env.GWM_STATE_DIR, process.env.GWM_STATE_DIR)
 })
+
+test("audit: first-frame failures follow each wire protocol, quoted codes remain text", async () => {
+  let body
+  const plugin = await GwmPlugin({}, {disableWatch: true, fetchImpl: async () =>
+    new Response(body, {headers: {"content-type":"text/event-stream"}})})
+  const remote = await plugin.auth.loader(() => ({ key: "http://localhost:12345/v1 dummy" }))
+  for (const [code, status] of [["GW_SELECTION_MISMATCH", 400], ["GW_MODEL_UPGRADE_REQUIRED", 400], ["GW_NOT_AUTHENTICATED", 401]]) {
+    for (const [endpoint, event] of [
+      ["responses", {type:"error", code, message:code}],
+      ["messages", {type:"error", error:{type:code, message:code}}],
+      ["chat/completions", {error:{code, message:code}}],
+      ["responses", {type:"response.output_text.delta", delta:code}],
+    ]) {
+      body = ": waiting\n\ndata: " + JSON.stringify(event) + "\n\n"
+      const res = await remote.fetch(VIRTUAL_BASE_URL + "/" + endpoint, { method: "POST", body: "{}" })
+      assert.equal(res.status, event.delta ? 200 : status)
+      if (event.delta) assert.equal(await res.text(), body)
+      else assert.equal(res.headers.get("x-gw-error-tag"), code)
+    }
+  }
+})
+
+test("audit: URL requests and fragmented expiry frames preserve accurate sign-in state", async t => {
+  const dataDir = workspace(t)
+  const code = "GW_NOT_AUTHENTICATED"
+  let failure = false
+  const upstreamUrl = "http://127.0.0.1:" + await listen(t, (req, res) => {
+    if (req.url !== "/raw/v1/chat/completions") return res.writeHead(404).end()
+    if (!failure) return res.writeHead(200, {"content-type":"application/json"}).end(JSON.stringify({choices:[{message:{content:code}}]}))
+    res.writeHead(200, {"content-type":"text/event-stream"})
+    res.write('data: {"error":{"code":"GW_NOT_AUTH')
+    setTimeout(() => res.end('ENTICATED"}}\n\n'), 25)
+  })
+  const service = await startServer({ port:0, dataDir, upstreamUrl, disableAuthWatch:true })
+  t.after(() => service.stop())
+  const plugin = await GwmPlugin({}, { port: service.port, dataDir, upstreamUrl, disableWatch:true })
+  const client = await plugin.auth.loader(() => ({ key: "local" }))
+  const send = () => client.fetch(new URL(VIRTUAL_BASE_URL + "/chat/completions"), {method:"POST",body:"{}"})
+  const answer = await send()
+  assert.equal(answer.status, 200)
+  assert.equal((await answer.json()).choices[0].message.content, code)
+  assert.notEqual(service.authMonitor.getSnapshot().status, "expired")
+  failure = true
+  const expired = await send()
+  assert.equal(expired.status, 401)
+  await expired.text()
+  assert.equal(service.authMonitor.getSnapshot().status, "expired")
+})
+
+test("audit: invalid console settings reject the entire edit and keep the working gateway", async t => {
+  const dataDir = workspace(t)
+  const svc = await startServer({ port:0, dataDir, disableAuthWatch:true })
+  t.after(() => svc.stop())
+  const post = patch => fetch("http://127.0.0.1:" + svc.port + "/api/ui/settings", {
+    method:"POST", headers: { "X-UI-Token": svc.store.uiToken }, body: JSON.stringify(patch),
+  })
+  const original = svc.store.get()
+  for (const bad of [{slots:0},{slots:12.5},{slots:13},{timeoutSec:7201},{timeoutSec:null},
+    {paceSec:1.9},{paceSec:121},{toolBridge:"false"},{cdpUrl:""},{cdpUrl:"http://localhost"},
+    {cdpUrl:"http://localhost:0"},{cdpUrl:"http://127.0.0.1:9222/other"},{cdpUrl:"http://u@localhost:9222"}]) {
+    const response = await post({ defaultMode:"task", ...bad })
+    assert.equal(response.status, 400, JSON.stringify(bad))
+    assert.deepEqual(new StateStore(dataDir).get(), original)
+  }
+  const settings = { slots:12, paceSec:2.75, defaultMode:"task", toolBridge:true, timeoutSec:7200, cdpUrl:"http://[::1]:9222/" }
+  assert.equal((await post(settings)).status, 200)
+  assert.deepEqual(new StateStore(dataDir).get(), {...original,...settings})
+})
+
+
+test("SSE heartbeat before the first token keeps a readable body through garbage collection", async t => {
+  const frames = ': heartbeat\n\ndata: {"choices":[{"delta":{"content":"OK"}}]}\n\ndata: [DONE]\n\n'
+  const port = await listen(t, (_req, res) => {
+    res.writeHead(200, { "Content-Type": "text/event-stream" })
+    res.write(frames.slice(0, 16))
+    setTimeout(() => { globalThis.gc?.(); res.end(frames.slice(16)) }, 100)
+  })
+  const plugin = await GwmPlugin({}, { disableWatch: true })
+  const client = await plugin.auth.loader(() => ({ key: JSON.stringify({ baseUrl: "http://127.0.0.1:" + port, apiKey: "test" }) }))
+  const response = await client.fetch(VIRTUAL_BASE_URL + "/chat/completions", { method: "POST", body: "{}" })
+  assert.equal(response.bodyUsed, false)
+  assert.equal(await response.text(), frames)
+})
+
+test("Magpie's native API methods collect a single masked key and route account metadata to the selected gateway", async () => {
+  const calls = []
+  const plugin = await GwmPlugin({}, {
+    disableWatch: true, local_proxy: false,
+    fetchImpl(url, { headers }) {
+      calls.push([url, headers.get("authorization")])
+      return Response.json({})
+    },
+  })
+  const baseUrl = "http://127.0.0.1:18494/raw/"
+  for (const stored of [
+    { type: "api", key: "remote-token", metadata: { baseUrl } },
+    { type: "api", key: "other", metadata: { baseUrl, token: "remote-token" } },
+    { type: "oauth", access: JSON.stringify({ baseUrl, apiKey: "remote-token" }) },
+  ]) {
+    const client = await plugin.auth.loader(() => stored)
+    const response = await client.fetch(VIRTUAL_BASE_URL + "/chat/completions", { method: "POST", body: "{}" })
+    assert.equal(response.status, 200)
+    assert.deepEqual(calls.splice(0), [[baseUrl + "v1/chat/completions", "Bearer remote-token"]])
+    assert.equal((await plugin.auth.usage(() => stored)).plan, "Remote GWM")
+  }
+  const [, local, remote] = plugin.auth.methods
+  assert.deepEqual(local.prompts ?? [], [])
+  assert.match(local.labels.zh, /local/)
+  assert.deepEqual(remote.prompts.map(p => p.key), ["baseUrl"])
+  for (const bad of ["", "not a URL", "https://user:pass@example.org", "https://example.org/?key=abc"]) {
+    await assert.rejects(plugin.auth.loader({ key: "private", metadata: { baseUrl: bad } }), /gateway URL/)
+  }
+  assert.equal(calls.length, 0)
+})
+
+test("Magpie returns false for non-switch options without overriding local defaults or saved settings", async t => {
+  const dataDir = workspace(t)
+  const upstreamUrl = "http://127.0.0.1:" + await listen(t, (_, res) => res.end("{}"))
+  const magpie = { option: (_provider, key) => key === "local_proxy" }
+  for (const expected of ["regular", "task", "chat"]) {
+    if (expected !== "regular") new StateStore(dataDir).update({ defaultMode: expected, slots: 3, paceSec: 7 })
+    const plugin = await GwmPlugin({ magpie }, { port: 0, dataDir, upstreamUrl, disableWatch: true })
+    const local = await plugin.auth.loader({ key: "local" })
+    const response = await local.fetch(VIRTUAL_BASE_URL + "/chat/completions", { method: "POST", body: "{}" })
+    assert.equal(response.status, 200)
+    await response.text()
+    const state = new StateStore(dataDir).get()
+    assert.equal(state.defaultMode, expected)
+    if (expected !== "regular") assert.deepEqual([state.slots, state.paceSec], [3, 7])
+    await stopLocalService()
+  }
+})

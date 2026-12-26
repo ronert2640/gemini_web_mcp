@@ -9,6 +9,7 @@ import {
   DEFAULT_LOCAL_HOST,
   DEFAULT_LOCAL_PORT,
   DEFAULT_MODELS,
+  DEFAULT_PACE_SEC,
   MODES,
   EFFORTS,
   MAX_SLOTS,
@@ -20,7 +21,7 @@ import {
   findGwmBinary,
 } from "./lib/constants.mjs"
 import { browserStateDir, StateStore, gatewayProof, maskSecret } from "./lib/store.mjs"
-import { AuthLoginManager } from "./lib/login-monitor.mjs"
+import { AuthLoginManager, gatewayErrorCode } from "./lib/login-monitor.mjs"
 
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const UI_HTML_PATH = path.join(HERE, "ui", "index.html")
@@ -435,11 +436,9 @@ async function proxyToUpstream(req, res, upstreamBase, pathnameAndQuery, apiKey,
         }
         const rawTag = upRes.headers["x-gw-error-tag"]
         const errTag = String(Array.isArray(rawTag) ? rawTag[0] || "" : rawTag || "").trim()
-        let signaledExpiry = false
-        if (errTag === "GW_NOT_AUTHENTICATED") {
-          signaledExpiry = true
-          onAuthExpired?.()
-        }
+        if (errTag === "GW_NOT_AUTHENTICATED") onAuthExpired?.()
+        let watchErrors = !errTag && upRes.headers["content-type"]?.startsWith("text/event-stream")
+        let partialLine = ""
 
         if (res.destroyed || res.writableEnded) {
           upRes.destroy()
@@ -458,9 +457,20 @@ async function proxyToUpstream(req, res, upstreamBase, pathnameAndQuery, apiKey,
         upRes.on("data", (chunk) => {
           if (res.destroyed || res.writableEnded) return
           const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-          if (!signaledExpiry && buf.includes("GW_NOT_AUTHENTICATED")) {
-            signaledExpiry = true
-            onAuthExpired?.()
+          if (watchErrors) {
+            // Preserve bytes/backpressure. Inspect only complete SSE data lines, even across TCP reads.
+            const lines = (partialLine + buf.toString("utf8")).split("\n")
+            partialLine = lines.pop().slice(-8192)
+            for (const line of lines) {
+              if (!line.startsWith("data:") || !line.includes("GW_NOT_AUTHENTICATED")) continue
+              let event
+              try { event = JSON.parse(line.slice(5)) } catch { continue }
+              if (gatewayErrorCode(event) === "GW_NOT_AUTHENTICATED") {
+                watchErrors = false
+                onAuthExpired?.()
+                break
+              }
+            }
           }
           if (!res.write(buf)) {
             upRes.pause()
@@ -838,42 +848,29 @@ export async function startServer({
         try {
           const rawBuf = await readReqBody(req)
           const body = JSON.parse(rawBuf.toString("utf8") || "{}")
-          const next = {}
-          if (typeof body.cdpUrl === "string" && body.cdpUrl.trim()) {
-            const parsedCdp = new URL(body.cdpUrl.trim())
-            if (parsedCdp.protocol !== "http:" || !isLoopbackHost(parsedCdp.hostname)) {
-              return sendJson(res, 400, { ok: false, error: "cdpUrl must be loopback http://" }, cors)
+          if (!body || typeof body !== "object" || Array.isArray(body)) {
+            return sendJson(res, 400, { ok: false, error: "Invalid settings" }, cors)
+          }
+          const valid = {
+            cdpUrl: value => {
+              if (typeof value !== "string") return false
+              const match = /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\]):([0-9]+)\/?$/.exec(value.trim())
+              return match && Number(match[1]) >= 1 && Number(match[1]) <= 65535
+            },
+            slots: n => Number.isInteger(n) && n >= 1 && n <= MAX_SLOTS,
+            defaultMode: mode => MODES.includes(mode),
+            paceSec: n => Number.isFinite(n) && n >= DEFAULT_PACE_SEC && n <= 120,
+            timeoutSec: n => Number.isInteger(n) && n >= 1 && n <= MAX_TIMEOUT_SEC,
+            toolBridge: enabled => typeof enabled === "boolean",
+            requireApiKey: enabled => typeof enabled === "boolean" && (enabled || isLoopbackHost(host)),
+          }
+          for (const [key, value] of Object.entries(body)) {
+            if (!Object.hasOwn(valid, key) || !valid[key](value)) {
+              return sendJson(res, 400, { ok: false, error: "Invalid setting", field: key }, cors)
             }
-            next.cdpUrl = body.cdpUrl.trim()
           }
-          if (Number.isInteger(Number(body.slots)) && Number(body.slots) >= 1 && Number(body.slots) <= MAX_SLOTS) {
-            next.slots = Number(body.slots)
-          }
-          if (body.defaultMode !== undefined) {
-            if (!MODES.includes(body.defaultMode)) {
-              return sendJson(res, 400, { ok: false, error: "defaultMode must be regular, chat or task" }, cors)
-            }
-            next.defaultMode = body.defaultMode
-          }
-          if (Number.isFinite(Number(body.paceSec)) && Number(body.paceSec) >= 0 && Number(body.paceSec) <= 120) {
-            next.paceSec = Number(body.paceSec)
-          }
-          if (typeof body.toolBridge === "boolean") next.toolBridge = body.toolBridge
-          if (typeof body.requireApiKey === "boolean") {
-            if (!body.requireApiKey && !isLoopbackHost(host)) {
-              return sendJson(
-                res,
-                400,
-                { ok: false, error: "Cannot disable API key auth on a non-loopback bind host" },
-                cors,
-              )
-            }
-            next.requireApiKey = body.requireApiKey
-          }
-          if (Number.isInteger(Number(body.timeoutSec)) && Number(body.timeoutSec) >= 1 && Number(body.timeoutSec) <= MAX_TIMEOUT_SEC) {
-            next.timeoutSec = Number(body.timeoutSec)
-          }
-          const updated = store.update(next)
+          if (body.cdpUrl) body.cdpUrl = body.cdpUrl.trim()
+          const updated = store.update(body)
           pushLog({ type: "settings", message: "Updated settings" })
           return sendJson(res, 200, { ok: true, settings: updated }, cors)
         } catch (err) {

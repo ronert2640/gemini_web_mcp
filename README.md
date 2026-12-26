@@ -308,6 +308,12 @@ See [extensions/antigravity/README.md](extensions/antigravity/README.md). For pr
 
 Link `magpie-plugin/` (`GwmPlugin`, default console port `14330`) into Magpie's plugin directory. It acts as a thin adapter supervising `gwm gateway` locally or forwarding to a remote gateway over SSH. See [magpie-plugin/README.md](magpie-plugin/README.md).
 
+For an existing sign-in, select the local method in **Providers → gemini-web-mcp**, enter `local` once, and enable **Local Rust Gateway**. For a remote account, enter the SSH-forwarded URL first, then enter the gateway token in the masked key field. Configured mode follows saved settings. Use a `-regular` model to request a saved chat explicitly.
+
+For a fixed level through Magpie, select e.g. `gemini-web-mcp/gemini-4-neon-regular` and choose `low`, `medium` or `high`. Hydrogen may appear as Helium or 氦 in the browser. Resuming a CLI conversation can resend its history into a new saved chat. To append to one Gemini thread, use the session receipt and base model on the GWM HTTP endpoint as described above.
+
+Auto uses temporary chat and has no manual level. With AGY 1.6.4, Magpie 0.1.7041 translates the automatic thinking budget into `medium`, which Auto rejects. On the Magpie host, run `magpie model efforts gemini-web-mcp/gemini-auto off` once to omit the field for Auto. Use `--reset` in place of `off` to undo this setting.
+
 ### 5. MCP Host (`gwm mcp` & `gwm agents`) + Subagent Relay
 
 ```json

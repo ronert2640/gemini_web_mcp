@@ -3,9 +3,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>GWM Login</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.7 system-ui, sans-serif }
+  button { padding: .45rem 1rem; font: inherit; cursor: pointer }
+</style>
 <main style="max-width:36rem;margin:10vh auto;padding:1rem">
   <h2>GWM Login</h2>
   <p id="status" role="status">Connecting to Magpie…</p>
+  <button type="button" id="retry" hidden>Check again</button>
 </main>
 <script src="_magpie/bridge.js"></script>
 <script src="boot.js"></script>

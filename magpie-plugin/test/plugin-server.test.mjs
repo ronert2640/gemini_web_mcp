@@ -374,6 +374,23 @@ test("Thin server.mjs proxies API/SSE/health to upstream Rust gwm gateway with H
       upstreamCalls.some((c) => c.url === "/raw/v1/chat/completions"),
       "local Magpie loader must forward /v1/* to /raw/v1/* on Rust gwm gateway",
     )
+    // This loader is reusing another host's listener. The saved switch is authoritative.
+    for (const enabled of [false, true]) {
+      svc.store.update({ toolBridge: enabled })
+      for (const [api, extra, bridge] of [
+        ["chat/completions", { tools: [{type:"function", function:{name:"lookup"}}] }, true],
+        ["chat/completions", { messages: [{ role:"tool", tool_call_id:"c1", content:"result" }] }, true],
+        ["responses", { input: [{ type:"function_call_output", call_id:"c1", output:"result" }] }, true],
+        ["messages", { tools: [{ name:"lookup", input_schema:{} }] }, true],
+        ["chat/completions", { tools: [], messages: [{role:"user", content:"tool_calls"}] }, false],
+      ]) {
+        const body = JSON.stringify({ model: "gemini-4-neon", temperature: 0.5, ...extra })
+        const r = await localLoaded.fetch(VIRTUAL_BASE_URL + "/" + api, { method:"POST", body })
+        await r.text()
+        assert.equal(upstreamCalls.at(-1).url, (enabled && bridge ? "/text/v1/" : "/raw/v1/") + api)
+        assert.equal(upstreamCalls.at(-1).body, body)
+      }
+    }
   } finally {
     await svc.stop()
     await new Promise((r) => mockRustGateway.close(r))
@@ -440,7 +457,8 @@ if (args[0] === "login") {
   const token = "a".repeat(48);
   const port = args.includes("--web-port") ? args[args.indexOf("--web-port")+1] : "41234";
   const base = args.includes("--tunnel") ? "https://test-login.trycloudflare.com" : "http://127.0.0.1:" + port;
-  process.stderr.write("gwm login:\\n  " + base + "/login/" + token + "\\n");
+  process.stderr.write("gwm login:\\n  " + base + "/login/" + token.slice(0, 24));
+  setTimeout(() => process.stderr.write(token.slice(24) + "\\n"), 30);
   const timer = setInterval(() => {
     if (fs.existsSync(finishFile)) {
       clearInterval(timer);
@@ -640,6 +658,20 @@ if (args[0] === "login") {
     fs.writeFileSync(finishFile, "done")
     assert.deepEqual(await pageFlow.callback(), { type: "success", key: "local" })
     assert.equal(fs.existsSync(session), false)
+
+    // Cancelling another authorization must not bind the previously signed-in account.
+    fs.rmSync(finishFile, { force: true })
+    for (const abortFrom of ["console", "authorize", "callback"]) {
+      const parent = new AbortController(), callback = new AbortController()
+      const flow = await oauthMethod.authorize({}, { signal: parent.signal })
+      const result = flow.callback(null, { signal: callback.signal })
+      if (abortFrom === "console") await monitor.cancelWebLogin()
+      else if (abortFrom === "authorize") parent.abort()
+      else callback.abort()
+      assert.equal((await result).type, "failed", abortFrom)
+      assert.equal(monitor.getSnapshot().authenticated, true)
+      assert.equal(fs.existsSync(session), false)
+    }
 
     // 7. Native Magpie `auth.usage()` & `auth.action("clear-login")`:
     //    - When signed in: reports `signIn: "kept"` and exposes native "清除登录状态" card action.
@@ -892,4 +924,35 @@ test("DEFAULT_TIMEOUT_SEC is 3600 and GwmPlugin default fetch handles JSON, imme
     await svc.stop()
     await new Promise((r) => upstream.close(r))
   }
+})
+
+test("login page recovers when authorization starts after the page opens", async () => {
+  const { runInNewContext } = await import("node:vm")
+  const boot = fs.readFileSync(new URL("../page/boot.js", import.meta.url), "utf8")
+  const status = {}, retry = { hidden: true }, scripts = [], navigated = [], timers = []
+  const location = new URL("https://example.org/magpie/index.html")
+  location.replace = url => navigated.push(String(url))
+  const window = { magpie: { service: "/service/", ready: Promise.resolve({ lang: "zh" }) } }
+  const document = {
+    getElementById: id => ({ status, retry })[id],
+    createElement: () => ({}),
+    head: { append: script => scripts.push(script) },
+  }
+  for (const service of [null, "https://other.example/service/", "/service/"]) {
+    window.magpie.service = service
+    await runInNewContext(boot, { URL, document, location, window, setTimeout: fn => timers.push(fn) })
+    if (service !== "/service/") assert.equal(scripts.length, 0)
+  }
+  assert.equal(scripts.length, 1)
+  scripts.pop().onerror()
+  assert.equal(retry.hidden, false)
+  assert.match(status.textContent, /供应商/)
+  retry.onclick()
+  assert.equal(scripts.length, 1)
+  for (const bad of ["", "../login", "a".repeat(47)]) window.openGwmLogin(bad)
+  assert.deepEqual(navigated, [])
+  window.openGwmLogin("a".repeat(48))
+  for (const callback of timers) callback()
+  assert.deepEqual(navigated, ["https://example.org/service/login/" + "a".repeat(48)])
+  assert.equal(scripts.length, 1)
 })

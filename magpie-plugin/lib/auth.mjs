@@ -1,5 +1,5 @@
 import crypto from "node:crypto"
-import { gatewayProof, readStoredApiKey } from "./store.mjs"
+import { gatewayProof, readStoredGateway } from "./store.mjs"
 import { DEFAULT_LOCAL_HOST, PACKAGE_VERSION, PROVIDER_ID, VIRTUAL_BASE_URL, VIRTUAL_HOST } from "./constants.mjs"
 
 const V1_ENDPOINT_RE = /^\/(chat\/completions|responses|messages|models)(?:$|[/?])/
@@ -7,33 +7,34 @@ const V1_ENDPOINT_RE = /^\/(chat\/completions|responses|messages|models)(?:$|[/?
 let localServer = null
 let lifecycle = Promise.resolve()
 
+function remoteAuth(url, token) {
+  const baseUrl = String(url || "").trim().replace(/\/+$/, "")
+  const parsed = URL.canParse(baseUrl) && new URL(baseUrl)
+  if (!parsed || !["https:", "http:"].includes(parsed.protocol) || parsed.username || parsed.password || /[?#]/.test(baseUrl)) {
+    throw new Error("Invalid remote gateway URL. Enter an HTTP(S) address without credentials, query or fragment.")
+  }
+  return { mode: "remote", baseUrl, apiKey: String(token || "").trim() }
+}
+
 export function parseAuthConfig(rawKey) {
   if (rawKey && typeof rawKey === "object") {
-    const baseUrl = String(rawKey.baseUrl || rawKey.url || "").trim().replace(/\/+$/, "")
-    const apiKey = String(rawKey.apiKey || rawKey.token || rawKey.access || "").trim()
-    if (baseUrl) return { mode: "remote", baseUrl, apiKey }
-    if (rawKey.key) return parseAuthConfig(rawKey.key)
-    return { mode: "local", apiKey }
+    // Magpie stores custom prompts in metadata and the masked API key separately.
+    const { metadata, key, access, apiKey, token } = rawKey
+    if (metadata?.baseUrl !== undefined) return remoteAuth(metadata.baseUrl, metadata.token || key)
+    if (rawKey.baseUrl !== undefined || rawKey.url !== undefined) {
+      return remoteAuth(rawKey.baseUrl ?? rawKey.url, apiKey || token || key || access)
+    }
+    return parseAuthConfig(key || access || apiKey || token)
   }
   const s = String(rawKey || "").trim()
   if (!s || s.toLowerCase() === "local") return { mode: "local", apiKey: "" }
   if (s.startsWith("{")) {
-    try {
-      const parsed = JSON.parse(s)
-      if (parsed && typeof parsed === "object") {
-        const baseUrl = String(parsed.baseUrl || parsed.url || "").trim().replace(/\/+$/, "")
-        const apiKey = String(parsed.apiKey || parsed.token || "").trim()
-        if (baseUrl) return { mode: "remote", baseUrl, apiKey }
-      }
-    } catch {}
+    let parsed
+    try { parsed = JSON.parse(s) } catch {}
+    if (parsed && typeof parsed === "object") return parseAuthConfig(parsed)
   }
-  const spaceMatch = /^(https?:\/\/\S+)\s+(\S+)$/i.exec(s)
-  if (spaceMatch) {
-    return { mode: "remote", baseUrl: spaceMatch[1].replace(/\/+$/, ""), apiKey: spaceMatch[2] }
-  }
-  if (/^https?:\/\//i.test(s)) {
-    return { mode: "remote", baseUrl: s.replace(/\/+$/, ""), apiKey: "" }
-  }
+  const remote = /^(https?:\/\/\S+)(?:\s+(\S+))?$/i.exec(s)
+  if (remote) return remoteAuth(remote[1], remote[2])
   return { mode: "local", apiKey: s }
 }
 
@@ -90,7 +91,7 @@ export function buildRemoteTargetUrl(url, remoteBaseUrl) {
 
 export async function unpackFetchArgs(reqInput, init = {}) {
   const isRequest = typeof Request === "function" && reqInput instanceof Request
-  const url = typeof reqInput === "string" ? reqInput : reqInput?.url || ""
+  const url = reqInput instanceof URL ? reqInput.href : typeof reqInput === "string" ? reqInput : reqInput?.url || ""
   const method = String(init?.method || (isRequest ? reqInput.method : reqInput?.method) || "GET").toUpperCase()
   const headers = new Headers(init?.headers !== undefined ? init.headers : isRequest ? reqInput.headers : undefined)
   const signal = init?.signal ?? (isRequest ? reqInput.signal : reqInput?.signal)
@@ -121,7 +122,7 @@ export async function probeExistingGateway(port, dataDir, { allowRetire = true }
   }
   if (data?.ok !== true || data.service !== PROVIDER_ID || typeof data.version !== "string" || !/^\d+\.\d+\.\d+$/.test(data.version)) return unavailable
   if (typeof data.instanceId !== "string" || !/^[a-f0-9]{32}$/.test(data.instanceId)) return unavailable
-  const key = readStoredApiKey(dataDir)
+  const { apiKey: key } = readStoredGateway(dataDir)
   if (!key || data.proof !== gatewayProof(key, data.version, port, data.instanceId, nonce)) return unavailable
   if (data.version === PACKAGE_VERSION) return { port, reused: true, listening: true }
   // A still-running older host must never retire the upgraded gateway.

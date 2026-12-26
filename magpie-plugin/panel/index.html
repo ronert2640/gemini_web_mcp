@@ -88,8 +88,8 @@
           sub.textContent = "网关就绪 · 请点击上方「登录」";
         }
       } catch {
-        dot.className = "dot ok";
-        sub.textContent = "真实 Chrome 桥接 · 零 Cookie 抽取（点击上方「登录」管理账号）";
+        dot.className = "dot warn";
+        sub.textContent = "暂时无法连接本地网关，请检查插件是否已启动。";
       }
     }
     refresh();

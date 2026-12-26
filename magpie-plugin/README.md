@@ -40,7 +40,7 @@
 - **纯 Rust 单二进制、极致轻量 / Lightweight Pure-Rust Binary**
   - 插件内置原生 `gwm` 单二进制，零 Python / Playwright 依赖，安装即用。
   - 严格惰性启动：未登录前不写配置、不占端口、不启后台进程。
-- **免导 Cookie、真浏览器一键登录 / No Cookie Export, Direct Real Chrome Login**
+- **免导 Cookie、浏览器登录 / No Cookie Export, Direct Real Chrome Login**
   - 在 Magpie 内直接弹出交互式网页窗口登录真实 Chrome，告别手动抓包与复制 Cookie。
   - 内置登录状态实时监测（`auth.usage()`），支持一键清除/重登及多账号配置（`--authuser`）。
 - **模型选择与并发**
@@ -61,8 +61,11 @@
 ## Quick Start / 3 步快速上手
 
 1. 在 Magpie 插件市场安装 `@arnoldluo/gemini-web-mcp`。
-2. 打开 **Providers → gemini-web-mcp → Sign in**，选择 **在 Magpie 网页内登录**。浏览器将打开同一 Magpie Web 地址下的 **GWM 登录** 页面。弹窗被拦截时可从侧边栏打开该页面。登录期间保持原授权页打开，完成后由 Magpie 自动绑定账号。
+2. 打开 **供应商 → gemini-web-mcp**，选择 **在 Magpie 网页内登录**。浏览器将打开同一 Magpie Web 地址下的 **GWM 登录** 页面。弹窗被拦截时可从侧边栏打开该页面。登录期间保持原授权页打开，完成后由 Magpie 自动绑定账号。
    - 插件使用 Magpie 的页面代理，登录进程临时监听回环端口 14332。插件的 `page/` 目录需可写，以便创建和清理权限为 0600 的临时会话文件。服务端可设置 `MAGPIE_WEB_URL` 或插件选项 `web_url` 指定完整的 Magpie Web 地址。
+   - 页面提示「当前没有进行中的登录」时，保留授权窗口，点「重新检查」。授权已结束时，回到「供应商」重新发起登录。
+   - 若专用 Chrome 已登录，选 **本机已有登录态**，在唯一的密钥框输入 `local`。本机使用需开启「启用本机 Rust 网关」并保存。
+   - 使用远端网关时，选 **远端 GWM 网关**，填写 SSH 转发后的地址（如 `http://127.0.0.1:8765/raw`）。在下一步的密码框输入网关令牌。请勿在地址中拼接凭据。
    - 再次点击会复用当前登录页。无桌面 Linux 上的独立 `gwm login` 默认使用 Cloudflare Quick Tunnel。
 3. 如需固定模型与思考等级，选择相应的 **(Saved Chat)** 模型及 `low`、`medium`、`high`；临时对话可显式选择 `gemini-auto`，如需切换或清理账号，在 **Usage → gemini-web-mcp** 点击 **Clear Google Sign-In**。
 

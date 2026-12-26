@@ -28,8 +28,8 @@ import {
   stopLocalService,
   unpackFetchArgs,
 } from "./lib/auth.mjs"
-import { defaultDataDir, readStoredApiKey } from "./lib/store.mjs"
-import { AuthLoginManager } from "./lib/login-monitor.mjs"
+import { readStoredGateway } from "./lib/store.mjs"
+import { AuthLoginManager, gatewayErrorCode } from "./lib/login-monitor.mjs"
 
 const GEMINI_PATH_RE = /^\/(?:(?:raw|text)\/)?v1beta\/models\/([^/:]+):(streamGenerateContent|generateContent)$/
 let gatewayWatch = null
@@ -37,7 +37,8 @@ let gatewayWatch = null
 function getOption(magpie, pluginOptions, key, fallback) {
   try {
     const val = magpie?.option?.(PROVIDER_ID, key)
-    if (val !== undefined) return val
+    // Magpie reports false for unknown options, including ports and modes.
+    if (val !== undefined && (typeof val !== "boolean" || key === "local_proxy" || key === "tool_bridge")) return val
   } catch {}
   if (pluginOptions && pluginOptions[key] !== undefined) return pluginOptions[key]
   return fallback
@@ -255,34 +256,51 @@ function longTimeoutFetch(url, init = {}) {
 const selectionErrors = new Set(["GW_SELECTION_MISMATCH", "GW_MODEL_UPGRADE_REQUIRED"])
 
 async function magpieResponse(res) {
-  if (res.status === 502 && selectionErrors.has(res.headers.get("x-gw-error-tag"))) {
-    return new Response(res.body, { status: 400, headers: res.headers })
+  const tag = res.headers.get("x-gw-error-tag")
+  if (tag === "GW_NOT_AUTHENTICATED" || (res.status === 502 && selectionErrors.has(tag))) {
+    return new Response(res.body, { status: tag === "GW_NOT_AUTHENTICATED" ? 401 : 400, headers: res.headers })
   }
   if (res.status !== 200 || !res.body || !res.headers.get("content-type")?.startsWith("text/event-stream")) return res
 
-  const reader = res.clone().body.getReader()
+  // A discarded Response.clone() can cancel the caller's stream during GC on Node 20/22.
+  const [peek, body] = res.body.tee()
+  const reader = peek.getReader()
+  const forward = new Response(body, res)
   const decoder = new TextDecoder()
   let prefix = ""
   try {
     // GWM emits single-line data frames, optionally preceded by heartbeat comments.
     for (let remaining = 8192; remaining > 0;) {
       const { done, value } = await reader.read()
-      if (done) return res
+      if (done) return forward
       prefix += decoder.decode(value.subarray(0, remaining), { stream: true })
       remaining -= value.length
       const data = prefix.match(/^data: *([^\r\n]*)[\r\n]/m)
       if (!data) continue
       let event
-      try { event = JSON.parse(data[1]) } catch { return res }
-      const code = event?.error?.code
-      if (!selectionErrors.has(code)) return res
-      void res.body.cancel().catch(() => {})
-      return Response.json(event, { status: 400, headers: { "x-gw-error-tag": code } })
+      try { event = JSON.parse(data[1]) } catch { return forward }
+      const code = gatewayErrorCode(event)
+      const status = code === "GW_NOT_AUTHENTICATED" ? 401 : 400
+      if (status !== 401 && !selectionErrors.has(code)) return forward
+      void body.cancel().catch(() => {})
+      return Response.json(event, { status, headers: { "x-gw-error-tag": code } })
     }
-    return res
+    return forward
   } finally {
     void reader.cancel().catch(() => {})
   }
+}
+
+// Keep plain Magpie prompts on the raw profile. Only the opt-in text
+// bridge may translate tool definitions and their follow-up messages.
+function hasTools(body) {
+  try {
+    const data = JSON.parse(typeof body === "string" ? body : new TextDecoder().decode(body))
+    if (data?.tools?.length) return true
+    return (data?.messages ?? data?.input)?.some?.(m =>
+      m?.role === "tool" || m?.tool_calls?.length || m?.type === "function_call" || m?.type === "function_call_output"
+    )
+  } catch { return false } // Rust validates the original bytes, including duplicate keys.
 }
 
 export const GwmPlugin = async (input = {}, options = {}) => {
@@ -381,9 +399,7 @@ export const GwmPlugin = async (input = {}, options = {}) => {
                 cbCtx?.signal?.addEventListener?.("abort", onCbAbort, { once: true })
                 try {
                   const done = await completion
-                  if (cbCtx?.signal?.aborted) {
-                    return { type: "failed", error: "Sign-in cancelled" }
-                  }
+                  if (ctx?.signal?.aborted || cbCtx?.signal?.aborted) return cancelled
                   if (done?.authenticated) {
                     activateLocalWatch()
                     return { type: "success", key: "local" }
@@ -401,17 +417,8 @@ export const GwmPlugin = async (input = {}, options = {}) => {
         },
         {
           type: "api",
-          label: "Local Chrome CDP (Already Signed In)",
-          labels: { zh: "本机已有登录态（直接绑定）" },
-          prompts: [
-            {
-              type: "text",
-              key: "key",
-              message: 'Enter "local" to bind your existing local Chrome CDP session',
-              messages: { zh: '输入 "local" 以直接绑定本机已登录的 Chrome 会话' },
-              placeholder: "local",
-            },
-          ],
+          label: 'Already signed in on this host (enter "local")',
+          labels: { zh: "本机已有登录态（输入 local 直接绑定）" },
           async callback(inputs = {}) {
             activateLocalWatch()
             return { type: "success", key: String(inputs?.key || "local").trim() || "local" }
@@ -419,8 +426,8 @@ export const GwmPlugin = async (input = {}, options = {}) => {
         },
         {
           type: "api",
-          label: "Remote GWM Gateway (SSH Tunnel + Bearer Token)",
-          labels: { zh: "远端 GWM 网关（SSH 隧道 + 令牌）" },
+          label: "Remote GWM gateway (enter URL, then token)",
+          labels: { zh: "远端 GWM 网关（输入地址后填令牌）" },
           prompts: [
             {
               type: "text",
@@ -429,21 +436,14 @@ export const GwmPlugin = async (input = {}, options = {}) => {
               messages: { zh: "远端 GWM 网关地址（例如 http://127.0.0.1:8765/raw）" },
               placeholder: "http://127.0.0.1:8765/raw",
             },
-            {
-              type: "text",
-              key: "token",
-              message: "Bearer token (GWM_GATEWAY_TOKEN)",
-              messages: { zh: "网关访问令牌（GWM_GATEWAY_TOKEN）" },
-              placeholder: "gwm_...",
-            },
           ],
           async callback(inputs = {}) {
-            const baseUrl = String(inputs?.baseUrl || "").trim().replace(/\/+$/, "")
-            if (!/^https?:\/\//i.test(baseUrl)) {
-              return { type: "failed", error: "Remote gateway URL must start with http:// or https://" }
+            try {
+              const { baseUrl, apiKey } = parseAuthConfig({ ...inputs, baseUrl: inputs.baseUrl || "" })
+              return { type: "success", key: JSON.stringify({ baseUrl, apiKey }) }
+            } catch (error) {
+              return { type: "failed", error: error.message }
             }
-            const apiKey = String(inputs?.token || inputs?.apiKey || "").trim()
-            return { type: "success", key: JSON.stringify({ baseUrl, apiKey }) }
           },
         },
       ],
@@ -451,7 +451,7 @@ export const GwmPlugin = async (input = {}, options = {}) => {
         const stored =
           typeof getAuth === "function" ? await Promise.resolve().then(() => getAuth()).catch(() => null) : getAuth
         if (!stored) return {}
-        const parsedAuth = parseAuthConfig(stored.key || stored.access || stored)
+        const parsedAuth = parseAuthConfig(stored)
 
         return {
           apiKey: parsedAuth.apiKey || "gwm-magpie-local",
@@ -510,13 +510,10 @@ export const GwmPlugin = async (input = {}, options = {}) => {
               )
             }
             const activePort = svc.port || port
-            // Magpie always sends OpenAI harness fields (max_tokens, stream_options, temperature, etc.)
-            // to @ai-sdk/openai-compatible providers; route /v1/* through Rust gwm's lossless /raw/v1/* profile.
-            const forwardPath = parsedUrl.pathname.startsWith("/v1/")
-              ? `/raw${parsedUrl.pathname}`
-              : parsedUrl.pathname
+            const { apiKey: localApiKey, toolBridge } = svc.store?.get() || readStoredGateway(options.dataDir)
+            const profile = toolBridge && hasTools(rawReqBody) ? "/text" : "/raw"
+            const forwardPath = parsedUrl.pathname.startsWith("/v1/") ? profile + parsedUrl.pathname : parsedUrl.pathname
             const target = `http://${DEFAULT_LOCAL_HOST}:${activePort}${forwardPath}${parsedUrl.search}`
-            const localApiKey = svc?.store?.get?.()?.apiKey || readStoredApiKey(options.dataDir || defaultDataDir())
             if (localApiKey) {
               headers.set("authorization", `Bearer ${localApiKey}`)
             } else if (headers.get("authorization") === "Bearer gwm-magpie-local") {
@@ -525,16 +522,7 @@ export const GwmPlugin = async (input = {}, options = {}) => {
             if (!headers.has("content-type")) headers.set("content-type", "application/json")
             const forwardInit = { ...init, method, headers, signal }
             if (rawReqBody !== undefined && method !== "GET" && method !== "HEAD") forwardInit.body = rawReqBody
-            const upstreamRes = await fetchImpl(target, forwardInit)
-            // Translate GW_NOT_AUTHENTICATED into HTTP 401 so Magpie's gateway immediately marks the
-            // account as lapsed ("Sign-in required") and shows its native "Sign in again" button.
-            if (upstreamRes.headers?.get?.("x-gw-error-tag") === "GW_NOT_AUTHENTICATED" && upstreamRes.status !== 401) {
-              const errBody = await upstreamRes.text().catch(() => "")
-              const outHeaders = new Headers(upstreamRes.headers)
-              outHeaders.delete("content-length")
-              return new Response(errBody, { status: 401, headers: outHeaders })
-            }
-            return magpieResponse(upstreamRes)
+            return magpieResponse(await fetchImpl(target, forwardInit))
           },
         }
       },
@@ -550,7 +538,7 @@ export const GwmPlugin = async (input = {}, options = {}) => {
             actions: [],
           }
         }
-        const parsedAuth = parseAuthConfig(stored?.key || stored?.access || stored)
+        const parsedAuth = parseAuthConfig(stored)
         if (parsedAuth.mode === "remote") {
           return { plan: "Remote GWM", signIn: "kept", windows: [] }
         }
@@ -610,7 +598,7 @@ export const GwmPlugin = async (input = {}, options = {}) => {
             messages: { zh: "当前尚未绑定本机 Google 登录态。" },
           }
         }
-        if (parseAuthConfig(stored.key || stored.access || stored).mode === "remote") {
+        if (parseAuthConfig(stored).mode === "remote") {
           throw new Error("Remote gateway accounts cannot clear the local Chrome login.")
         }
         const port = getNumberOption(magpie, options, "port", DEFAULT_LOCAL_PORT, { min: 1, max: 65535, integer: true })

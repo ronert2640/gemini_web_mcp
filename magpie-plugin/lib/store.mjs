@@ -29,13 +29,13 @@ export function browserStateDir(dataDir = defaultDataDir()) {
   return path.resolve(dataDir, "browser")
 }
 
-export function readStoredApiKey(dataDir = defaultDataDir()) {
+export function readStoredGateway(dataDir = defaultDataDir()) {
   try {
     const stateFile = path.join(path.resolve(dataDir), "state.json")
     const parsed = JSON.parse(fs.readFileSync(stateFile, "utf8"))
-    return typeof parsed?.apiKey === "string" ? parsed.apiKey : ""
+    return { apiKey: typeof parsed?.apiKey === "string" ? parsed.apiKey : "", toolBridge: parsed?.toolBridge === true }
   } catch {
-    return ""
+    return { apiKey: "", toolBridge: false }
   }
 }
 

@@ -3,461 +3,453 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>gemini-web-mcp Console</title>
+<title>Gemini Web 控制台</title>
 <style>
   :root {
-    color-scheme: light;
-    --bg: #f5f5f7;
-    --surface: #ffffff;
-    --border: rgba(0, 0, 0, 0.08);
-    --text: #1d1d1f;
-    --muted: #6e6e73;
-    --accent: #1d4ed8;
-    --ok: #16a34a;
-    --ok-soft: rgba(22, 163, 74, 0.14);
-    --warn: #d97706;
-    --warn-soft: rgba(217, 119, 6, 0.14);
-    --err: #dc2626;
-    --err-soft: rgba(220, 38, 38, 0.14);
-    --info: #2563eb;
-    --info-soft: rgba(37, 99, 235, 0.14);
-    --font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI", system-ui, sans-serif;
-    --mono: "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    color-scheme: light dark;
+    --bg: light-dark(#f4f6f9, #121519);
+    --card: light-dark(white, #1c2027);
+    --ink: light-dark(#182335, #edf2fa);
+    --muted: light-dark(#53647b, #aebacd);
+    --line: light-dark(#dce2eb, #394453);
+    --accent: light-dark(#254ec5, #a5c0ff);
+    --ok: light-dark(#067653, #70dbb5);
+    --warn: light-dark(#975007, #ffc169);
+    --err: light-dark(#b72c35, #ff999d);
+    font: 15px/1.55 system-ui, "PingFang SC", sans-serif;
   }
-  @media (prefers-color-scheme: dark) {
-    :root:not([data-theme="light"]) {
-      color-scheme: dark;
-      --bg: #161618; --surface: #232326; --border: rgba(255,255,255,0.1);
-      --text: #f5f5f7; --muted: rgba(235,235,245,0.62); --accent: #3b82f6;
-      --ok: #34d399; --warn: #fbbf24; --err: #f87171; --info: #60a5fa;
-    }
+  :root[data-theme="light"] { color-scheme: light }
+  :root[data-theme="dark"] { color-scheme: dark }
+  * { box-sizing: border-box; min-width: 0 }
+  [hidden] { display: none !important }
+  body { margin: 0; color: var(--ink); background: var(--bg); overflow-wrap: anywhere }
+  main { max-width: 1056px; margin: auto; padding: 32px 24px 56px }
+  header, .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap }
+  header, .between { justify-content: space-between }
+  header { margin-bottom: 22px }
+  h1, h2, p, pre, dl, dd { margin: 0 }
+  h1 { font-size: 24px; letter-spacing: -.5px }
+  h2 { font-size: 17px }
+  .sub, label, dt, summary { color: var(--muted); font-size: 13px }
+  .sub:empty, .row:empty { display: none }
+  .layout { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; align-items: start }
+  .stack, section, form, fieldset { display: grid; gap: 16px }
+  section, form { padding: 22px; background: var(--card); border: 1px solid var(--line); border-radius: 16px }
+  fieldset { border: 0; margin: 0; padding: 0; grid-template-columns: 1fr 1fr }
+  .wide { grid-column: 1 / -1 }
+  label { display: grid; gap: 5px; cursor: pointer }
+  button, input, select, textarea {
+    padding: 8px 12px; min-height: 40px; font: inherit; font-size: 14px; color: var(--ink);
+    border-radius: 9px; border: 1px solid var(--line); background: var(--card);
   }
-  html[data-theme="dark"] {
-    color-scheme: dark;
-    --bg: #161618; --surface: #232326; --border: rgba(255,255,255,0.1);
-    --text: #f5f5f7; --muted: rgba(235,235,245,0.62); --accent: #3b82f6;
-    --ok: #34d399; --warn: #fbbf24; --err: #f87171; --info: #60a5fa;
+  input:not([type=checkbox]), select, textarea { width: 100%; background: var(--bg) }
+  input[type=checkbox] { width: 18px; min-height: 18px; margin: 0; accent-color: var(--accent) }
+  textarea { resize: vertical; min-height: 96px }
+  button, select, summary { cursor: pointer }
+  button { font-weight: 550 }
+  button.primary { color: white; background: #2653ce; border-color: transparent }
+  button:hover:enabled { border-color: var(--accent); box-shadow: 0 1px 4px #20315d24 }
+  button.primary:hover:enabled { background: #1a42b5 }
+  :disabled { opacity: .55; cursor: not-allowed }
+  :focus-visible { outline: 3px solid var(--accent); outline-offset: 3px }
+  a { color: var(--accent) }
+  .badge { font-size: 13px; padding: 4px 10px; border-radius: 20px; background: color-mix(in srgb, currentColor 10%, transparent) }
+  .ok { color: var(--ok) } .warn { color: var(--warn) } .err { color: var(--err) }
+  .info { color: var(--accent) }
+  .notice { border-left: 3px solid; padding-left: 12px; font-size: 14px }
+  #offline { margin-bottom: 18px }
+  #authModels, .mono, pre { font: 13px/1.65 ui-monospace, Consolas, monospace }
+  .mono { user-select: all }
+  .slots { display: flex; flex-wrap: wrap; gap: 8px }
+  .slots span { font-variant-numeric: tabular-nums; padding: 5px 10px; border-radius: 7px; background: var(--bg); font-size: 13px }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 10px 14px; align-items: center }
+  pre { white-space: pre-wrap; max-height: 320px; overflow: auto; padding: 14px; border-radius: 9px; background: var(--bg) }
+  #testModel { flex: 1 1 245px }
+  #testEffort { flex: 1 1 116px }
+  @media (max-width: 780px) {
+    main { max-width: 600px; padding: 18px 12px 36px }
+    .layout { display: flex; flex-direction: column; gap: 14px }
+    .stack { display: contents }
+    section, form { width: 100%; padding: 16px; gap: 14px }
+    h1 { font-size: 20px }
+    header { margin-bottom: 16px }
+    input, textarea, select { font-size: 16px }
+    button, input:not([type=checkbox]), select { min-height: 44px }
+    #testCard { order: 1 } #poolCard { order: 2 } #settings { order: 3 } #endpoints { order: 4 }
   }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.5 var(--font); }
-  .wrap { max-width: 920px; margin: 0 auto; padding: 24px 20px 64px; display: flex; flex-direction: column; gap: 16px; }
-  .head { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
-  .title { font-size: 17px; font-weight: 600; }
-  .sub { font: 12px/1.4 var(--mono); color: var(--muted); }
-  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
-  .card h2 { margin: 0 0 10px; font-size: 13px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.03em; }
-  .auth-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .alert {
-    margin-top: 10px; padding: 10px 12px; border-radius: 9px; font-size: 12.5px;
-    border: 1px solid transparent; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+  @media (max-width: 460px) {
+    dl { grid-template-columns: 1fr; gap: 2px }
+    dd + dt { margin-top: 8px }
+    fieldset { gap: 12px }
+    #testModel { flex-basis: 100% }
   }
-  .alert[hidden] { display: none; }
-  .alert.err { background: var(--err-soft); border-color: rgba(220,38,38,0.28); color: var(--err); }
-  .alert.warn { background: var(--warn-soft); border-color: rgba(217,119,6,0.28); color: var(--warn); }
-  .alert.info { background: var(--info-soft); border-color: rgba(37,99,235,0.28); color: var(--info); }
-  .alert.ok { background: var(--ok-soft); border-color: rgba(22,163,74,0.28); color: var(--ok); }
-  .alert a { color: inherit; font-weight: 600; text-decoration: underline; word-break: break-all; }
-  .pills { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
-  .pill { font: 11px/1.3 var(--mono); padding: 3px 8px; border-radius: 6px; background: var(--bg); border: 1px solid var(--border); }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 8px; }
-  .slot { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; display: flex; align-items: center; justify-content: space-between; font-family: var(--mono); font-size: 12px; }
-  .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
-  .badge.ok { background: var(--ok-soft); color: var(--ok); }
-  .badge.warn { background: var(--warn-soft); color: var(--warn); }
-  .badge.err { background: var(--err-soft); color: var(--err); }
-  .badge.info { background: var(--info-soft); color: var(--info); }
-  .kv { display: grid; grid-template-columns: 160px 1fr; gap: 6px 12px; align-items: center; font-size: 12.5px; }
-  .mono { font-family: var(--mono); font-size: 12px; word-break: break-all; }
-  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 10px; }
-  input, select, textarea {
-    background: var(--bg); color: var(--text); border: 1px solid var(--border);
-    border-radius: 8px; padding: 6px 9px; font: inherit;
-  }
-  textarea { width: 100%; min-height: 68px; font-family: var(--mono); font-size: 12px; }
-  button {
-    border: 1px solid var(--border); border-radius: 8px; padding: 7px 13px;
-    background: var(--surface); color: var(--text); font: 500 12.5px/1.2 var(--font); cursor: pointer;
-  }
-  button:disabled { opacity: 0.55; cursor: not-allowed; }
-  button.primary { background: var(--accent); border-color: transparent; color: #fff; }
-  button.danger { background: var(--err); border-color: transparent; color: #fff; }
-  label.check { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--muted); cursor: pointer; }
-  pre { margin: 8px 0 0; padding: 10px; border-radius: 8px; background: var(--bg); font: 11.5px/1.4 var(--mono); overflow: auto; max-height: 220px; }
 </style>
 </head>
 <body>
-  <div class="wrap">
-    <div class="head">
-      <div>
-        <div class="title">gemini-web-mcp Console</div>
-        <div id="meta" class="sub">Loading…</div>
-      </div>
-      <button id="refreshBtn" type="button">刷新状态</button>
+<main>
+  <header>
+    <div><h1>Gemini Web 控制台</h1><p class="sub" id="meta">正在连接本地网关…</p></div>
+    <button id="refreshBtn">刷新状态</button>
+  </header>
+  <p id="offline" class="notice err" role="alert" hidden></p>
+  <div class="layout">
+    <div class="stack">
+      <section id="authCard">
+        <div class="row between"><h2>Google 账号</h2><span id="authBadge" role="status" class="badge info">检测中…</span></div>
+        <p class="sub" id="authReason"></p>
+        <p id="authModels" class="sub"></p>
+        <div class="row" id="loginLinkBox" hidden>
+          <a id="loginLinkAnchor" target="_blank" rel="noopener noreferrer" hidden>打开登录页</a>
+          <button id="cancelLoginBtn">取消本次登录</button>
+        </div>
+        <div class="row">
+          <button id="webLoginBtn" class="primary">弹出网页登录</button>
+          <button id="switchAccountBtn" hidden>切换 Google 账号</button>
+          <button id="checkAuthBtn">立即检测登录状态</button>
+        </div>
+        <p id="authAlert" role="status" class="sub"></p>
+        <p id="authCheckedAt" class="sub"></p>
+      </section>
+      <section id="testCard">
+        <h2>测试模型</h2>
+        <div class="row">
+          <select id="testModel" aria-label="测试模型"><option value="">请选择模型</option></select>
+          <select id="testEffort" aria-label="思考等级" disabled>
+            <option value="">默认等级</option><option value="low">低</option><option value="medium">中</option><option value="high">高</option>
+          </select>
+        </div>
+        <p class="sub" id="testHint"></p>
+        <textarea id="testPrompt" aria-label="测试提示词" required>Reply with exactly: OK</textarea>
+        <div class="row">
+          <button id="runTestBtn" class="primary" disabled>发送测试</button>
+          <button id="stopTestBtn" hidden>停止等待</button>
+          <span id="testStatus" class="sub" role="status"></span>
+        </div>
+        <pre id="testOut" tabindex="0" hidden></pre>
+        <details id="testDetails" hidden><summary>查看完整响应</summary><pre id="testJson"></pre></details>
+      </section>
+      <section id="poolCard">
+        <div class="row between"><h2>浏览器与并发</h2><span id="freeSlots" class="sub"></span></div>
+        <p id="poolSummary" class="sub"></p>
+        <div id="slotGrid" class="slots"></div>
+      </section>
     </div>
-
-    <div class="card" id="authCard">
-      <div class="auth-head">
-        <h2 style="margin:0;">Google 网页登录状态（实时监测）</h2>
-        <span id="authBadge" class="badge info">检测中…</span>
-      </div>
-      <div id="authReason" class="sub" style="margin-top:8px;">正在检测专用 Chrome 的 Gemini 网页登录态…</div>
-      <div id="authModels" class="pills"></div>
-
-      <div id="authAlert" class="alert warn" hidden>
-        <span id="authAlertText"></span>
-      </div>
-
-      <div id="loginLinkBox" class="alert info" hidden>
-        <span>网页登录窗口已就绪（如浏览器拦截弹窗，请手动点开）：<a id="loginLinkAnchor" href="#" target="_blank" rel="noopener">打开登录页</a></span>
-        <button id="cancelLoginBtn" type="button">取消本次登录</button>
-      </div>
-
-      <div class="row">
-        <button id="webLoginBtn" class="primary" type="button">弹出网页登录</button>
-        <button id="switchAccountBtn" type="button" hidden>切换 Google 账号</button>
-        <button id="checkAuthBtn" type="button">立即检测登录状态</button>
-      </div>
-      <div id="authCheckedAt" class="sub" style="margin-top:6px;"></div>
-    </div>
-
-    <div class="card">
-      <h2>Cooperative Slot Pool (GW-MCP-03 Read-Only Probe)</h2>
-      <div id="poolSummary" class="sub" style="margin-bottom: 10px;">—</div>
-      <div id="slotGrid" class="grid"></div>
-    </div>
-
-    <div class="card">
-      <h2>Loopback Gateway Endpoints</h2>
-      <div class="kv">
-        <span>OpenAI Base URL</span><span id="openaiUrl" class="mono">—</span>
-        <span>Raw Passthrough</span><span id="rawUrl" class="mono">—</span>
-        <span>Anthropic Base URL</span><span id="anthropicUrl" class="mono">—</span>
-        <span>Gemini Base URL</span><span id="geminiUrl" class="mono">—</span>
-        <span>API Key</span><span id="apiKey" class="mono">—</span>
-      </div>
-      <div class="row">
-        <button id="rotateKeyBtn" type="button">Rotate API Key</button>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>Settings</h2>
-      <div class="kv">
-        <label for="cdpUrl">CDP URL</label><input id="cdpUrl" type="text">
-        <label for="slots">Slots (1–12)</label><input id="slots" type="number" min="1" max="12">
-        <label for="defaultMode">Default Mode</label>
-        <select id="defaultMode"><option value="regular">普通对话（保存历史）</option><option value="chat">临时对话（可能重置为 Auto）</option><option value="task">任务（保存历史）</option></select>
-        <label for="paceSec">Pace (sec)</label><input id="paceSec" type="number" min="2" max="120" step="0.5">
-        <label for="timeoutSec">Request timeout cap (sec)</label><input id="timeoutSec" type="number" min="1" max="7200">
-        <label for="toolBridge">Tool Bridge</label><input id="toolBridge" type="checkbox">
-      </div>
-      <div class="row">
-        <button id="saveBtn" class="primary" type="button">Save Settings</button>
-        <span id="saveMsg" class="sub"></span>
-      </div>
-    </div>
-
-    <div class="card">
-      <h2>Prompt Test</h2>
-      <div class="row" style="margin-top:0; margin-bottom:8px;">
-        <select id="testModel"></select>
-        <select id="testEffort" aria-label="Thinking level" disabled>
-          <option value="">Model default</option><option value="low">Low</option><option value="medium">Medium</option><option value="high">High</option>
-        </select>
-        <button id="runTestBtn" class="primary" type="button">Send Test</button>
-      </div>
-      <textarea id="testPrompt">Reply with exactly: OK</textarea>
-      <pre id="testOut" hidden></pre>
+    <div class="stack">
+      <form id="settings">
+        <h2>网关设置</h2>
+        <fieldset id="fields" disabled>
+          <label class="wide">Chrome 调试地址（CDP）<input id="cdpUrl" type="url" required spellcheck="false" placeholder="http://127.0.0.1:29329"></label>
+          <label class="wide">默认模式
+            <select id="defaultMode">
+              <option value="regular">普通对话 · 保存历史</option>
+              <option value="chat">临时对话 · 可能切回 Auto</option>
+              <option value="task">任务 · 保存历史</option>
+            </select>
+          </label>
+          <label>并发槽位（1–12）<input id="slots" type="number" min="1" max="12" required></label>
+          <label>请求间隔（秒）<input id="paceSec" type="number" min="2" max="120" step="any" required></label>
+          <label>超时上限（秒）<input id="timeoutSec" type="number" min="1" max="7200" required></label>
+          <label class="row"><input id="toolBridge" type="checkbox">启用工具桥接</label>
+        </fieldset>
+        <p class="sub">桥接仅传递工具请求和结果，实际执行由客户端控制。Raw 接口不启用桥接。</p>
+        <div class="row">
+          <button id="saveBtn" class="primary" disabled>保存设置</button>
+          <button id="resetBtn" type="button" hidden>放弃修改</button>
+          <span id="saveMsg" class="sub" role="status"></span>
+        </div>
+      </form>
+      <section id="endpoints">
+        <h2>客户端接入</h2>
+        <dl>
+          <dt>OpenAI</dt><dd id="openaiUrl" class="mono">—</dd>
+          <dt>Raw</dt><dd id="rawUrl" class="mono">—</dd>
+          <dt>Anthropic</dt><dd id="anthropicUrl" class="mono">—</dd>
+          <dt>Gemini</dt><dd id="geminiUrl" class="mono">—</dd>
+          <dt>API 密钥</dt><dd id="apiKey" class="mono">—</dd>
+        </dl>
+        <div class="row">
+          <button id="copyKeyBtn" disabled>复制密钥</button>
+          <button id="rotateKeyBtn" disabled>更换密钥</button>
+        </div>
+        <p id="keyMsg" class="sub" role="status"></p>
+      </section>
     </div>
   </div>
-  <script>
-    const UI_TOKEN = __GWM_UI_TOKEN__;
-    const qs = new URLSearchParams(location.search);
-    if (qs.get("theme")) document.documentElement.setAttribute("data-theme", qs.get("theme"));
-
-    let fastPollTimer = null;
-    let lastAuthStatus = "unknown";
-
-    async function uiFetch(path, opts = {}) {
-      const rel = String(path || "").replace(/^\/+/, "");
-      const targetUrl = new URL(rel, location.href.endsWith("/") ? location.href : location.href.replace(/[^/]*$/, "")).href;
-      const res = await fetch(targetUrl, {
-        ...opts,
-        headers: {
-          "Content-Type": "application/json",
-          "X-UI-Token": UI_TOKEN,
-          ...(opts.headers || {}),
-        },
-      });
-      return res.json();
-    }
-
-    function renderAuth(auth) {
-      if (!auth) return;
-      const badge = document.getElementById("authBadge");
-      const reason = document.getElementById("authReason");
-      const alertBox = document.getElementById("authAlert");
-      const alertText = document.getElementById("authAlertText");
-      const linkBox = document.getElementById("loginLinkBox");
-      const linkA = document.getElementById("loginLinkAnchor");
-      const loginBtn = document.getElementById("webLoginBtn");
-      const switchBtn = document.getElementById("switchAccountBtn");
-      const modelsBox = document.getElementById("authModels");
-      const checkedAt = document.getElementById("authCheckedAt");
-
-      lastAuthStatus = auth.status || "unknown";
-      reason.textContent = auth.reason || "";
-      checkedAt.textContent = auth.lastCheckedAt
-        ? ("最近检测时间: " + new Date(auth.lastCheckedAt).toLocaleString())
-        : "";
-
-      modelsBox.textContent = "";
-      for (const m of auth.availableModels || []) {
-        const sp = document.createElement("span");
-        sp.className = "pill";
-        sp.textContent = m;
-        modelsBox.appendChild(sp);
-      }
-
-      if (auth.status === "authenticated") {
-        badge.className = "badge ok";
-        badge.textContent = "已登录";
-        alertBox.hidden = true;
-        loginBtn.hidden = true;
-        switchBtn.hidden = false;
-      } else if (auth.status === "expired") {
-        badge.className = "badge err";
-        badge.textContent = "登录已失效";
-        alertBox.className = "alert err";
-        alertText.textContent = "登录状态已失效，请再次点击「弹出网页登录」输入 Google 账号密码重新授权。";
-        alertBox.hidden = false;
-        loginBtn.hidden = false;
-        loginBtn.className = "danger";
-        loginBtn.textContent = "重新弹出网页登录";
-        switchBtn.hidden = true;
-      } else if (auth.status === "logging_in") {
-        badge.className = "badge info";
-        badge.textContent = "等待网页登录…";
-        alertBox.hidden = true;
-        loginBtn.hidden = false;
-        loginBtn.className = "primary";
-        loginBtn.textContent = "重新打开登录弹窗";
-        switchBtn.hidden = true;
-      } else if (auth.status === "web_blocked" || auth.status === "web_limited") {
-        const blocked = auth.status === "web_blocked";
-        badge.className = "badge warn";
-        badge.textContent = blocked ? "Gemini 网页拒绝访问" : "Gemini 网页限流";
-        alertBox.className = "alert warn";
-        alertText.textContent = blocked ? "Gemini 网页返回 HTTP 403，请检查当前浏览器网络及账号访问权限。" : "Gemini 网页触发限流，请等待冷却结束后重试。";
-        alertBox.hidden = false;
-        loginBtn.hidden = true;
-        switchBtn.hidden = true;
-      } else if (auth.status === "unauthenticated" || auth.status === "browser_offline") {
-        badge.className = "badge warn";
-        badge.textContent = auth.status === "browser_offline" ? "Chrome 未启动" : "尚未登录";
-        alertBox.className = "alert warn";
-        alertText.textContent = auth.status === "browser_offline"
-          ? "点击「弹出网页登录」将自动拉起专用 Chrome 并打开 Google 登录页面。"
-          : "尚未登录 Google 账号，请点击「弹出网页登录」输入账号密码完成授权。";
-        alertBox.hidden = false;
-        loginBtn.hidden = false;
-        loginBtn.className = "primary";
-        loginBtn.textContent = "弹出网页登录";
-        switchBtn.hidden = true;
-      } else {
-        badge.className = "badge info";
-        badge.textContent = "检测中…";
-        alertBox.hidden = true;
-        loginBtn.hidden = false;
-        loginBtn.className = "primary";
-        loginBtn.textContent = "弹出网页登录";
-        switchBtn.hidden = true;
-      }
-
-      if (auth.login && auth.login.active && auth.login.url) {
-        linkA.href = auth.login.url;
-        linkA.textContent = auth.login.url;
-        linkBox.hidden = false;
-        ensureFastPoll(true);
-      } else {
-        linkBox.hidden = true;
-        ensureFastPoll(false);
-      }
-    }
-
-    function ensureFastPoll(active) {
-      if (active && !fastPollTimer) {
-        fastPollTimer = setInterval(loadStatus, 1500);
-      } else if (!active && fastPollTimer) {
-        clearInterval(fastPollTimer);
-        fastPollTimer = null;
-      }
-    }
-
-    async function triggerWebLogin(force) {
-      const loginBtn = document.getElementById("webLoginBtn");
-      const switchBtn = document.getElementById("switchAccountBtn");
-      const reason = document.getElementById("authReason");
-      loginBtn.disabled = true;
-      switchBtn.disabled = true;
-      reason.textContent = "正在拉起网页登录窗口，请稍候…";
-      try {
-        const reqBody = { force: Boolean(force), timeoutSec: 900 };
-        if (location.hostname && !["127.0.0.1", "localhost", "::1", "[::1]"].includes(location.hostname)) {
-          reqBody.webHost = location.hostname;
-        }
-        const out = await uiFetch("/api/ui/login", {
-          method: "POST",
-          body: JSON.stringify(reqBody),
-        });
-        if (out.auth) renderAuth(out.auth);
-        if (out.ok && out.url) {
-          window.open(out.url, "gwm_web_login", "width=1100,height=800,noopener");
-        } else if (!out.ok) {
-          const alertBox = document.getElementById("authAlert");
-          const alertText = document.getElementById("authAlertText");
-          alertBox.className = "alert err";
-          alertText.textContent = out.error || "启动网页登录失败";
-          alertBox.hidden = false;
-        }
-      } catch (err) {
-        reason.textContent = "启动网页登录失败: " + (err && err.message ? err.message : err);
-      } finally {
-        loginBtn.disabled = false;
-        switchBtn.disabled = false;
-      }
-    }
-
-    async function loadStatus() {
-      const data = await uiFetch("/api/ui/status");
-      if (!data.ok) return;
-      document.getElementById("meta").textContent =
-        `${data.providerId} v${data.version} · port ${data.gateway.port} · honest usage: null`;
-      document.getElementById("openaiUrl").textContent = data.gateway.openaiBaseUrl;
-      document.getElementById("rawUrl").textContent = data.gateway.rawBaseUrl;
-      document.getElementById("anthropicUrl").textContent = data.gateway.anthropicBaseUrl;
-      document.getElementById("geminiUrl").textContent = data.gateway.geminiBaseUrl;
-      document.getElementById("apiKey").textContent = data.gateway.apiKeyMasked;
-
-      renderAuth(data.auth);
-
-      const p = data.pool;
-      document.getElementById("poolSummary").textContent =
-        `CDP: ${p.cdpReachable ? (p.browser || "connected") : ("offline: " + (p.cdpError || "unreachable"))} · ` +
-        `Free slots: ${p.freeSlots}/${p.totalSlots}` +
-        (p.loginLeaseActive ? " · LOGIN LEASE ACTIVE" : "");
-      const grid = document.getElementById("slotGrid");
-      grid.textContent = "";
-      for (const s of p.slots || []) {
-        const div = document.createElement("div");
-        div.className = "slot";
-        const label = document.createElement("span");
-        label.textContent = `slot-${s.slot}`;
-        const badge = document.createElement("span");
-        badge.className = `badge ${s.busy ? "warn" : "ok"}`;
-        badge.textContent = s.busy ? "busy" : "free";
-        div.appendChild(label);
-        div.appendChild(badge);
-        grid.appendChild(div);
-      }
-
-      if (document.activeElement?.id !== "cdpUrl") document.getElementById("cdpUrl").value = data.settings.cdpUrl;
-      if (document.activeElement?.id !== "slots") document.getElementById("slots").value = data.settings.slots;
-      if (document.activeElement?.id !== "defaultMode") document.getElementById("defaultMode").value = data.settings.defaultMode;
-      if (document.activeElement?.id !== "paceSec") document.getElementById("paceSec").value = data.settings.paceSec;
-      if (document.activeElement?.id !== "timeoutSec") document.getElementById("timeoutSec").value = data.settings.timeoutSec;
-      document.getElementById("toolBridge").checked = Boolean(data.settings.toolBridge);
-
-      const sel = document.getElementById("testModel");
-      if (!sel.options.length) {
-        for (const m of data.models || []) {
-          const opt = document.createElement("option");
-          opt.value = m.id;
-          opt.textContent = m.name || m.id;
-          sel.appendChild(opt);
-        }
-        sel.insertBefore(new Option("请选择模型（固定档位建议选 Saved Chat，会保存历史）", "", true, true), sel.firstChild);
-        updateTestEffort();
-      }
-    }
-
-    function updateTestEffort() {
-      const effort = document.getElementById("testEffort");
-      const selected = document.getElementById("testModel").value;
-      effort.disabled = !selected || selected === "gemini-auto";
-      if (effort.disabled) effort.value = "";
-    }
-    document.getElementById("testModel").onchange = updateTestEffort;
-
-    document.getElementById("refreshBtn").onclick = loadStatus;
-    document.getElementById("webLoginBtn").onclick = () => triggerWebLogin(false);
-    document.getElementById("switchAccountBtn").onclick = () => triggerWebLogin(true);
-    document.getElementById("cancelLoginBtn").onclick = async () => {
-      const out = await uiFetch("/api/ui/login/cancel", { method: "POST", body: "{}" });
-      if (out.auth) renderAuth(out.auth);
-    };
-    document.getElementById("checkAuthBtn").onclick = async () => {
-      const btn = document.getElementById("checkAuthBtn");
-      btn.disabled = true;
-      btn.textContent = "检测中…";
-      try {
-        const out = await uiFetch("/api/ui/check-auth", { method: "POST", body: "{}" });
-        if (out.auth) renderAuth(out.auth);
-      } finally {
-        btn.disabled = false;
-        btn.textContent = "立即检测登录状态";
-      }
-    };
-    document.getElementById("rotateKeyBtn").onclick = async () => {
-      await uiFetch("/api/ui/rotate-key", { method: "POST", body: "{}" });
-      await loadStatus();
-    };
-    document.getElementById("saveBtn").onclick = async () => {
-      const out = await uiFetch("/api/ui/settings", {
-        method: "POST",
-        body: JSON.stringify({
-          cdpUrl: document.getElementById("cdpUrl").value,
-          slots: Number(document.getElementById("slots").value),
-          defaultMode: document.getElementById("defaultMode").value,
-          paceSec: Number(document.getElementById("paceSec").value),
-          timeoutSec: Number(document.getElementById("timeoutSec").value),
-          toolBridge: document.getElementById("toolBridge").checked,
-        }),
-      });
-      document.getElementById("saveMsg").textContent = out.ok ? "Saved" : (out.error || "Failed");
-      await loadStatus();
-    };
-    document.getElementById("runTestBtn").onclick = async () => {
-      const btn = document.getElementById("runTestBtn");
-      if (btn.disabled) return;
-      btn.disabled = true;
-      const outEl = document.getElementById("testOut");
-      outEl.hidden = false;
-      outEl.textContent = "Running…";
-      try {
-        const out = await uiFetch("/api/ui/test", {
-          method: "POST",
-          body: JSON.stringify({
-            model: document.getElementById("testModel").value,
-            effort: document.getElementById("testEffort").value || undefined,
-            prompt: document.getElementById("testPrompt").value,
-          }),
-        });
-        outEl.textContent = JSON.stringify(out, null, 2);
-        await loadStatus();
-      } catch (err) {
-        outEl.textContent = err.message;
-      } finally {
-        btn.disabled = false;
-      }
-    };
-
-    loadStatus().then(() => {
-      if (qs.get("autologin") === "1" && lastAuthStatus !== "authenticated") {
-        triggerWebLogin(false);
-      }
+</main>
+<script>
+  const UI_TOKEN = __GWM_UI_TOKEN__;
+  const qs = new URLSearchParams(location.search);
+  if (["light","dark"].includes(qs.get("theme"))) document.documentElement.dataset.theme = qs.get("theme");
+  const $ = id => document.getElementById(id);
+  const message = (id, text, tone = "") => {
+    $(id).textContent = text;
+    $(id).className = "sub " + tone;
+  };
+  let saved, apiKey, dirty = false, currentLogin, test, poll, revision = 0;
+  const settings = ["cdpUrl", "slots", "defaultMode", "paceSec", "timeoutSec", "toolBridge"];
+  const fieldErrors = {
+    cdpUrl: "请输入本机 Chrome 调试地址，例如 http://127.0.0.1:29329",
+    slots: "并发槽位应为 1–12 的整数", paceSec: "请求间隔应为 2–120 秒",
+    timeoutSec: "超时上限应为 1–7200 秒的整数",
+  };
+  const guidance = {
+    GW_MODEL_UPGRADE_REQUIRED: "当前账号没有此模型的使用权限，请选择其他模型",
+    GW_SELECTION_MISMATCH: "网页未保持指定的模型或思考等级。请尝试普通对话，或用 Gemini Auto 进行临时对话",
+    GW_WEB_LIMIT: "已达网页使用上限，请稍后重试",
+    GW_NOT_AUTHENTICATED: "Google 登录已失效，请重新登录",
+    GW_BUSY: "网关正在处理其他请求，请稍后重试",
+    GW_BROWSER_UNAVAILABLE: "无法连接 Chrome，请检查调试地址或重新登录",
+  };
+  async function request(path, body, signal) {
+    const response = await fetch("./api/ui/" + path, {
+      method: body ? "POST" : "GET", cache: "no-store",
+      headers: { "Content-Type": "application/json", "X-UI-Token": UI_TOKEN },
+      body: JSON.stringify(body), signal: signal || AbortSignal.timeout(path === "login" ? 70000 : 45000),
     });
-    setInterval(loadStatus, 5000);
-  </script>
+    const out = await response.json();
+    if (!response.ok || !out.ok) {
+      const code = out.data?.error?.code || out.error?.code || out.error;
+      const reason = response.status === 401 && !out.data ? "页面授权已失效，请重新加载页面" :
+        fieldErrors[out.field] || (typeof code === "string" ? code : "请求失败（HTTP " + response.status + "）");
+      throw new Error(Object.hasOwn(guidance, reason) ? guidance[reason] + "（" + reason + "）" : reason);
+    }
+    return out;
+  }
+  const failure = err => err.name === "TimeoutError" ? "请求超时，请检查网关状态" :
+    err instanceof TypeError ? "无法连接本地网关，请检查服务后重试" : err.message;
+  async function action(btn, target, fn) {
+    if (btn.disabled) return;
+    btn.disabled = true;
+    message(target, "处理中…");
+    try { await fn(); }
+    catch (err) { message(target, failure(err), "err"); }
+    finally { btn.disabled = false; }
+  }
+
+  const states = {
+    authenticated: ["已登录", "ok", ""],
+    logging_in: ["正在登录", "info", "请在弹窗中完成登录。未出现弹窗时，请手动打开登录页。"],
+    expired: ["登录已失效", "err", "请重新弹出网页登录，完成 Google 账号授权。"],
+    unauthenticated: ["尚未登录", "warn", "在专用 Chrome 中登录 Google 账号后即可测试模型。"],
+    browser_offline: ["Chrome 未启动", "warn", "点击网页登录即可启动专用 Chrome。"],
+    web_blocked: ["网页拒绝访问", "warn", "Gemini 返回 403，请检查浏览器网络和账号权限。"],
+    web_limited: ["访问频率受限", "warn", "请等待冷却结束后重试。"],
+  };
+  function renderAuth(auth) {
+    const { status, login = {} } = auth;
+    const [title, tone, reason] = states[status] || ["尚未检测", "info", "点击「立即检测登录状态」查看当前账号状态。"];
+    $("authBadge").textContent = title;
+    $("authBadge").className = "badge " + tone;
+    $("authReason").textContent = reason;
+    $("authModels").textContent = (auth.availableModels || []).join(" · ");
+    $("authCheckedAt").textContent = auth.lastCheckedAt ? "上次检测 " + new Date(auth.lastCheckedAt).toLocaleString() : "";
+    $("webLoginBtn").hidden = ["authenticated", "web_limited", "web_blocked"].includes(status) || login.active;
+    $("switchAccountBtn").hidden = status !== "authenticated";
+    $("checkAuthBtn").hidden = Boolean(login.active);
+    $("loginLinkBox").hidden = !login.active && !currentLogin;
+    const link = $("loginLinkAnchor");
+    link.hidden = !login.url;
+    if (login.url) link.href = login.url;
+    else link.removeAttribute("href");
+  }
+  function edit(changed) {
+    dirty = changed;
+    $("saveBtn").disabled = !changed;
+    $("resetBtn").hidden = !changed;
+    message("saveMsg", changed ? "有未保存的修改" : "");
+  }
+  function fillSettings() {
+    for (const key of settings) {
+      const el = $(key);
+      if (el.type === "checkbox") el.checked = saved[key];
+      else el.value = saved[key];
+    }
+    $("fields").disabled = false;
+    if (dirty) edit(false);
+  }
+  function updateTest() {
+    const model = $("testModel").value;
+    const auto = model === "gemini-auto";
+    const mode = auto ? "chat" : model.endsWith("-regular") ? "regular" : saved?.defaultMode;
+    const manual = model && !auto && mode !== "task";
+    $("testEffort").disabled = !manual || Boolean(test);
+    if (!manual) $("testEffort").value = "";
+    $("runTestBtn").disabled = Boolean(test) || !model || !$("testPrompt").value.trim();
+    $("testHint").textContent = !model ? "请选择模型。测试将使用已保存的设置。" :
+      auto ? "临时对话，模型和思考等级由网页自动选择。" :
+      mode === "task" ? "任务会保存到 Gemini 历史，思考等级由网页决定。" :
+      mode === "regular" ? "普通对话，本次测试会保存到 Gemini 历史。" : "临时对话，网页可能将模型重置为 Auto。";
+  }
+  async function loadStatus() {
+    const version = ++revision;
+    clearTimeout(poll);
+    try {
+      const data = await request("status");
+      if (version !== revision) return;
+      $("offline").hidden = true;
+      $("meta").textContent = data.providerId + " v" + data.version + " · 端口 " + data.gateway.port;
+      for (const name of ["openai","raw","anthropic","gemini"]) $(name + "Url").textContent = data.gateway[name + "BaseUrl"];
+      apiKey = data.gateway.apiKey;
+      $("apiKey").textContent = data.gateway.apiKeyMasked;
+      $("copyKeyBtn").disabled = $("rotateKeyBtn").disabled = false;
+      renderAuth(data.auth);
+      const p = data.pool;
+      $("poolSummary").textContent = !p.cdpReachable ? "无法连接 Chrome，请检查调试地址或重新登录。" :
+        p.loginLeaseActive || p.globalExclusiveLocked ? "网页登录期间暂停接收新请求。" : p.browser || "Chrome 已连接";
+      $("freeSlots").textContent = p.cdpReachable ? "空闲 " + p.freeSlots + " / " + p.totalSlots : "离线";
+      $("slotGrid").replaceChildren(...(p.cdpReachable ? p.slots : []).map(s => {
+        const el = document.createElement("span");
+        el.className = s.busy ? "warn" : "ok";
+        el.textContent = s.slot + " · " + (s.busy ? "使用中" : "空闲");
+        return el;
+      }));
+      if (!saved) {
+        for (const model of data.models) {
+          const name = model.baseModel === model.id ? model.name.split(" (")[0] : model.name.replace("(Saved Chat)", "· 普通对话");
+          $("testModel").add(new Option(name, model.id));
+        }
+      }
+      saved = data.settings;
+      if (!dirty) fillSettings();
+      updateTest();
+      return data.auth;
+    } catch (err) {
+      if (version !== revision) return;
+      $("offline").hidden = false;
+      $("offline").textContent = failure(err) + "。下方显示上次获取的信息。";
+      $("copyKeyBtn").disabled = $("rotateKeyBtn").disabled = true;
+    } finally {
+      if (version === revision) poll = setTimeout(loadStatus, $("loginLinkBox").hidden ? 5000 : 1500);
+    }
+  }
+
+  $("refreshBtn").onclick = async () => {
+    $("refreshBtn").disabled = true;
+    $("refreshBtn").textContent = "刷新中…";
+    await loadStatus();
+    $("refreshBtn").disabled = false;
+    $("refreshBtn").textContent = "刷新状态";
+  };
+  async function login(force, userClick = true) {
+    if (currentLogin) return;
+    const pending = currentLogin = new AbortController();
+    $("loginLinkBox").hidden = false;
+    $("webLoginBtn").disabled = $("switchAccountBtn").disabled = true;
+    message("authAlert", "正在准备登录页…");
+    let loginWindow;
+    try {
+      loginWindow = userClick ? window.open("about:blank", "_blank", "popup,width=1100,height=800") : null;
+      if (loginWindow) {
+        loginWindow.opener = null;
+        loginWindow.document.body.textContent = "正在连接专用 Chrome，请稍候…";
+      }
+      const body = {force, timeoutSec: 900};
+      if (!["127.0.0.1", "localhost", "[::1]"].includes(location.hostname)) body.webHost = location.hostname;
+      const out = await request("login", body, pending.signal);
+      if (pending.signal.aborted) return;
+      if (out.auth) renderAuth(out.auth);
+      if (out.url && loginWindow && !loginWindow.closed) loginWindow.location.replace(out.url + "#popup");
+      else if (loginWindow) loginWindow.close();
+      message("authAlert", "");
+    } catch (err) {
+      if (loginWindow) loginWindow.close();
+      if (!pending.signal.aborted) message("authAlert", failure(err), "err");
+    } finally {
+      currentLogin = null;
+      $("webLoginBtn").disabled = $("switchAccountBtn").disabled = false;
+      await loadStatus();
+    }
+  }
+  $("webLoginBtn").onclick = () => login(false);
+  $("switchAccountBtn").onclick = () => login(true);
+  $("cancelLoginBtn").onclick = event => action(event.currentTarget, "authAlert", async () => {
+    currentLogin?.abort();
+    const out = await request("login/cancel", {});
+    renderAuth(out.auth);
+    message("authAlert", "本次登录已取消。");
+    await loadStatus();
+  });
+  $("checkAuthBtn").onclick = event => action(event.currentTarget, "authAlert", async () => {
+    const out = await request("check-auth", {});
+    renderAuth(out.auth);
+    message("authAlert", "");
+    await loadStatus();
+  });
+  $("copyKeyBtn").onclick = event => action(event.currentTarget, "keyMsg", async () => {
+    await navigator.clipboard.writeText(apiKey);
+    message("keyMsg", "已复制，请妥善保管密钥。", "ok");
+  });
+  $("rotateKeyBtn").onclick = event => {
+    if (!confirm("更换后，旧密钥将立即失效。所有外部客户端都需要更新密钥。继续更换吗？")) return;
+    action(event.currentTarget, "keyMsg", async () => {
+      const updated = await request("rotate-key", {});
+      apiKey = updated.apiKey;
+      $("apiKey").textContent = updated.apiKeyMasked;
+      message("keyMsg", "已更换密钥，请复制新密钥并更新外部客户端。", "ok");
+      await loadStatus();
+    });
+  };
+  $("fields").oninput = () => edit(true);
+  $("resetBtn").onclick = fillSettings;
+  $("settings").addEventListener("invalid", event => {
+    event.preventDefault();
+    message("saveMsg", fieldErrors[event.target.id] || "请检查输入", "err");
+  }, true);
+  $("settings").onsubmit = async event => {
+    event.preventDefault();
+    if (!dirty || $("saveBtn").disabled) return;
+    const body = {};
+    for (const key of settings) {
+      const el = $(key);
+      body[key] = el.type === "number" ? el.valueAsNumber : el.type === "checkbox" ? el.checked : el.value.trim();
+    }
+    $("saveBtn").disabled = $("fields").disabled = $("resetBtn").disabled = true;
+    message("saveMsg", "正在保存…");
+    try {
+      saved = (await request("settings", body)).settings;
+      fillSettings();
+      message("saveMsg", "设置已保存", "ok");
+      await loadStatus();
+    } catch (err) {
+      message("saveMsg", failure(err), "err");
+    } finally {
+      $("fields").disabled = $("resetBtn").disabled = false;
+      $("saveBtn").disabled = !dirty;
+    }
+  };
+  $("testModel").onchange = $("testPrompt").oninput = updateTest;
+  $("stopTestBtn").onclick = () => test?.abort();
+  $("runTestBtn").onclick = async () => {
+    if (test || $("runTestBtn").disabled) return;
+    test = new AbortController();
+    $("testOut").hidden = $("testDetails").hidden = true;
+    $("testModel").disabled = $("testPrompt").disabled = true;
+    $("stopTestBtn").hidden = false;
+    updateTest();
+    message("testStatus", "正在等待回复…");
+    try {
+      const out = await request("test", {
+        model: $("testModel").value, effort: $("testEffort").value || undefined, prompt: $("testPrompt").value,
+      }, test.signal);
+      const answer = out.data?.choices?.[0]?.message?.content;
+      if (typeof answer !== "string" || !answer.trim()) throw new Error("没有收到可显示的回复，请检查模型和网关。");
+      $("testOut").textContent = answer;
+      $("testJson").textContent = JSON.stringify(out.data, null, 2);
+      $("testOut").hidden = $("testDetails").hidden = false;
+      message("testStatus", "已收到回复 · " + (out.elapsedMs / 1000).toFixed(2) + " 秒", "ok");
+    } catch (err) {
+      message("testStatus", test.signal.aborted ? "已停止等待，网页端可能仍在处理。" : failure(err), test.signal.aborted ? "" : "err");
+    } finally {
+      test = null;
+      $("testModel").disabled = $("testPrompt").disabled = false;
+      $("stopTestBtn").hidden = true;
+      updateTest();
+      await loadStatus();
+    }
+  };
+  loadStatus().then(auth => {
+    if (qs.get("autologin") === "1" && auth && !auth.authenticated && !auth.login.active) login(false, false);
+  });
+</script>
 </body>
 </html>
