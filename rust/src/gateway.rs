@@ -1,5 +1,6 @@
 //! High-performance async Rust loopback HTTP/SSE gateway built on Tokio + Hyper 1.
 
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
@@ -61,7 +62,7 @@ enum ParsedEndpoint {
     Inference {
         route: WireRoute,
         profile: Profile,
-        path_model: Option<String>,
+        path_model: Option<(String, bool)>,
     },
 }
 
@@ -265,98 +266,46 @@ pub(crate) async fn serve_with_config_dir(cfg: GatewayConfig, token_dir: Option<
 
 fn match_endpoint(path: &str) -> Option<ParsedEndpoint> {
     match path {
-        "/healthz" | "/health" => Some(ParsedEndpoint::Healthz),
-        "/v1/models" | "/text/v1/models" | "/raw/v1/models" => Some(ParsedEndpoint::Models),
-        "/v1/messages/count_tokens"
-        | "/text/v1/messages/count_tokens"
-        | "/raw/v1/messages/count_tokens" => Some(ParsedEndpoint::AnthropicCountTokens),
-        "/mcp" => Some(ParsedEndpoint::Mcp),
-        "/v1/chat/completions" => Some(ParsedEndpoint::Inference {
-            route: WireRoute::Chat,
-            profile: Profile::Standard,
-            path_model: None,
-        }),
-        "/v1/responses" => Some(ParsedEndpoint::Inference {
-            route: WireRoute::Responses,
-            profile: Profile::Standard,
-            path_model: None,
-        }),
-        "/v1/messages" => Some(ParsedEndpoint::Inference {
-            route: WireRoute::Anthropic,
-            profile: Profile::Standard,
-            path_model: None,
-        }),
-        "/text/v1/chat/completions" => Some(ParsedEndpoint::Inference {
-            route: WireRoute::Chat,
-            profile: Profile::Text,
-            path_model: None,
-        }),
-        "/text/v1/responses" => Some(ParsedEndpoint::Inference {
-            route: WireRoute::Responses,
-            profile: Profile::Text,
-            path_model: None,
-        }),
-        "/text/v1/messages" => Some(ParsedEndpoint::Inference {
-            route: WireRoute::Anthropic,
-            profile: Profile::Text,
-            path_model: None,
-        }),
-        "/raw/v1/chat/completions" => Some(ParsedEndpoint::Inference {
-            route: WireRoute::Chat,
-            profile: Profile::Raw,
-            path_model: None,
-        }),
-        "/raw/v1/responses" => Some(ParsedEndpoint::Inference {
-            route: WireRoute::Responses,
-            profile: Profile::Raw,
-            path_model: None,
-        }),
-        "/raw/v1/messages" => Some(ParsedEndpoint::Inference {
-            route: WireRoute::Anthropic,
-            profile: Profile::Raw,
-            path_model: None,
-        }),
+        "/healthz" | "/health" => return Some(ParsedEndpoint::Healthz),
+        "/mcp" => return Some(ParsedEndpoint::Mcp),
+        _ => {}
+    }
+    let (mut profile, path) = if let Some(rest) = path.strip_prefix("/raw") {
+        (Profile::Raw, rest)
+    } else if let Some(rest) = path.strip_prefix("/text") {
+        (Profile::Text, rest)
+    } else {
+        (Profile::Standard, path)
+    };
+    let (route, path_model) = match path {
+        "/v1/models" => return Some(ParsedEndpoint::Models),
+        "/v1/messages/count_tokens" => return Some(ParsedEndpoint::AnthropicCountTokens),
+        "/v1/chat/completions" => (WireRoute::Chat, None),
+        "/v1/responses" => (WireRoute::Responses, None),
+        "/v1/messages" => (WireRoute::Anthropic, None),
         _ => {
-            if let Some(model) = match_gemini_stream_path(path, "/v1beta/models/") {
-                return Some(ParsedEndpoint::Inference {
-                    route: WireRoute::Gemini,
-                    profile: Profile::Text,
-                    path_model: Some(model),
-                });
+            if let Some(rest) = path.strip_prefix("/v1beta/models/") {
+                let (model, method) = rest.split_once(':')?;
+                if model.is_empty() || model.contains('/') {
+                    return None;
+                }
+                let stream = match method {
+                    "generateContent" => false,
+                    "streamGenerateContent" => true,
+                    _ => return None,
+                };
+                if profile == Profile::Standard {
+                    profile = Profile::Text;
+                }
+                (WireRoute::Gemini, Some((model.to_owned(), stream)))
+            } else if profile == Profile::Standard {
+                (WireRoute::Vertex, Some((match_vertex_path(path)?, false)))
+            } else {
+                return None;
             }
-            if let Some(model) = match_gemini_stream_path(path, "/text/v1beta/models/") {
-                return Some(ParsedEndpoint::Inference {
-                    route: WireRoute::Gemini,
-                    profile: Profile::Text,
-                    path_model: Some(model),
-                });
-            }
-            if let Some(model) = match_gemini_stream_path(path, "/raw/v1beta/models/") {
-                return Some(ParsedEndpoint::Inference {
-                    route: WireRoute::Gemini,
-                    profile: Profile::Raw,
-                    path_model: Some(model),
-                });
-            }
-            if let Some(model) = match_vertex_path(path) {
-                return Some(ParsedEndpoint::Inference {
-                    route: WireRoute::Vertex,
-                    profile: Profile::Standard,
-                    path_model: Some(model),
-                });
-            }
-            None
         }
-    }
-}
-
-fn match_gemini_stream_path(path: &str, prefix: &str) -> Option<String> {
-    let rest = path.strip_prefix(prefix)?;
-    let model = rest.strip_suffix(":streamGenerateContent")?;
-    if model.is_empty() || model.contains('/') {
-        return None;
-    }
-    Some(model.to_string())
+    };
+    Some(ParsedEndpoint::Inference { route, profile, path_model })
 }
 
 fn match_vertex_path(path: &str) -> Option<String> {
@@ -730,7 +679,11 @@ async fn handle_request(state: Arc<GatewayState>, req: Request<Incoming>, token_
         }
     }
 
-    let query_ok = query.is_empty() || (allow_goog && query == "alt=sse");
+    let query_ok = query.is_empty()
+        || (query == "beta=true" && matches!(endpoint, ParsedEndpoint::Inference { route: WireRoute::Anthropic, .. }))
+        || (query == "alt=sse" && matches!(endpoint, ParsedEndpoint::Inference {
+            route: WireRoute::Gemini, path_model: Some((_, true)), ..
+        }));
     if !query_ok
         || !parse_content_type_is_json(&req)
         || req.headers().contains_key(CONTENT_ENCODING)
@@ -875,32 +828,6 @@ fn extract_text_parts_owned(
         Value::Array(a) if !a.is_empty() || allow_blank => a,
         _ => return Err(GwError::bad_request()),
     };
-    if arr.is_empty() {
-        return Ok(String::new());
-    }
-    if arr.len() == 1 {
-        let mut iter = arr.into_iter();
-        let mut obj = match iter.next().unwrap() {
-            Value::Object(m) => m,
-            _ => return Err(GwError::bad_request()),
-        };
-        if let Some(kind) = expected_type {
-            check_allowed_fields(&obj, &["type", "text"])?;
-            if obj.get("type").and_then(Value::as_str) != Some(kind) {
-                return Err(GwError::bad_request());
-            }
-        } else {
-            check_allowed_fields(&obj, &["text"])?;
-        }
-        let s = match obj.remove("text") {
-            Some(Value::String(s)) => s,
-            _ => return Err(GwError::bad_request()),
-        };
-        if !valid_maybe_text(&s, PROMPT_BYTES, allow_blank) {
-            return Err(GwError::bad_request());
-        }
-        return Ok(s);
-    }
     let mut joined = String::new();
     for part in arr {
         let mut obj = match part {
@@ -908,6 +835,13 @@ fn extract_text_parts_owned(
             _ => return Err(GwError::bad_request()),
         };
         if let Some(kind) = expected_type {
+            if kind == "output_text" {
+                if let Some(annotations) = obj.remove("annotations") {
+                    if !matches!(annotations, Value::Array(a) if a.is_empty()) {
+                        return Err(GwError::bad_request());
+                    }
+                }
+            }
             check_allowed_fields(&obj, &["type", "text"])?;
             if obj.get("type").and_then(Value::as_str) != Some(kind) {
                 return Err(GwError::bad_request());
@@ -919,7 +853,11 @@ fn extract_text_parts_owned(
             Some(Value::String(s)) => s,
             _ => return Err(GwError::bad_request()),
         };
-        joined.push_str(&t);
+        if joined.is_empty() {
+            joined = t;
+        } else {
+            joined.push_str(&t);
+        }
     }
     if !valid_maybe_text(&joined, PROMPT_BYTES, allow_blank) {
         return Err(GwError::bad_request());
@@ -930,6 +868,7 @@ fn extract_text_parts_owned(
 fn strip_profile_fields(
     route: WireRoute,
     profile: Profile,
+    tool_bridge: bool,
     obj: &mut Map<String, Value>,
 ) -> Result<Option<String>, GwError> {
     if profile == Profile::Standard {
@@ -999,7 +938,7 @@ fn strip_profile_fields(
         for key in ["prompt_cache_key", "client_metadata", "include"] {
             obj.remove(key);
         }
-        if profile == Profile::Raw {
+        if profile == Profile::Raw || tool_bridge {
             for key in ["max_output_tokens", "temperature", "top_p", "metadata", "truncation", "user"] {
                 obj.remove(key);
             }
@@ -1008,12 +947,6 @@ fn strip_profile_fields(
             let r_obj = r.as_object_mut().ok_or_else(GwError::bad_request)?;
             r_obj.remove("summary");
         }
-        if let Some(Value::Array(items)) = obj.get_mut("input") {
-            for item in items.iter_mut() {
-                let m = item.as_object_mut().ok_or_else(GwError::bad_request)?;
-                m.remove("id");
-            }
-        }
     } else {
         if let Some(so) = obj.remove("stream_options") {
             let so_obj = so.as_object().ok_or_else(GwError::bad_request)?;
@@ -1021,7 +954,7 @@ fn strip_profile_fields(
         }
         obj.remove("max_completion_tokens");
         obj.remove("max_tokens");
-        if profile == Profile::Raw {
+        if profile == Profile::Raw || tool_bridge {
             for key in ["temperature", "top_p", "metadata", "user", "n", "presence_penalty", "frequency_penalty"] {
                 obj.remove(key);
             }
@@ -1030,10 +963,78 @@ fn strip_profile_fields(
     Ok(None)
 }
 
+// Only reconstruct client-supplied history. Calls never execute in the gateway.
+fn openai_tool_message(
+    item: &mut Map<String, Value>,
+    responses: bool,
+    pending: &mut HashSet<String>,
+) -> Result<Option<Message>, GwError> {
+    fn identifier(value: Option<&Value>) -> Result<&str, GwError> {
+        value.and_then(Value::as_str).filter(|s| {
+            !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"_-.:".contains(&b))
+        }).ok_or_else(GwError::bad_request)
+    }
+    let kind = item.get(if responses { "type" } else { "role" }).and_then(Value::as_str);
+    let result = match (responses, kind) {
+        (true, Some("function_call_output")) => Some(("type", "call_id", "output", "input_text")),
+        (false, Some("tool")) => Some(("role", "tool_call_id", "content", "text")),
+        _ => None,
+    };
+    if let Some((tag, key, field, part)) = result {
+        check_allowed_fields(item, &[tag, key, field])?;
+        let content = item.remove(field).ok_or_else(GwError::bad_request)?;
+        let id = identifier(item.get(key))?;
+        if !pending.remove(id) {
+            return Err(GwError::bad_request());
+        }
+        let body = extract_text_parts_owned(content, Some(part), true)?;
+        return Ok(Some(Message {
+            role: "tool".into(),
+            text: format!("<client_tool_result id=\"{id}\">{body}</client_tool_result>"),
+        }));
+    }
+    let mut call = |id: &str, function: &Map<String, Value>| -> Result<String, GwError> {
+        let name = identifier(function.get("name"))?;
+        let args = function.get("arguments").and_then(Value::as_str).ok_or_else(GwError::bad_request)?;
+        if !matches!(parse_strict_json(args.as_bytes()), Ok(Value::Object(_))) || !pending.insert(id.to_owned()) {
+            return Err(GwError::bad_request());
+        }
+        Ok(format!("<client_tool_call id=\"{id}\" name=\"{name}\">{args}</client_tool_call>"))
+    };
+    let text = match (responses, kind) {
+        (true, Some("function_call")) => {
+            check_allowed_fields(item, &["type", "call_id", "name", "arguments"])?;
+            call(identifier(item.get("call_id"))?, item)?
+        }
+        (false, Some("assistant")) if item.contains_key("tool_calls") => {
+            check_allowed_fields(item, &["role", "content", "tool_calls"])?;
+            let mut text = match item.remove("content") {
+                None | Some(Value::Null) => String::new(),
+                Some(val) => extract_text_parts_owned(val, Some("text"), true)?,
+            };
+            let calls = item["tool_calls"].as_array().filter(|arr| !arr.is_empty()).ok_or_else(GwError::bad_request)?;
+            for c in calls {
+                let obj = c.as_object().ok_or_else(GwError::bad_request)?;
+                check_allowed_fields(obj, &["type", "id", "function"])?;
+                if c["type"] != "function" {
+                    return Err(GwError::bad_request());
+                }
+                let function = c["function"].as_object().ok_or_else(GwError::bad_request)?;
+                check_allowed_fields(function, &["name", "arguments"])?;
+                text.push_str(&call(identifier(obj.get("id"))?, function)?);
+            }
+            text
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(Message { role: "assistant".into(), text }))
+}
+
 fn parse_openai_request(
     obj: &mut Map<String, Value>,
     responses: bool,
     profile: Profile,
+    tool_bridge: bool,
 ) -> Result<(String, Option<String>, FramedPrompt, bool), GwError> {
     let raw_profile = profile == Profile::Raw;
     let allow_blank_system = profile != Profile::Standard;
@@ -1120,11 +1121,46 @@ fn parse_openai_request(
         Value::Array(a) if !a.is_empty() => a,
         _ => return Err(GwError::bad_request()),
     };
+    let mut pending = HashSet::new();
     for item in arr {
         let mut m = match item {
             Value::Object(map) => map,
             _ => return Err(GwError::bad_request()),
         };
+        let assistant = m.get("role").and_then(Value::as_str) == Some("assistant");
+        let item_type = m.get("type").and_then(Value::as_str);
+        // These are output-only fields on a previous turn. Validate them and
+        // never forward hidden reasoning to the model on a subsequent turn.
+        if responses {
+            let reasoning = item_type == Some("reasoning");
+            let output = assistant || reasoning || matches!(item_type, Some("function_call" | "function_call_output"));
+            if (output && m.remove("status").is_some_and(|v| v != "completed"))
+                || ((output || !matches!(profile, Profile::Standard))
+                    && m.remove("id").is_some_and(|v| v.as_str().is_none_or(|s| s.trim().is_empty())))
+            {
+                return Err(GwError::bad_request());
+            }
+            if reasoning {
+                check_allowed_fields(&m, &["type", "summary", "content", "encrypted_content"])?;
+                if !pending.is_empty() || ["content", "encrypted_content"].iter().any(|k| m.get(*k).is_some_and(|v| !v.is_null())) {
+                    return Err(GwError::bad_request());
+                }
+                let summary = m.remove("summary").filter(Value::is_array).ok_or_else(GwError::bad_request)?;
+                extract_text_parts_owned(summary, Some("summary_text"), false)?;
+                continue;
+            }
+        } else if assistant && m.remove("reasoning_content").is_some_and(|v| !v.is_string()) {
+            return Err(GwError::bad_request());
+        }
+        if tool_bridge {
+            if let Some(msg) = openai_tool_message(&mut m, responses, &mut pending)? {
+                messages.push(msg);
+                continue;
+            }
+        }
+        if !pending.is_empty() {
+            return Err(GwError::bad_request());
+        }
         check_allowed_fields(&m, allowed)?;
         if let Some(t) = m.get("type") {
             if t.as_str() != Some("message") {
@@ -1137,8 +1173,16 @@ fn parse_openai_request(
         };
         let blank_ok = allow_blank_system && matches!(role.as_str(), "system" | "developer");
         let content = m.remove("content").ok_or_else(GwError::bad_request)?;
+        let kind = if responses && assistant && content[0]["type"] == "output_text" {
+            "output_text"
+        } else {
+            kind
+        };
         let text = extract_text_parts_owned(content, Some(kind), blank_ok)?;
         messages.push(Message { role, text });
+    }
+    if !pending.is_empty() {
+        return Err(GwError::bad_request());
     }
 
     let framed =
@@ -1183,7 +1227,13 @@ fn parse_vertex_request(
             Some(Value::String(r)) if r == "model" => "assistant".to_string(),
             Some(_) => return Err(GwError::bad_request()),
         };
-        let parts = m.remove("parts").ok_or_else(GwError::bad_request)?;
+        let mut parts = m.remove("parts").ok_or_else(GwError::bad_request)?;
+        if role == "assistant" {
+            if let Some(items) = parts.as_array_mut() {
+                items.retain(|p| !(p["thought"] == true && p["text"].is_string()
+                    && p.as_object().is_some_and(|obj| obj.len() == 2)));
+            }
+        }
         messages.push(Message {
             role,
             text: extract_text_parts_owned(parts, None, false)?,
@@ -1339,7 +1389,8 @@ fn parse_anthropic_request(
             _ => return Err(GwError::bad_request()),
         };
         let role = match m.remove("role") {
-            Some(Value::String(r)) if matches!(r.as_str(), "user" | "assistant") => r,
+            Some(Value::String(r)) if matches!(r.as_str(), "user" | "assistant")
+                || (raw_profile && r == "system") => r,
             _ => return Err(GwError::bad_request()),
         };
         let content = m.remove("content").ok_or_else(GwError::bad_request)?;
@@ -1360,7 +1411,7 @@ async fn handle_inference(
     state: Arc<GatewayState>,
     route: WireRoute,
     profile: Profile,
-    path_model: Option<String>,
+    path_model: Option<(String, bool)>,
     body: Value,
     req_timeout_sec: u64,
     overrides: RequestOverrides,
@@ -1398,7 +1449,8 @@ async fn handle_inference(
     let mut parse_tools_output = false;
     let mut tool_instruction: Option<String> = None;
     let mut tool_instruction_digest: Option<String> = None;
-    if state.tool_bridge && !raw_profile {
+    let tool_bridge = state.tool_bridge && !raw_profile;
+    if tool_bridge {
         let normalized = normalize_tools(obj.get("tools"));
         let choice_is_none = match obj.get("tool_choice") {
             Some(Value::String(s)) => s == "none",
@@ -1439,7 +1491,7 @@ async fn handle_inference(
     let gemini_effort = if route == WireRoute::Anthropic {
         None
     } else {
-        match strip_profile_fields(route, profile, &mut obj) {
+        match strip_profile_fields(route, profile, tool_bridge, &mut obj) {
             Ok(e) => e,
             Err(e) => return error_response(&e),
         }
@@ -1457,7 +1509,7 @@ async fn handle_inference(
             }
         }
         WireRoute::Vertex | WireRoute::Gemini => {
-            let m = match path_model {
+            let (m, stream) = match path_model {
                 Some(m) => m,
                 None => return error_response(&GwError::bad_request()),
             };
@@ -1468,10 +1520,10 @@ async fn handle_inference(
             if let Some(ti) = tool_instruction.take() {
                 content.prompt = format!("{ti}\n\n{}", content.prompt);
             }
-            (model, gemini_effort, content, route == WireRoute::Gemini)
+            (model, gemini_effort, content, stream)
         }
         WireRoute::Chat | WireRoute::Responses => {
-            match parse_openai_request(&mut obj, route == WireRoute::Responses, profile) {
+            match parse_openai_request(&mut obj, route == WireRoute::Responses, profile, tool_bridge) {
                 Ok((m, e, mut f, s)) => {
                     if let Some(ti) = tool_instruction.take() {
                         f.prompt = format!("{ti}\n\n{}", f.prompt);
@@ -1509,7 +1561,7 @@ async fn handle_inference(
     }
 
     // Opt-in `--allow-prompt-ref <dir>` sidecar resolution (ONLY on /raw/ routes).
-    let mut existing_ref_sha: Option<String> = None;
+    let mut task_ref = None;
     if raw_profile && !framed.is_multi_turn() {
         if let Some(ref allowed_dir) = state.allow_prompt_ref {
             let parsed_ref = match parse_prompt_ref(&framed.prompt) {
@@ -1517,32 +1569,26 @@ async fn handle_inference(
                 Err(e) => return error_response(&e),
             };
             if let Some((ref_id, ref_sha)) = parsed_ref {
-                let ref_dedup_hash = decorate_dedup_hash(
-                    &ref_sha,
-                    include_thoughts,
-                    normalized_session_id.as_deref(),
-                );
-                if decision.mode == "task"
-                    && state.dedup.is_enabled()
-                    && state
-                        .dedup
-                        .has_consumed_ref(&decision.model, &ref_id, &ref_dedup_hash)
-                {
-                    existing_ref_sha = Some(ref_dedup_hash);
-                } else {
-                    match resolve_prompt_ref_parsed(&ref_id, &ref_sha, allowed_dir) {
-                        Ok(resolved) => {
-                            if decision.mode == "task" && state.dedup.is_enabled() {
-                                state.dedup.remember_ref(
-                                    &decision.model,
-                                    &ref_id,
-                                    &ref_dedup_hash,
-                                );
-                            }
-                            framed.prompt = resolved;
-                        }
-                        Err(e) => return error_response(&e),
+                if decision.mode == "task" && state.dedup.is_enabled() {
+                    // A retry must never see an unlinked file before the owner is registered.
+                    // SSE registers in a separate task, so carry admission across that handoff.
+                    let admission = state.dedup.ref_admission.clone().lock_owned().await;
+                    let digest = decorate_dedup_hash(&ref_sha, include_thoughts, None);
+                    if state.dedup.has_consumed_ref(&decision.model, &ref_id, &digest) {
+                        task_ref = Some(TaskRef::Retry(digest));
+                    } else {
+                        framed.prompt = match resolve_prompt_ref_parsed(&ref_id, &ref_sha, allowed_dir) {
+                            Ok(prompt) => prompt,
+                            Err(e) => return error_response(&e),
+                        };
+                        state.dedup.remember_ref(&decision.model, &ref_id, &digest);
+                        task_ref = Some(TaskRef::New { digest, admission });
                     }
+                } else {
+                    framed.prompt = match resolve_prompt_ref_parsed(&ref_id, &ref_sha, allowed_dir) {
+                        Ok(prompt) => prompt,
+                        Err(e) => return error_response(&e),
+                    };
                 }
             }
         } else if framed.prompt.trim().starts_with(PROMPT_REF_PREFIX) {
@@ -1596,7 +1642,7 @@ async fn handle_inference(
             decision,
             worker_req,
             canonical_transcript,
-            existing_ref_sha,
+            task_ref,
             timeout,
             expect_json,
             parse_tools_output,
@@ -1611,7 +1657,7 @@ async fn handle_inference(
         &decision,
         &worker_req,
         canonical_transcript.as_deref(),
-        existing_ref_sha.as_deref(),
+        task_ref,
         timeout,
         expect_json,
         None,
@@ -1658,47 +1704,50 @@ fn decorate_dedup_hash(base_hash: &str, include_thoughts: bool, session_id: Opti
     }
 }
 
+enum TaskRef {
+    Retry(String),
+    New { digest: String, admission: tokio::sync::OwnedMutexGuard<()> },
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_with_dedup(
     state: &GatewayState,
     decision: &RouteDecision,
     worker_req: &WorkerRequest,
     canonical_transcript: Option<&str>,
-    existing_ref_sha: Option<&str>,
+    task_ref: Option<TaskRef>,
     req_timeout: Duration,
     expect_json: bool,
     stream_tx: Option<mpsc::UnboundedSender<CdpStreamEvent>>,
 ) -> (Result<WorkerEnvelope, GwError>, bool) {
-    if let Some(ref_sha) = existing_ref_sha {
-        return state
-            .dedup
-            .await_existing(&decision.model, ref_sha, req_timeout, expect_json)
-            .await;
-    }
     if decision.mode == "task" && state.dedup.is_enabled() {
+        let (digest, admission) = match task_ref {
+            Some(TaskRef::Retry(sha)) => return state.dedup
+                .await_existing(&decision.model, &sha, req_timeout, expect_json).await,
+            Some(TaskRef::New { digest, admission }) => (digest, Some(admission)),
+            None => {
+                let base = match canonical_transcript {
+                    Some(ct) => TaskDedupGuard::transcript_key(&decision.model, ct),
+                    None => TaskDedupGuard::key(&decision.model, &worker_req.prompt),
+                };
+                (decorate_dedup_hash(&base.1, worker_req.include_thoughts == Some(true), None), None)
+            }
+        };
         let backend = state.backend.clone();
         let mut shared_req = worker_req.clone();
         shared_req.timeout_sec = state.timeout_sec;
         let worker_budget = Duration::from_secs(state.timeout_sec);
-        let base_key = match canonical_transcript {
-            Some(canonical) => TaskDedupGuard::transcript_key(&decision.model, canonical),
-            None => TaskDedupGuard::key(&decision.model, &worker_req.prompt),
-        };
-        let dedup_key = (
-            base_key.0,
-            decorate_dedup_hash(
-                &base_key.1,
-                worker_req.include_thoughts == Some(true),
-                worker_req.session_id.as_deref(),
-            ),
-        );
         state
             .dedup
             .execute_with_key(
-                dedup_key,
+                (decision.model.clone(), digest),
                 req_timeout,
                 expect_json,
-                move || async move { backend.execute(&shared_req, worker_budget, None).await },
+                move || {
+                    // The dedup state lock now protects owner registration.
+                    drop(admission);
+                    async move { backend.execute(&shared_req, worker_budget, None).await }
+                },
             )
             .await
     } else {
@@ -1729,7 +1778,7 @@ fn stream_inference(
     decision: RouteDecision,
     worker_req: WorkerRequest,
     canonical_transcript: Option<String>,
-    existing_ref_sha: Option<String>,
+    task_ref: Option<TaskRef>,
     timeout: Duration,
     expect_json: bool,
     parse_tools_output: bool,
@@ -1765,7 +1814,7 @@ fn stream_inference(
             &decision,
             &worker_req,
             canonical_transcript.as_deref(),
-            existing_ref_sha.as_deref(),
+            task_ref,
             timeout,
             expect_json,
             delta_tx,

@@ -79,6 +79,8 @@ if "timeout-budget-fixture" in prompt:
     env["response"] = str(req["timeout_sec"])
 if "watchdog-budget-fixture" in prompt:
     env["response"] = str(req.get("first_signal_timeout_sec", req["timeout_sec"])) + "/" + str(req.get("stalled_progress_timeout_sec", req["timeout_sec"]))
+if prompt.startswith("<client_tools>") and prompt.endswith("</client_tool_call>"):
+    env["response"] = prompt.split("</client_tools>", 1)[1].strip()
 if prompt == "plugin-settings-fixture":
     env["response"] = os.environ.get("GWM_PACE_MS", "missing")
 if req.get("mode") == "regular":
@@ -1685,4 +1687,182 @@ sys.stdout.flush()
     assert_eq!(r_sp.status, 200);
     assert_eq!(r_sp.header("X-GW-Dedup"), None);
     assert_eq!(read_calls().len(), 7);
+}
+
+fn audit_post(gw: &RunningGateway, path: &str, body: &Value) -> HttpResp {
+    raw_http(gw.port, "POST", path, &[("Authorization", &format!("Bearer {TOKEN}")), ("Content-Type", "application/json")], Some(body.to_string().as_bytes()))
+}
+
+#[test]
+fn audit_responses_replays_only_complete_assistant_output() {
+    let tmp = TempDir::new().unwrap();
+    let gw = RunningGateway::start(&create_mock_worker(tmp.path(), "echo"), &[]);
+    for path in ["/raw/v1/responses", "/v1/responses", "/text/v1/responses"] {
+        let first = audit_post(&gw, path, &json!({"model":"gemini-4-neon","input":"turn one"}));
+        assert_eq!(first.status, 200);
+        let mut answer = first.json()["output"][0].clone();
+        let replay = |prior: &Value| audit_post(&gw, path, &json!({
+            "model":"gemini-4-neon",
+            "input":[{"role":"user","content":"hello"},prior,{"role":"user","content":"next"}]
+        }));
+        let next = replay(&answer);
+        assert_eq!(next.status, 200, "{}", next.body);
+        let doc = next.json();
+        let framed = doc["output"][0]["content"][0]["text"].as_str().unwrap();
+        assert!(framed.contains("role=assistant>>>\nturn one\n") && framed.contains("role=user>>>\nnext\n"));
+        for (k,v) in [("role",json!("user")),("status",json!("incomplete")),("status",json!(true)),("id",json!(false)),("id",json!("  "))] {
+            let mut bad = answer.clone();
+            bad[k] = v;
+            assert_eq!(replay(&bad).status, 400);
+        }
+        answer["content"][0]["annotations"] = json!([{"url":"unexpected"}]);
+        assert_eq!(replay(&answer).status, 400);
+    }
+}
+
+#[test]
+fn audit_gemini_json_and_sse_share_auth_profiles_and_models() {
+    let tmp = TempDir::new().unwrap();
+    let gw = RunningGateway::start(&create_mock_worker(tmp.path(), "echo"), &[]);
+    let body = br#"{"contents":[{"parts":[{"text":"hello"}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"LOW"}}}"#;
+    for prefix in ["","/raw","/text"] {
+        let path = format!("{prefix}/v1beta/models/gemini-4-neon");
+        let send = |suffix: &str,key: &str| raw_http(gw.port, "POST", &format!("{path}:{suffix}"),
+            &[("x-goog-api-key",key),("Content-Type","application/json")], Some(body));
+        let res = send("generateContent",TOKEN);
+        assert_eq!(res.status,200);
+        assert_eq!(res.json()["candidates"][0]["content"]["parts"][0]["text"],"hello");
+        assert_eq!(res.header("X-GW-Effort"),Some("low"));
+        assert_eq!(send("generateContent","invalid").status,401);
+        assert_eq!(send("generateContent?alt=sse",TOKEN).status,400);
+        assert!(send("streamGenerateContent?alt=sse",TOKEN).body.contains("data: "));
+        assert_eq!(send("other",TOKEN).status,404);
+    }
+}
+
+#[test]
+fn audit_tool_result_roundtrip_requires_a_matching_call_and_opt_in() {
+    let tmp = TempDir::new().unwrap();
+    let worker = create_mock_worker(tmp.path(), "echo");
+    let gw = RunningGateway::start(&worker, &["--tool-bridge"]);
+    let plain = RunningGateway::start(&worker, &[]);
+    let weather = r#"<client_tool_call id="call_1" name="weather">{"city":"Tokyo"}</client_tool_call>"#;
+    for (path,field) in [("/v1/chat/completions","messages"),("/v1/responses","input")] {
+        let responses = field == "input";
+        let user = json!({"role":"user","content":weather});
+        let tools = json!([{"type":"function","function":{"name":"weather"}}]);
+        let req = json!({"model":"gemini-4-neon",field:[user],"tools":tools});
+        let first = audit_post(&gw,path,&req).json();
+        let mut harness = req.clone();
+        harness["temperature"] = json!(0.5);
+        harness["top_p"] = json!(1);
+        harness["metadata"] = json!({"client":"magpie"});
+        assert_eq!(audit_post(&gw, &format!("/text{path}"), &harness).status, 200);
+        assert_eq!(audit_post(&plain, &format!("/text{path}"), &harness).status, 400);
+        let (call,result) = if responses {
+            (first["output"].as_array().unwrap().last().unwrap().clone(),json!({"type":"function_call_output","call_id":"call_1","output":"sunny"}))
+        } else {
+            (first["choices"][0]["message"].clone(),json!({"role":"tool","tool_call_id":"call_1","content":"sunny"}))
+        };
+        let post = |server:&RunningGateway, path:&str, history:Value| audit_post(server,path,&json!({"model":"gemini-4-neon",field:history}));
+        let history = json!([user,call,result]);
+        let reply = post(&gw,path,history.clone());
+        assert_eq!(reply.status,200,"{path} {call} {}",reply.body);
+        assert!(reply.body.contains("sunny") && reply.body.contains("client_tool_result"));
+        assert_eq!(post(&plain,path,history.clone()).status,400);
+        assert_eq!(post(&gw,&format!("/raw{path}"),history).status,400);
+        for bad in [json!([user,result]), json!([user,call]), json!([user,call,result,result])] {
+            assert_eq!(post(&gw,path,bad).status,400);
+        }
+        let mut wrong = result;
+        wrong[if responses {"call_id"} else {"tool_call_id"}] = json!("other");
+        assert_eq!(post(&gw,path,json!([user,call,wrong])).status,400);
+    }
+}
+
+#[test]
+fn audit_simultaneous_task_reference_retries_consume_once() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let worker = create_mock_worker(dir, "echo");
+    let gw = RunningGateway::start(&worker, &["--allow-prompt-ref", dir.to_str().unwrap()]);
+    for stream in [false, true] {
+        let id = if stream { "testref1" } else { "testref2" };
+        let body = format!("timeout-budget-fixture-{id}\n{}", "x".repeat(1_500_000));
+        let digest = sha256_hex(body.as_bytes());
+        fs::write(dir.join(id), body).unwrap();
+        let post = |name: &str| audit_post(&gw, "/raw/v1/chat/completions", &json!({
+            "model":"gemini-4-carbon-task","stream":stream,
+            "messages":[{"role":"user","content":format!("GW_PROMPT_REF:{name}:{digest}")}]
+        }));
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..4).map(|_| s.spawn(|| {
+                barrier.wait();
+                post(id)
+            })).collect();
+            for h in handles {
+                let res = h.join().unwrap();
+                assert_eq!(res.status, 200, "{}",res.body);
+                assert!(!res.body.contains("GW_INVALID_REQUEST"), "{}", res.body);
+            }
+        });
+        assert!(!dir.join(id).exists());
+        assert_eq!(post("notmyref").status, 400, "matching hash alone cannot authorize a retry");
+    }
+    assert_eq!(fs::read_to_string(dir.join("task.calls")).unwrap().lines().count(), 2);
+}
+
+#[test]
+fn audit_claude_code_beta_and_inline_system_are_scoped_to_anthropic() {
+    let tmp = TempDir::new().unwrap();
+    let gw = RunningGateway::start(&create_mock_worker(tmp.path(), "echo"), &[]);
+    let body = json!({"model":"gemini-4-carbon-chat-high","messages":[{"role":"user","content":"hello"},
+        {"role":"system","content":[{"type":"text","text":"inline instructions"}]}]});
+    for path in ["/raw/v1/messages", "/raw/v1/messages?beta=true"] {
+        let res = audit_post(&gw, path, &body);
+        assert_eq!(res.status, 200, "{path} {}", res.body);
+        // Raw deliberately strips system instructions for a single user request.
+        assert_eq!(res.json()["content"][0]["text"], "hello");
+    }
+    for path in ["/raw/v1/messages?beta=false", "/raw/v1/messages?beta=true&extra=1",
+                 "/raw/v1/chat/completions?beta=true", "/v1/messages"] {
+        assert_eq!(audit_post(&gw, path, &body).status, 400, "{path}");
+    }
+}
+
+#[test]
+fn audit_reasoning_replay_never_places_private_thoughts_in_the_next_prompt() {
+    let tmp = TempDir::new().unwrap();
+    let gw = RunningGateway::start(&create_mock_worker(tmp.path(), "echo"), &[]);
+    let private = "THOUGHT_TO_OMIT";
+    for prefix in ["", "/raw", "/text"] {
+        for endpoint in ["chat/completions", "responses", "gemini"] {
+            let model = "gemini-4-neon";
+            let (path, mut doc) = match endpoint {
+                "chat/completions" => (format!("{prefix}/v1/{endpoint}"), json!({"model":model,"messages":[
+                    {"role":"assistant","reasoning_content":private,"content":"visible answer"},{"role":"user","content":"next"}]})),
+                "responses" => (format!("{prefix}/v1/{endpoint}"), json!({"model":model,"input":[
+                    {"type":"reasoning","id":"rs_123","summary":[{"type":"summary_text","text":private}],
+                     "content":null,"encrypted_content":null},
+                    {"role":"assistant","content":"visible answer"},{"role":"user","content":"next"}]})),
+                _ => (format!("{prefix}/v1beta/models/{model}:generateContent"),json!({"contents":[
+                    {"role":"model","parts":[{"thought":true,"text":private},{"text":"visible answer"}]},
+                    {"role":"user","parts":[{"text":"next"}]}]})),
+            };
+            let send = |body: &Value| raw_http(gw.port, "POST", &path, &[
+                ("Authorization", &format!("Bearer {TOKEN}")), ("x-goog-api-key", TOKEN),
+                ("Content-Type", "application/json")], Some(body.to_string().as_bytes()));
+            let res = send(&doc);
+            assert_eq!(res.status, 200, "{path}: {}", res.body);
+            assert!(res.body.contains("visible answer") && res.body.contains("next") && !res.body.contains(private));
+            match endpoint {
+                "chat/completions" => doc["messages"][0]["role"] = json!("user"),
+                "responses" => doc["input"][0]["encrypted_content"] = json!("opaque"),
+                _ => doc["contents"][0]["role"] = json!("user"),
+            }
+            assert_eq!(send(&doc).status, 400, "{path}");
+        }
+    }
 }

@@ -1467,3 +1467,23 @@ time.sleep(10)
     );
     assert_eq!(pool.busy_count(), 0);
 }
+
+#[tokio::test]
+async fn audit_reference_retry_window_starts_at_completion() {
+    let guard = TaskDedupGuard::new(Duration::from_millis(100));
+    let model = "gemini-4-carbon";
+    let sha = sha256_hex(b"long task");
+    guard.remember_ref(model, "longref1", &sha);
+    let (out, hit) = guard.execute(model, "long task", Duration::from_secs(5), false, || async {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        Ok(WorkerEnvelope { model: model.into(), effort:"default".into(), response:"once".into(), reasoning:None, session_id:None })
+    }).await;
+    assert!(!hit && out.is_ok());
+    assert!(guard.has_consumed_ref(model, "longref1", &sha));
+    assert!(!guard.has_consumed_ref(model, "otherref", &sha));
+    let (retry, hit) = guard.await_existing(model, &sha, Duration::from_secs(1), false).await;
+    assert!(hit);
+    assert_eq!(retry.unwrap().response, "once");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!guard.has_consumed_ref(model, "longref1", &sha));
+}

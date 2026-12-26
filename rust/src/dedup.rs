@@ -167,6 +167,7 @@ async fn await_watch(
 #[derive(Clone)]
 pub struct TaskDedupGuard {
     window: Duration,
+    pub(crate) ref_admission: Arc<tokio::sync::Mutex<()>>,
     state: Arc<Mutex<DedupState>>,
 }
 
@@ -174,6 +175,7 @@ impl TaskDedupGuard {
     pub fn new(window: Duration) -> Self {
         Self {
             window,
+            ref_admission: Arc::default(),
             state: Arc::new(Mutex::new(DedupState::new())),
         }
     }
@@ -343,69 +345,12 @@ impl TaskDedupGuard {
         }
 
         let start = Instant::now();
-        let mut work_opt = Some(work);
-
-        // Phase 1: check completed cache or coalesce onto an existing in-flight task.
-        let maybe_coalesce = {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.prune(start);
-            if let Some(c) = st.completed.get(&key) {
-                if c.expires_at > start {
-                    if !expect_json
-                        || c.validated_json
-                        || is_valid_json_object(&c.envelope.response)
-                    {
-                        return (Ok(c.envelope.clone()), true);
-                    }
-                    // Cached result is prose while caller requires strict JSON: fail closed
-                    // with 502 GW_RESPONSE_INCOMPLETE without spawning a duplicate persistent task.
-                    return (Err(GwError::bad_gateway("GW_RESPONSE_INCOMPLETE")), true);
-                }
-            }
-            if let Some(entry) = st.inflight.get_mut(&key) {
-                entry.waiters += 1;
-                Some((entry.rx.clone(), entry.task_id, entry.expect_json))
-            } else {
-                None
-            }
-        };
-
-        if let Some((rx, task_id, inflight_expect_json)) = maybe_coalesce {
-            let waited = {
-                let _waiter = WaiterGuard {
-                    state: self.state.clone(),
-                    key: key.clone(),
-                    task_id,
-                };
-                await_watch(rx, req_timeout).await
-            };
-            return match waited {
-                Ok(Ok(env)) => {
-                    if !expect_json || inflight_expect_json || is_valid_json_object(&env.response) {
-                        (Ok(env), true)
-                    } else {
-                        // Coalesced task returned prose while we require a strict JSON object:
-                        // reject with 502 GW_RESPONSE_INCOMPLETE without spawning a duplicate task.
-                        (Err(GwError::bad_gateway("GW_RESPONSE_INCOMPLETE")), true)
-                    }
-                }
-                Ok(Err(e)) => (Err(e), true),
-                Err(timeout_err) => (Err(timeout_err), false),
-            };
-        }
-
-        let remaining = req_timeout.saturating_sub(start.elapsed());
-        if remaining.is_zero() {
-            return (Err(GwError::timeout()), false);
-        }
-
-        // Phase 2: become the owner by spawning a detached task with waiter refcounting.
+        // Check the cache, join a request or register its owner under one lock.
         let (rx, task_id, was_hit, owner_expect_json) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let now = Instant::now();
             st.prune(now);
 
-            // Re-check after lock re-acquisition in case another caller just completed/started.
             if let Some(c) = st.completed.get(&key) {
                 if c.expires_at > now {
                     if !expect_json
@@ -419,12 +364,14 @@ impl TaskDedupGuard {
             }
             if let Some(entry) = st.inflight.get_mut(&key) {
                 entry.waiters += 1;
+                // A caller joining another task no longer needs its prompt or admission guard.
+                drop(work);
                 (entry.rx.clone(), entry.task_id, true, entry.expect_json)
             } else {
                 let (tx, rx) = watch::channel(None);
                 let tid = st.next_task_id;
                 st.next_task_id += 1;
-                let fut = (work_opt.take().unwrap())();
+                let fut = work();
                 let state_clone = self.state.clone();
                 let key_clone = key.clone();
                 let window = self.window;
@@ -452,7 +399,7 @@ impl TaskDedupGuard {
             key,
             task_id,
         };
-        match await_watch(rx, remaining).await {
+        match await_watch(rx, req_timeout.saturating_sub(start.elapsed())).await {
             Ok(Ok(env)) => {
                 if !expect_json || owner_expect_json || is_valid_json_object(&env.response) {
                     (Ok(env), was_hit)
@@ -474,8 +421,8 @@ impl TaskDedupGuard {
         outcome: &SharedResult,
     ) {
         let mut st = state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.inflight.get(key).map(|e| e.task_id) == Some(task_id) {
-            st.inflight.remove(key);
+        if st.inflight.get(key).map(|e| e.task_id) != Some(task_id) {
+            return;
         }
         let now = Instant::now();
         st.prune(now);
@@ -497,5 +444,7 @@ impl TaskDedupGuard {
                 }
             }
         }
+        // Keep long-running references pinned through pruning and the completion-time refresh.
+        st.inflight.remove(key);
     }
 }
